@@ -133,6 +133,68 @@ pub const CHAINS: &[Chain] = &[
         ],
     },
     Chain {
+        name: "opbnb",
+        id: 204,
+        endpoints: &[
+            "https://opbnb-rpc.publicnode.com",
+            "https://opbnb-mainnet-rpc.bnbchain.org",
+        ],
+    },
+    Chain {
+        name: "unichain",
+        id: 130,
+        endpoints: &[
+            "https://unichain-rpc.publicnode.com",
+            "https://mainnet.unichain.org",
+            "https://unichain.drpc.org",
+        ],
+    },
+    Chain {
+        name: "sonic",
+        id: 146,
+        endpoints: &[
+            "https://sonic-rpc.publicnode.com",
+            "https://rpc.soniclabs.com",
+            "https://sonic.drpc.org",
+        ],
+    },
+    Chain {
+        name: "cronos",
+        id: 25,
+        endpoints: &[
+            "https://cronos-evm-rpc.publicnode.com",
+            "https://evm.cronos.org",
+            "https://cronos.drpc.org",
+        ],
+    },
+    Chain {
+        name: "mantle",
+        id: 5000,
+        endpoints: &[
+            "https://mantle-rpc.publicnode.com",
+            "https://rpc.mantle.xyz",
+            "https://mantle.drpc.org",
+        ],
+    },
+    Chain {
+        name: "mode",
+        id: 34443,
+        endpoints: &["https://mainnet.mode.network", "https://mode.drpc.org"],
+    },
+    Chain {
+        name: "celo",
+        id: 42220,
+        endpoints: &["https://celo-rpc.publicnode.com", "https://forno.celo.org"],
+    },
+    Chain {
+        name: "sei",
+        id: 1329,
+        endpoints: &[
+            "https://sei-evm-rpc.publicnode.com",
+            "https://evm-rpc.sei-apis.com",
+        ],
+    },
+    Chain {
         name: "classic",
         id: 61,
         endpoints: &[

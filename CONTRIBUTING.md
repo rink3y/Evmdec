@@ -15,6 +15,11 @@ Clippy is kept at zero warnings. `bench.py` measures interface recovery on the a
 and `verify_all.sh` runs the block oracle, where every block must agree with the interpreter.
 The numbers those print are the ones in the README. A change that moves them has to say so.
 
+The program carries no list of signatures. A test run and the three scripts name things by
+`testdata/signatures.txt`, which `.cargo/config.toml` and the scripts point `EVMDEC_SIGS`
+at, so the numbers are the same on every machine and nothing is asked online. A test that
+needs a new name adds its signature to that file.
+
 ## Style
 
 Google's Rust style guide, `rustfmt.toml` as committed. Named-field structs over tuples of more

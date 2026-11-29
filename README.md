@@ -40,7 +40,7 @@ The decompiler is `crates/decompiler`, the command-line tool `crates/cli` and th
 | `cfg` | jump resolution by compositional summaries; dispatcher, internal functions, argument and return counts |
 | `expr`, `lift`, `ssa`, `idiom` | hash-consed expression IR, symbolic execution of blocks, def-use index, compiler idioms |
 | `types` | type recovery as constraint solving over parameters, storage, helpers and merges |
-| `structure`, `emit`, `function`, `sigs`, `sigdb`, `naming` | loops, conditionals and short-circuits; printing; signature dictionary and local index; names inferred from roles |
+| `structure`, `emit`, `function`, `sigs`, `sigdb`, `naming` | loops, conditionals and short-circuits; printing; the signature index and the online fallback; names inferred from roles |
 | `compiler` | compiler version and feature fingerprints when the metadata is missing |
 | `interp`, `verify` | reference EVM interpreter and the block oracle |
 | `check`, `solc` | runs the original bytecode beside a compiled Solidity source and compares what they do; fetches the compiler a pragma asks for |
@@ -111,8 +111,9 @@ The decompiler is `crates/decompiler`, the command-line tool `crates/cli` and th
   itself (the lifter records, load by load, whether the function had already written those
   bytes on every path). In code without a free pointer the lifter also keeps what it knows
   of memory across a call to an internal function whose writes are all to fixed addresses.
-- Names. A built-in dictionary of about 1,300 selectors, topics and errors; an optional local
-  index of the whole public signature database; online lookup with `--lookup`. Where no
+- Names. The program carries no list of names. They come from a local index of the whole
+  public signature database, and only where none is installed from Sourcify's public
+  service, asked once for the names one contract needs. Where no
   signature gives a name, the code does: a variable is named by its getter, by the setter that
   writes it (`setFee` writes `fee`), by the event announcing its change, or by its role (the
   `owner` the guards compare the caller with, the `reentrancyLock` toggled around calls, the
@@ -181,7 +182,7 @@ verified source.
 
 ### Interface recovery against verified ABIs
 
-`python3 corpus/bench.py`, signature dictionary disabled.
+`python3 corpus/bench.py`, with no signature used.
 
 | metric | result |
 |---|---|
@@ -214,7 +215,7 @@ and 9 structs. A member or element is `address` where the code masks it to 160 b
 layouts still missed are arrays whose elements the code walks with a moving pointer. With the
 right shapes the search enters 9 more functions of the development set, 6,228 of 9,684.
 
-With the signature dictionary on, the declared parameter
+With signatures used, the declared parameter
 types are used directly (939 / 955) and flow on into the storage and helpers they reach.
 
 ### Block oracle
@@ -361,12 +362,13 @@ compared with no such allowance.
 `./corpus/exact_all.sh` runs this over a directory. All 22 corpus contracts compile and
 compare equal on every function, solc 0.4 to 0.8 and Vyper, and so do the 17 regression, 30
 vulnerable and 5 source fixtures in `testdata`: 74 of 74. Those contracts answer 1,972
-functions between them. With the signatures built into the binary and no index installed,
+functions between them. With the short list of names the tests use
+(`testdata/signatures.txt`, about 1,300 signatures) and no index installed,
 the files declare 900 of them by name, and 618 of the 900 are plain Solidity: all 11 of
 WETH, 29 of 29 in USDT, 25 of 25 in the Uniswap V2 pair, 21 of 21 in the Uniswap V2
 router, 35 of 39 in USDC, 38 of 43 in Compound cETH. The other 1,072 answer through
 `fallback` in their exact form: 932 have a
-selector no built-in signature hashes to, so no header can be written for them, 28 take a
+selector no signature of that list hashes to, so no header can be written for them, 28 take a
 struct, and the rest are decoded differently by a current compiler than by the original.
 
 With the full signature index installed (see below) a run declared 1,617 of the 1,972 by
@@ -459,7 +461,6 @@ cargo build --release
 
 solc --bin MyContract.sol | tail -1 > my.hex
 ./target/release/evmdec decompile my.hex
-./target/release/evmdec decompile my.hex --lookup
 ./target/release/evmdec sigs 0xa9059cbb
 ./target/release/evmdec disasm my.hex
 ./target/release/evmdec verify my.hex --runs 8
@@ -477,13 +478,13 @@ machine, which would be decompiled as if it were EVM bytecode. Public endpoints 
 returns empty code or zero storage falls through to the next.
 
 Docker: `docker build -t evmdec . && docker run -p 8080:8080 evmdec`. The image builds the full
-signature index in its own stage; `--build-arg SIGS=0` skips it and leaves only the built-in
-dictionary.
+signature index in its own stage; `--build-arg SIGS=0` skips it, and the names are then
+asked for online.
 
 ### Full signature index
 
-The binary names about 1,300 signatures. The whole public database, 10.7 million function,
-event and error signatures from Sourcify's export, installs as one local file:
+The whole public database, 10.7 million function, event and error signatures from
+Sourcify's export, installs as one local file:
 
 ```sh
 pip install pyarrow numpy
@@ -493,8 +494,17 @@ sudo install -D sigs.idx /var/lib/evmdec/sigs.idx
 
 The index is a sorted table searched in place with positional reads, so nothing is loaded at
 start-up and a lookup costs microseconds. `evmdec sigs` shows which index is in use, and the
-server prints the same at start-up. Without an index most functions of an unverified contract
-print as `func_<selector>`.
+server prints the same at start-up.
+
+With no index installed the program asks `api.4byte.sourcify.dev` for the names of the
+selectors and topics one contract holds, and `4byte.directory` for a few it did not find
+there. It asks at most 200 of each for one contract, keeps the answers while it runs, and
+takes a name only when its own hash gives the number asked for. With an index installed it
+asks nothing. `--no-sigs` uses neither. What has no name anywhere prints as
+`func_<selector>`.
+
+`EVMDEC_SIGS` can also point at a plain text file with one signature to a line, such as
+the functions and events of a project's own contracts.
 
 ### Web app and API
 
@@ -520,8 +530,7 @@ written. The command line prints the same text.
 
 ```
 POST /v1/decompile       {"address": "0x...", "chainid": 1}  or  {"bytecode": "0x..."}
-                         optional: "depth": 0..3, "no_follow_proxy": true, "lookup": true,
-                         "full": true
+                         optional: "depth": 0..3, "no_follow_proxy": true, "full": true
 GET  /v1/address/{chainid}/{address}
 GET  /v1/chains          every chain with its name and id
 GET  /v1                 the API described as JSON, for a program to read
@@ -596,7 +605,7 @@ code over 1 MiB is refused.
 |---|---|
 | `EVMDEC_RPC_URL` | comma-separated JSON-RPC endpoints, used in place of the public list. The chain asked for has to be the chain they serve; a request for another chain is refused |
 | `EVMDEC_API_DAILY` | requests a day the public API answers in all, shared by every caller (default 5000). The count is kept in memory, so a restart fills the pool again |
-| `EVMDEC_SIGS` | path of the signature index; empty disables it. Default search: `./sigs.idx`, next to the binary, `/var/lib/evmdec/sigs.idx`, `~/.evmdec/sigs.idx` |
+| `EVMDEC_SIGS` | path of the signature index, or of a text file with one signature to a line; empty means none is installed. Default search: `./sigs.idx`, next to the binary, `/var/lib/evmdec/sigs.idx`, `~/.evmdec/sigs.idx` |
 | `EVMDEC_TIMING` | print the time spent in each stage |
 | `SOLC`, `EVMDEC_SOLC_DIR` | a compiler binary for `check` and the checked file of the tests to use as it is, and where downloaded compilers are kept (default `~/.cache/evmdec/solc`). A download is the build for the machine's processor, x86-64 or ARM64, and is checked against the hash its list gives. The ARM64 builds start at 0.8.31, so there a contract built with an older 0.8 compiler gets its file under the pragma any current compiler takes |
 | `PORT` | listening port of the server, default 8080 |

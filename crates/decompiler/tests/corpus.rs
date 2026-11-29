@@ -1013,6 +1013,19 @@ fn a_fixed_list_is_read_as_a_list_in_arguments_and_events() {
     );
 }
 
+/* A compiler before 0.8 copies every `bytes` argument into memory before the function's
+own code runs. The copy of each one after the first is bound to the argument, as the
+copy of the first is. */
+#[test]
+fn a_later_bytes_argument_is_the_copy_the_compiler_makes() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vuln/poly_eccm.hex");
+    let code = evmdec::hex::decode(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+    let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let draft = evmdec::solidity::draft(&c, "Contract");
+    assert!(draft.contains("assembly { ptr2 := arg1 }"), "{draft}");
+    assert!(!draft.contains("msg.data[_calldata(36) + 36:+"), "{draft}");
+}
+
 /* The walk holds what the text is printed from against real runs. A check that never
 fails says nothing, so the read is broken here on purpose, one way at a time, and each
 break has to be found. */

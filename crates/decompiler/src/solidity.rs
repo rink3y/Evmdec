@@ -552,8 +552,13 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
     }
     // Data written only for a failure goes first. What is left is what the checks on a
     // block's taking have to account for.
+    let lines = match external {
+        true => later_arguments_held(lines, f),
+        false => lines,
+    };
     let lines = without_writes_before_failure(answers_kept(held_strings(lines)));
     let lines = scratch_taken_for_its_call(without_scratch_before_taking(lines));
+    let lines = ends_stated(lines);
     let lines = without_dead_stores(lines);
     let mut lines = shared_tails(copies_kept(pushed(without_unread_blocks(lines))));
     if lines.last().is_some_and(|l| l == "        return;") {
@@ -571,7 +576,11 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
     let text = through_items(&text, &lists_without_length(c, &plain.layout.renamed));
     let text = match plain.drafted {
         true => text,
-        false => through_slots(&copies_called(&text)),
+        false => through_slots(
+            &copies_called(&text),
+            f.framed.is_some(),
+            &plain.layout.text,
+        ),
     };
     let head = crate::decompile::fmt_function_header(f);
     let named = c.functions.iter().map(|f| f.name.as_str());
@@ -581,7 +590,15 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
     let text = typed_calls(&text, taken, validated, plain.called);
     let declared = declarations(c, f, &text);
     let text = returned_as_declared(&f.returns, &declared, &text);
-    let marked: Vec<String> = text.lines().map(unchecked_statement).collect();
+    let marked = text.lines().enumerate().map(|(i, line)| {
+        let placed = unchecked_statement(line);
+        // The draft keeps the mark where the code has the arithmetic.
+        match placed == line && !plain.drafted {
+            true => unchecked_ahead(line, i).unwrap_or(placed),
+            false => placed,
+        }
+    });
+    let marked: Vec<String> = marked.collect();
     let text = placed(&marked.join("\n"), &declared);
     // Arithmetic before 0.8 wraps. In a current file only an unchecked block does.
     let wraps = ["+", "*", " - ", "-=", "(-"]
@@ -734,6 +751,88 @@ fn unused_answers(text: &str) -> String {
         }
     }
     out
+}
+
+/* A compiler before 0.8 copies each `bytes` or text argument into memory before the
+function's own code runs. The first lands at a fixed place, which the printer knows. Each
+later one lands behind the one before, at a place worked out from the lengths. A file
+declares the argument as held in memory and the compiler makes the copy, so the three
+lines that make it go, and the place the code worked out is the argument's own. */
+fn later_arguments_held(mut lines: Vec<String>, f: &Function) -> Vec<String> {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let made = |l: &String| {
+        let code = l.trim_start();
+        raw_write(code).unwrap_or_else(|| code.to_string())
+    };
+    let behind = |place: &str, by: u64| match place.rsplit_once(" + ") {
+        Some((base, fixed)) if fixed.parse::<u64>().is_ok() => {
+            format!("{base} + {}", fixed.parse::<u64>().unwrap_or(0) + by)
+        }
+        _ => format!("{place} + {by}"),
+    };
+    let simple = f
+        .params
+        .iter()
+        .all(|p| !p.ty.contains(['[', '(']) || p.ty.ends_with("[]"));
+    let mut at = 0;
+    while simple && at + 1 < lines.len() {
+        let (length_kept, copied) = (made(&lines[at]), made(&lines[at + 1]));
+        let held = (|| {
+            let (place, length) = length_kept
+                .strip_prefix("_store(")?
+                .strip_suffix(");")?
+                .split_once(", ")?;
+            let head = length
+                .strip_prefix("_calldata(_calldata(")?
+                .strip_suffix(") + 4)")?;
+            let index = head.parse::<usize>().ok()?.checked_sub(4)? / 32;
+            let p = f
+                .params
+                .get(index)
+                .filter(|p| matches!(p.ty.as_str(), "bytes" | "string"))?;
+            let data = behind(place, 32);
+            let copy = format!("_copy_calldata({data}, _calldata({head}) + 36, {length});");
+            (copied == copy).then(|| {
+                (
+                    place.to_string(),
+                    p.name.clone(),
+                    format!("_store({data} + {length}, 0);"),
+                )
+            })
+        })();
+        let Some((place, name, padded)) = held else {
+            at += 1;
+            continue;
+        };
+        let taken = lines.iter().flat_map(|l| blocks_named(l));
+        let number = taken
+            .filter_map(|b| b[3..].parse::<u32>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let pad = " ".repeat(lines[at].len() - lines[at].trim_start().len());
+        let ends = at + 2 + usize::from(lines.get(at + 2).is_some_and(|l| made(l) == padded));
+        lines.splice(
+            at..ends,
+            [format!("{pad}assembly {{ ptr{number} := {name} }}")],
+        );
+        let named = format!("ptr{number}");
+        for line in lines[at + 1..].iter_mut() {
+            let mut out = String::with_capacity(line.len());
+            let mut rest = line.as_str();
+            while let Some(found) = rest.find(&place) {
+                let after = &rest[found + place.len()..];
+                let whole = !rest[..found].ends_with(word) && !after.starts_with(word);
+                out.push_str(&rest[..found]);
+                out.push_str(if whole { &named } else { &place });
+                rest = after;
+            }
+            out.push_str(rest);
+            *line = out;
+        }
+        at += 1;
+    }
+    lines
 }
 
 /* A string put in memory to be handed to a helper. The printer shows it as a block, or
@@ -1225,6 +1324,45 @@ fn taken_first(lines: &[String], block: &str, first: usize, taking: usize) -> Op
     Some(out)
 }
 
+/* A compiler tests that the end of a new block fits, and the printer names that end by
+the block that would start there. Where the function never takes such a block the name
+is given nothing, so the test is given the end the taking of the block itself states. */
+fn ends_stated(mut lines: Vec<String>) -> Vec<String> {
+    let given = |name: &str, lines: &[String]| {
+        let assigned = [format!("{name} = "), format!("assembly {{ {name} := ")];
+        let gives = |l: &String| assigned.iter().any(|a| l.trim_start().starts_with(a));
+        lines.iter().any(gives)
+    };
+    for at in 0..lines.len() {
+        let code = lines[at].trim_start();
+        let test = code.strip_prefix("if ((");
+        let test = test.and_then(|t| t.strip_suffix(")) _panic(0x41);"));
+        let sides = test.and_then(|t| t.split_once(" || "));
+        let named = sides.and_then(|(one, other)| {
+            let (end, _) = [one, other]
+                .iter()
+                .find_map(|side| side.split_once(" > "))?;
+            let (_, block) = [one, other]
+                .iter()
+                .find_map(|side| side.split_once(" < "))?;
+            let follows = numbered_name(end, "ptr") == Some(end) && end != block;
+            follows.then(|| (end.to_string(), block.to_string()))
+        });
+        let Some((end, block)) = named.filter(|(end, _)| !given(end, &lines)) else {
+            continue;
+        };
+        let taking = format!("{block} = _free(); _take(");
+        let stated = lines.iter().find_map(|l| {
+            let rest = l.trim_start().strip_prefix(&taking)?;
+            Some(rest[..close_of(rest)?].to_string())
+        });
+        if let Some(stated) = stated {
+            lines[at] = renamed(&lines[at], &[(end, stated)]);
+        }
+    }
+    lines
+}
+
 /* Data for a call that is not shown by its values is laid out in free memory and read
 back as bytes. Free memory is whatever the compiler last left there, so a file may write
 to it and read it back only with nothing in between that makes the compiler use it. Where
@@ -1232,20 +1370,28 @@ that holds the block is named as the writes start and taken as the call is made.
 it does not the block stays unnamed, and the function fails to build and stays exact. */
 fn scratch_taken_for_its_call(mut lines: Vec<String>) -> Vec<String> {
     let indent = |l: &str| l.len() - l.trim_start().len();
-    let quiet = |l: &String| quiet(l, &[]);
+    // A failure handed on is copied to the first words of memory, not to free memory.
+    let handed_on =
+        "assembly { returndatacopy(0, 0, returndatasize()) revert(0, returndatasize()) }";
+    let quiet = |l: &String| quiet(l, &[]) || l.trim_start() == handed_on;
     let named = lines.iter().flat_map(|l| blocks_named(l));
     let named: BTreeSet<String> = named.map(str::to_string).collect();
     for block in named {
         let given = format!("{block} = ");
-        let read = format!("_range({block}, ");
+        // What a function gives back or fails with is read from memory the same way.
+        let readers = ["_range", "_return", "_revert"].map(|by| format!("{by}({block}, "));
+        let read_by = |l: &String| readers.iter().find(|read| l.contains(read.as_str()));
         let reads: Vec<usize> = (0..lines.len())
-            .filter(|i| lines[*i].contains(&read))
+            .filter(|i| read_by(&lines[*i]).is_some())
             .collect();
         let first = lines.iter().position(|l| mentions(l, &block));
         let (Some(first), [call]) = (first, reads.as_slice()) else {
             continue;
         };
         let call = *call;
+        let Some(read) = read_by(&lines[call]).cloned() else {
+            continue;
+        };
         let length = lines[call].split_once(&read).and_then(|(_, rest)| {
             let end = close_of(rest)?;
             (!rest[end..].contains(&read)).then(|| rest[..end].to_string())
@@ -2090,30 +2236,39 @@ fn closing(text: &str, open: char, close: char) -> Option<usize> {
 shows it as the slot in brackets. A file that is built reads and writes it as the code
 does. A slot that is then indexed is left as it is: the text does not say whether the
 index is a key or a place in a list. */
-fn through_slots(text: &str) -> String {
+fn through_slots(text: &str, framed: bool, layout: &str) -> String {
     fn word(c: char) -> bool {
         c.is_ascii_alphanumeric() || c == '_'
     }
-    fn read(text: &str) -> String {
+    /* A slot the layout could not declare is still named by its number in the text: one
+    at a hash, or one whose bytes are declared piece by piece and that is read here as
+    the whole word. It is read and written as the slot it is. */
+    let named = |name: &str| {
+        let number = name.starts_with(|c: char| c.is_ascii_digit()) && !name.contains('_');
+        number && !layout.contains(&format!(" stor_{name};"))
+    };
+    // Framed text names a slot whole, so what follows the brackets is done to the word.
+    let read = |text: &str| slots_read(text, framed, &named);
+    fn slots_read(text: &str, framed: bool, named: &dyn Fn(&str) -> bool) -> String {
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
         while let Some(at) = rest.find("stor") {
             let transient = rest[..at].ends_with('t');
             let start = at - usize::from(transient);
             let after = &rest[at + 4..];
-            let whole = |end: usize| !after[end..].starts_with(['[', '.']);
+            let whole = |end: usize| framed || !after[end..].starts_with(['[', '.']);
             let place = match after.strip_prefix('[') {
                 Some(inner) => closing(inner, '[', ']')
                     .filter(|end| whole(end + 2))
-                    .map(|end| (read(&inner[..end]), end + 2)),
-                None => after
-                    .strip_prefix('_')
-                    .filter(|_| transient)
-                    .and_then(|name| {
-                        let end = name.find(|c: char| !word(c)).unwrap_or(name.len());
-                        let number = name.starts_with(|c: char| c.is_ascii_digit());
-                        (number && whole(end + 1)).then(|| (name[..end].to_string(), end + 1))
-                    }),
+                    .map(|end| (slots_read(&inner[..end], framed, named), end + 2)),
+                None => after.strip_prefix('_').and_then(|name| {
+                    let end = name.find(|c: char| !word(c)).unwrap_or(name.len());
+                    let number = match transient {
+                        true => name.starts_with(|c: char| c.is_ascii_digit()),
+                        false => named(&name[..end]),
+                    };
+                    (number && whole(end + 1)).then(|| (name[..end].to_string(), end + 1))
+                }),
             };
             match place.filter(|_| !rest[..start].ends_with(word)) {
                 Some((slot, used)) => {
@@ -2143,7 +2298,11 @@ fn through_slots(text: &str) -> String {
             let number = name.starts_with(|c: char| c.is_ascii_digit()) && name.chars().all(word);
             number.then_some(("_tstore", name, value))
         };
-        let (writer, slot, value) = worked_out.or_else(fixed)?;
+        let undeclared = || {
+            let (name, value) = code.strip_prefix("stor_")?.split_once(" = ")?;
+            (name.chars().all(word) && named(name)).then_some(("_sstore", name, value))
+        };
+        let (writer, slot, value) = worked_out.or_else(fixed).or_else(undeclared)?;
         let one = !value.contains(';');
         one.then(|| format!("{writer}({}, {});", read(slot), read(value)))
     };
@@ -2637,6 +2796,58 @@ fn past_addresses(code: &str) -> &str {
 /* The printer marks arithmetic the code does not test for overflow. A file can say so
 only for a whole statement. A statement goes in an unchecked block when every sum in it
 is marked, as a block around one that is tested would stop the test. */
+/* Arithmetic that must not be tested, inside a line that also has arithmetic that must,
+or a text. A file can only mark a whole statement, so the untested part is worked out
+on a line of its own just before, and the line reads the result. That is the same where
+the line works everything out whichever way it goes: not in a test with `&&`, `||` or
+`?`, where a part may never be reached, and not in the test of a loop. */
+fn unchecked_ahead(line: &str, at: usize) -> Option<String> {
+    const MARK: &str = "unchecked(";
+    let code = line.trim_start();
+    let indent = &line[..line.len() - code.len()];
+    let simple = code.ends_with(';') || (code.starts_with("if (") && code.ends_with('{'));
+    // Marks are looked for outside texts, which may hold anything.
+    let mut outside = String::new();
+    for (i, part) in code.split('"').enumerate() {
+        outside.push_str(&match i % 2 {
+            0 => part.to_string(),
+            _ => "_".repeat(part.len() + 2),
+        });
+    }
+    let outside = match code.matches('"').count() % 2 {
+        0 => outside,
+        _ => return None,
+    };
+    let either = [" && ", " || ", " ? "]
+        .iter()
+        .any(|way| outside.contains(way));
+    if !simple || either || !outside.contains(MARK) {
+        return None;
+    }
+    let (mut ahead, mut reads, mut from) = (String::new(), String::new(), 0);
+    let mut count = 0;
+    while let Some(found) = outside[from..].find(MARK) {
+        let start = from + found;
+        let joined = outside[..start].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        let inner = &outside[start + MARK.len()..];
+        let end = close_of(inner)?;
+        let worked = code[start + MARK.len()..start + MARK.len() + end].replace(MARK, "(");
+        if joined || worked.contains("checked(") || worked.contains('"') {
+            return None;
+        }
+        let name = format!("u{at}_{count}");
+        count += 1;
+        ahead.push_str(&format!(
+            "{indent}uint256 {name};\n{indent}unchecked {{ {name} = {worked}; }}\n"
+        ));
+        reads.push_str(&code[from..start]);
+        reads.push_str(&name);
+        from = start + MARK.len() + end + 1;
+    }
+    reads.push_str(&code[from..]);
+    Some(format!("{ahead}{indent}{reads}"))
+}
+
 fn unchecked_statement(line: &str) -> String {
     const MARK: &str = "unchecked(";
     let code = line.trim_start();
@@ -4296,7 +4507,14 @@ mod tests {
                     require(tstor_0 != prev_tstor_0);\n        v1 = stor[arg0][v2];";
         let want = "        _sstore(arg0 + 1, _sload(arg0) - 1);\n        _tstore(0, 1);\n        \
                     require(_tload(0) != prev_tstor_0);\n        v1 = stor[arg0][v2];";
-        assert_eq!(through_slots(text), want);
+        assert_eq!(through_slots(text, false, ""), want);
+        let whole = "        uint256 prev_stor_0 = stor_0;\n        stor_0x3a = stor_5 + stor_0_1;";
+        let read =
+            "        uint256 prev_stor_0 = _sload(0);\n        _sstore(0x3a, stor_5 + stor_0_1);";
+        assert_eq!(through_slots(whole, false, "    uint256 stor_5;\n"), read);
+        let called = "        (ok, ) = stor[v1 + 6].call(\"\");";
+        let whole = "        (ok, ) = _sload(v1 + 6).call(\"\");";
+        assert_eq!(through_slots(called, true, ""), whole);
     }
 
     #[test]
@@ -4416,6 +4634,25 @@ mod tests {
     }
 
     #[test]
+    fn untested_arithmetic_inside_a_line_is_worked_out_ahead_of_it() {
+        let mixed = "        emit Sent(\"a(b)\", unchecked(x - 20), y + 1);";
+        let want = "        uint256 u3_0;\n        unchecked { u3_0 = x - 20; }\n        \
+                    emit Sent(\"a(b)\", u3_0, y + 1);";
+        assert_eq!(unchecked_ahead(mixed, 3).as_deref(), Some(want));
+        let tested = "        if (unchecked(a + b) < c) {";
+        assert!(unchecked_ahead(tested, 0).is_some_and(|out| out.ends_with("if (u0_0 < c) {")));
+        // A part that may never be reached is not worked out before it is known to be.
+        assert_eq!(
+            unchecked_ahead("        x = a != 0 && unchecked(b / a) > c;", 0),
+            None
+        );
+        assert_eq!(
+            unchecked_ahead("        while (i < unchecked(n - 1)) {", 0),
+            None
+        );
+    }
+
+    #[test]
     fn a_header_the_compiler_finds_wrong_says_what_the_function_needs() {
         let text = "contract C {\n    function f() private pure returns (uint256) {\n        \
                     return total;\n    }\n}\n"
@@ -4441,6 +4678,35 @@ mod tests {
             .text
             .contains("function f() private returns (uint256) {"));
         assert_eq!(mended(draft, &mends).text, free.text);
+    }
+
+    #[test]
+    fn data_laid_out_for_what_a_function_gives_back_is_named_as_it_starts() {
+        let line = |text: &str| format!("        {text}");
+        let laid = vec![
+            line("_store(ptr2, 32);"),
+            line("_store(ptr2 + 32, v1);"),
+            line("_return(ptr2, 64);"),
+        ];
+        let named = scratch_taken_for_its_call(laid);
+        assert_eq!(named[0], line("ptr2 = _free();"));
+        assert_eq!(named[3], line("_take(ptr2 + (64));"));
+        assert_eq!(named[4], line("_return(ptr2, 64);"));
+    }
+
+    #[test]
+    fn a_test_of_where_a_block_ends_names_the_end_its_taking_states() {
+        let line = |text: &str| format!("        {text}");
+        let tested = vec![
+            line("ptr2 = _free(); _take(ptr2 + 96); _store(ptr2, 36);"),
+            line("if ((ptr3 > type(uint64).max || ptr3 < ptr2)) _panic(0x41);"),
+        ];
+        let stated = ends_stated(tested.clone());
+        let want = "if ((ptr2 + 96 > type(uint64).max || ptr2 + 96 < ptr2)) _panic(0x41);";
+        assert_eq!(stated[1], line(want));
+        let mut taken = tested;
+        taken.push(line("ptr3 = _free(); _take(ptr3 + 32);"));
+        assert_eq!(ends_stated(taken.clone()), taken);
     }
 
     #[test]

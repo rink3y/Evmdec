@@ -2263,6 +2263,19 @@ pub fn note_block_lengths(l: &Lifted, n: &mut Names) {
             *known = known.filter(|k| Some(*k) == fixed);
         }
     }
+    // What a function gives back or fails with is laid out the same way, and read as
+    // the function ends.
+    for nd in &l.nodes {
+        if let Term::Return {
+            off, data: None, ..
+        }
+        | Term::Revert {
+            off, data: None, ..
+        } = &nd.term
+        {
+            laid_out.extend(block_ref(*off, n).filter(|(_, at)| at.is_zero()));
+        }
+    }
     n.lengths = lengths
         .into_iter()
         .filter_map(|(number, length)| Some((number, length?)))

@@ -416,9 +416,24 @@ fn run(cli: Cli) -> Result<()> {
                     verbose,
                 },
             );
+            let c = evmdec::decompile::decompile(&code, &Options::default());
+            let walked = evmdec::walk::walk(&c, runs);
             if json {
-                println!("{}", serde_json::to_string_pretty(&st)?);
+                let mut all = serde_json::to_value(&st)?;
+                all["walk"] = serde_json::to_value(&walked)?;
+                println!("{}", serde_json::to_string_pretty(&all)?);
             } else {
+                println!(
+                    "graph walked beside {} runs: {} steps and {} calls, {} runs left unsure, {} off the graph",
+                    walked.runs,
+                    walked.steps,
+                    walked.calls,
+                    walked.unsure,
+                    walked.off.len()
+                );
+                for said in walked.off.iter().take(20) {
+                    println!("  {said}");
+                }
                 println!(
                     "blocks={} runs={} agree={} mismatch={} inconclusive={}",
                     st.blocks, st.runs, st.agree, st.mismatch, st.inconclusive

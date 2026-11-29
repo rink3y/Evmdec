@@ -205,6 +205,10 @@ pub struct Contract {
     pub composite: Option<Composite>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diamond_lookup: Option<DiamondLookup>,
+    // The graph the functions were read from, kept for the check that walks it beside
+    // a run of the code.
+    #[serde(skip)]
+    pub graph: Option<std::rc::Rc<(Program, Recovered)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -1467,6 +1471,7 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
         parts: Vec::new(),
         composite: None,
         diamond_lookup,
+        graph: Some(std::rc::Rc::new((prog, rec))),
     };
     c.source = render(&c, "Contract");
     c

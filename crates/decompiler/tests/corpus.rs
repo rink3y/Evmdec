@@ -949,6 +949,25 @@ fn a_loop_that_pushes_by_count_ends_once() {
 }
 
 #[test]
+fn every_step_of_a_real_run_is_a_step_of_the_graph() {
+    for path in [
+        "../../testdata/mainnet/weth9.hex",
+        "../../testdata/mainnet/curve_3pool_vyper.hex",
+        "../../testdata/mainnet/univ2_pair.hex",
+    ] {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);
+        let code = evmdec::hex::decode(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+        let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+        let walked = evmdec::walk::walk(&c, 4);
+        assert!(
+            walked.steps > 500 && walked.calls > 10,
+            "{path:?}: {walked:?}"
+        );
+        assert!(walked.off.is_empty(), "{path:?}: {:?}", walked.off);
+    }
+}
+
+#[test]
 fn stores_nothing_reads_are_left_out() {
     let source = |path: &str| {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);

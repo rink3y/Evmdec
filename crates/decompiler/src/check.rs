@@ -250,6 +250,7 @@ fn run(
     input: &Input,
     steps: usize,
     mut reached: Option<&mut HashSet<(usize, bool)>>,
+    mut seen: Option<&mut dyn FnMut(&Machine<'_>)>,
 ) -> Ran {
     let targets = jump_targets(code);
     let this = U256::from_u64(THIS);
@@ -275,6 +276,9 @@ fn run(
             if m.pc >= code.len() {
                 let effect = settled(&m, input, true, Vec::new(), calls);
                 break 'ran Some(effect);
+            }
+            if let Some(seen) = seen.as_deref_mut() {
+                seen(&m);
             }
             let top = m.stack.iter().rev().copied();
             match (code[m.pc], top.collect::<Vec<_>>().as_slice()) {
@@ -712,7 +716,7 @@ pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize
             if entry.loose && !input.well_formed {
                 continue;
             }
-            let a = run(original, &input, STEPS, Some(&mut reached));
+            let a = run(original, &input, STEPS, Some(&mut reached), None);
             // The last comparisons of a run are the ones that decided how it ended.
             if depth < DEPTH {
                 for change in a.wanted.iter().rev().take(FOLLOWED) {
@@ -737,7 +741,7 @@ pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize
             if let (Some(under), Some(called)) = (entry.under, asked.calldata.get_mut(..4)) {
                 called.copy_from_slice(&under.to_be_bytes());
             }
-            let b = run(candidate, &asked, budget, None);
+            let b = run(candidate, &asked, budget, None, None);
             let Some(b) = b.effect else {
                 // A source still running at many times the steps the original took to end
                 // does not do what the original does.
@@ -768,6 +772,24 @@ pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize
         functions,
         branches_reached: reached.len(),
         branches: branches(original),
+    }
+}
+
+/* The calls a comparison would make, run on one code alone. Each instruction is shown
+before it runs, and `None` is shown where a new call starts. */
+pub(crate) fn watched(
+    code: &[u8],
+    entries: &[Entry],
+    runs: usize,
+    seen: &mut dyn FnMut(Option<&Machine<'_>>),
+) {
+    for entry in entries {
+        let mut rng = Rng::new(u64::from(entry.selector.unwrap_or(0)) ^ 0x5eed_c0de);
+        for _ in 0..runs {
+            let input = draw(entry, &mut rng);
+            seen(None);
+            run(code, &input, STEPS, None, Some(&mut |m| seen(Some(m))));
+        }
     }
 }
 

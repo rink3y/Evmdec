@@ -16,6 +16,8 @@ const GAS_STEP: u64 = 1_000;
 const THIS: u64 = 0xc0de_c0de;
 const ACTORS: [u64; 3] = [0xa11ce, 0xb0b0, 0xca401];
 const IDENTITY: u64 = 4;
+// The contracts the chain itself provides sit at the addresses up to this one.
+const LAST_BUILT_IN: u64 = 0x11;
 const ORIGIN: u64 = 0x0419;
 const SHOWN_CALLDATA: usize = 1024;
 const NOTED: usize = 64;
@@ -337,15 +339,24 @@ fn run(
                     let call = m.calls[i].clone();
                     // Old compilers copy memory by calling the identity contract and new ones
                     // use one instruction. The copy is not something another account sees.
-                    let (success, data) = if call.addr == U256::from_u64(IDENTITY) {
+                    // A call goes to the low twenty bytes of the word it is given, whatever
+                    // the code left above them.
+                    let to = call.addr & low_bits(160);
+                    let (success, data) = if to == U256::from_u64(IDENTITY) {
                         (true, call.input)
                     } else {
-                        let said = answer(input.seed, calls.len());
+                        // An account that holds no code answers nothing and never fails.
+                        // The first few addresses hold none and answer all the same.
+                        let built_in = to <= U256::from_u64(LAST_BUILT_IN) && !to.is_zero();
+                        let said = match host.extcodesize(to).is_zero() && !built_in {
+                            true => (true, Vec::new()),
+                            false => answer(input.seed, calls.len()),
+                        };
                         let room = call.out_len.as_usize();
                         short |= said.0 && room.is_none_or(|n| said.1.len() < n);
                         calls.push(Called {
                             kind: call.kind,
-                            to: call.addr,
+                            to,
                             value: call.value,
                             input: call.input,
                         });
@@ -841,6 +852,19 @@ mod tests {
         let report = compare(&stops, &other, &raw(), 16);
         let said = report.functions[0].differs.as_deref().unwrap_or("");
         assert!(said.starts_with("storage slot 0x0"), "{said}");
+    }
+
+    #[test]
+    fn a_call_goes_to_the_low_twenty_bytes_of_its_address() {
+        let called = |address: &str| {
+            let code = format!("600060006000600060007f{address}5af100");
+            crate::hex::decode(&code).unwrap()
+        };
+        let clean = called(&format!("{:0>64}", "beef"));
+        let dirty = called(&format!("{:0>64}", format!("01{:0>40}", "beef")));
+        let other = called(&format!("{:0>64}", "dead"));
+        assert!(compare(&dirty, &clean, &raw(), 16).equal());
+        assert!(!compare(&dirty, &other, &raw(), 16).equal());
     }
 
     #[test]

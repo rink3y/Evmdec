@@ -1772,6 +1772,26 @@ fn asked(message: &str, value: &str) -> Option<String> {
             return stated.map(|given| format!("{kept}{given}"));
         }
     }
+    // A contract or a payable address is made from an address, not from a number.
+    let made = message
+        .strip_prefix("Explicit type conversion not allowed from \"")
+        .and_then(|rest| rest.split_once("\" to \""))
+        .and_then(|(from, to)| {
+            let to = to.split('"').next().unwrap_or(to);
+            let (maker, given) = value.strip_suffix(')')?.split_once('(')?;
+            let holder = to.starts_with("contract ") || to == "address payable";
+            // A few bytes are the first bytes of a word, not a number cut short.
+            let first_bytes = to.starts_with("bytes") && to != "bytes32";
+            let stated = match (holder, first_bytes) {
+                (true, _) => converted(from, "address", given)?,
+                (false, true) => converted(from, "bytes32", given)?,
+                (false, false) => return None,
+            };
+            Some(format!("{maker}({stated})"))
+        });
+    if made.is_some() {
+        return made;
+    }
     let member = message.strip_prefix("Member \"").and_then(|rest| {
         let (name, rest) =
             rest.split_once("\" not found or not visible after argument-dependent lookup in ")?;
@@ -1830,9 +1850,11 @@ fn edited(draft: &Draft, mut edits: Vec<(usize, usize, String)>) -> Option<Draft
     let (mut text, mut spans) = (draft.text.clone(), draft.spans.clone());
     let mut low = usize::MAX;
     for (start, end, new) in edits {
-        let inside = spans
-            .iter()
-            .any(|(from, to, _)| *from <= start && end <= *to);
+        // The header of a helper stands just before what is kept as the helper.
+        let line = text.get(..start).and_then(|before| before.rfind('\n'));
+        let header = text[line.map_or(0, |at| at + 1)..].starts_with("    function ");
+        let within = |(from, to, _): &(usize, usize, usize)| *from <= start && end <= *to;
+        let inside = header || spans.iter().any(within);
         if end > low || !inside || text.get(start..end).is_none() {
             continue;
         }
@@ -1861,14 +1883,19 @@ fn lines_of(draft: &Draft) -> impl Iterator<Item = (usize, Option<usize>, &str)>
             .spans
             .iter()
             .find(|(from, to, _)| *from <= start && start < *to);
-        (start, within.map(|(_, _, i)| *i), line)
+        let headed = || {
+            let after = draft.spans.iter().filter(|(from, _, _)| *from >= start);
+            let next = after.min_by_key(|(from, _, _)| *from);
+            next.filter(|_| line.starts_with("    function "))
+        };
+        (start, within.or_else(headed).map(|(_, _, i)| *i), line)
     })
 }
 
 type Mends = BTreeMap<(usize, String), String>;
 
 // How often the compiler is asked again about one draft after its conversions are stated.
-const CONVERSIONS: usize = 6;
+const CONVERSIONS: usize = 24;
 
 /* A line the compiler was satisfied by once is written that way each time the file is
 made again, so the compiler is asked about it once. */
@@ -1887,6 +1914,44 @@ fn mended(draft: Draft, mends: &Mends) -> Draft {
     edited(&draft, known).unwrap_or(draft)
 }
 
+/* A function the printer declared as reading nothing, or changing nothing, where the
+compiler finds that it does: the word in its header that says so, and what stands there
+after. The compiler names what the function needs. */
+fn declared_wrong(draft: &Draft, at: usize, message: &str) -> Option<(usize, usize, String)> {
+    // A function that reads the ether it was sent takes ether, whatever its header said.
+    let from = draft.text.get(..at)?.rfind("\n    function ")? + 1;
+    if message.starts_with("\"msg.value\" and \"callvalue()\" can only be used in payable") {
+        let head = &draft.text[from..at];
+        let head = &head[..head.find(" {\n")?];
+        let stated = [" external view", " external pure", " external"];
+        let (found, word) = stated.iter().find_map(|w| Some((head.find(w)?, *w)))?;
+        let paid = (!head.contains(" payable")).then(|| " external payable".to_string())?;
+        return Some((from + found, from + found + word.len(), paid));
+    }
+    let worded = [
+        ("Function declared as ", ", but this expression"),
+        (
+            "Function cannot be declared as ",
+            " because this expression",
+        ),
+    ];
+    let (was, rest) = worded
+        .iter()
+        .find_map(|(opens, then)| message.strip_prefix(opens)?.split_once(then))?;
+    let needs = match rest.contains("requires \"view\"") || rest.contains("reads from") {
+        true => " view",
+        false if rest.contains("modifies the state") => "",
+        false => return None,
+    };
+    let head = &draft.text[from..at];
+    let head = &head[..head.find(" {\n")?];
+    let word = format!(" {was}");
+    let found = head
+        .rfind(&word)
+        .filter(|_| matches!(was, "pure" | "view"))?;
+    Some((from + found, from + found + word.len(), needs.to_string()))
+}
+
 /* The draft with every conversion the compiler asked for stated, and those conversions
 remembered by the line they were made on. */
 fn converting(
@@ -1896,9 +1961,13 @@ fn converting(
 ) -> Option<Draft> {
     let stated = errors.iter().filter_map(|(start, end, message)| {
         let value = draft.text.get(*start..*end)?;
-        Some((*start, *end, asked(message, value)?))
+        let converted = asked(message, value).map(|new| (*start, *end, new));
+        converted.or_else(|| declared_wrong(draft, *start, message))
     });
-    let better = edited(draft, stated.collect())?;
+    let mut stated: Vec<(usize, usize, String)> = stated.collect();
+    stated.sort();
+    stated.dedup();
+    let better = edited(draft, stated)?;
     let before = lines_of(draft).zip(better.text.split('\n'));
     for ((_, within, old), new) in before.filter(|((_, _, old), new)| old != new) {
         if let Some(function) = within {
@@ -4344,6 +4413,34 @@ mod tests {
         let text = "        success_2 = identity.staticcall(_range(0x80, 32));";
         let want = "        (success_2, ) = address(4).staticcall(_range(0x80, 32));";
         assert_eq!(copies_called(text), want);
+    }
+
+    #[test]
+    fn a_header_the_compiler_finds_wrong_says_what_the_function_needs() {
+        let text = "contract C {\n    function f() private pure returns (uint256) {\n        \
+                    return total;\n    }\n}\n"
+            .to_string();
+        let body = text.find("        return").unwrap();
+        let draft = Draft {
+            text,
+            spans: vec![(body, body + 22, 0)],
+        };
+        let reads = "Function declared as pure, but this expression (potentially) reads from the \
+                     environment or state and thus requires \"view\".";
+        let mut mends = Mends::new();
+        let at = draft.text.find("total").unwrap();
+        let better = converting(&draft, &[(at, at + 5, reads.to_string())], &mut mends).unwrap();
+        assert!(better
+            .text
+            .contains("function f() private view returns (uint256) {"));
+        let writes = "Function cannot be declared as view because this expression (potentially) \
+                      modifies the state.";
+        let at = better.text.find("total").unwrap();
+        let free = converting(&better, &[(at, at + 5, writes.to_string())], &mut mends).unwrap();
+        assert!(free
+            .text
+            .contains("function f() private returns (uint256) {"));
+        assert_eq!(mended(draft, &mends).text, free.text);
     }
 
     #[test]

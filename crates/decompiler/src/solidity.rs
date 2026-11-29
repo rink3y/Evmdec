@@ -1062,9 +1062,23 @@ fn without_scratch_before_taking(mut lines: Vec<String>) -> Vec<String> {
             .collect();
         if loose.iter().all(|i| scratch(*i)) {
             loose.into_iter().for_each(|i| dropped[i] = true);
-        } else {
-            for t in takings {
-                lines[t] = format!("{}{block} = mem[64];", " ".repeat(indent(&lines[t])));
+            continue;
+        }
+        let ahead = match (loose.first(), takings.as_slice()) {
+            (Some(first), [taking]) if loose.iter().all(|i| i < taking) => {
+                taken_first(&lines, &block, *first, *taking).map(|moved| (moved, *first, *taking))
+            }
+            _ => None,
+        };
+        match ahead {
+            Some((moved, first, taking)) => {
+                lines = moved;
+                dropped[first..=taking].rotate_right(1);
+            }
+            None => {
+                for t in takings {
+                    lines[t] = format!("{}{block} = mem[64];", " ".repeat(indent(&lines[t])));
+                }
             }
         }
     }
@@ -1075,35 +1089,133 @@ fn without_scratch_before_taking(mut lines: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+// What a line may call and still leave free memory as it found it.
+const QUIET: [&str; 12] = [
+    "_memory",
+    "_store",
+    "_store8",
+    "_copy",
+    "_copy_calldata",
+    "_copy_returned",
+    "_calldata",
+    "_returndatasize",
+    "_word",
+    "require",
+    "if",
+    "while",
+];
+
+fn quiet(line: &str, also: &[&str]) -> bool {
+    let called = line.match_indices('(').map(|(at, _)| {
+        let mut name = line[..at].rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        name.next().unwrap_or("")
+    });
+    let mut called = called.filter(|name| !name.is_empty());
+    let known = |name: &str| QUIET.contains(&name) || also.contains(&name) || elementary(name);
+    !line.contains('"') && called.all(known)
+}
+
+fn split_top<'a>(text: &'a str, at: &str) -> Option<(&'a str, &'a str)> {
+    let mut depth = 0i32;
+    let found = text.char_indices().find(|(i, c)| {
+        depth += i32::from(matches!(c, '(' | '[')) - i32::from(matches!(c, ')' | ']'));
+        depth == 0 && text[*i..].starts_with(at)
+    });
+    found.map(|(i, _)| (&text[..i], &text[i + at.len()..]))
+}
+
+/* A write to memory in the notation of the draft, as the call that makes it. A copy
+from past the end of the code brings zeros, as one from past the end of the call data
+does, and a file has that one. */
+fn raw_write(code: &str) -> Option<String> {
+    let inner = code.strip_prefix("mem[")?;
+    let end = closing(inner, '[', ']')?;
+    let value = inner[end + 1..].strip_prefix(" = ")?.strip_suffix(';')?;
+    let Some((to, size)) = split_top(&inner[..end], ":+") else {
+        return Some(format!("_store({}, {value});", &inner[..end]));
+    };
+    let source = |opened: &str| {
+        let from = value.strip_prefix(opened)?.strip_suffix(']')?;
+        split_top(from, ":+").filter(|(_, length)| *length == size)
+    };
+    let copy = |with: &str, from: &str| format!("{with}({to}, {from}, {size});");
+    let own = source("address(this).code[");
+    let zeros = own.filter(|(from, _)| *from == "address(this).code.length");
+    let copied = [
+        source("msg.data[").map(|(from, _)| copy("_copy_calldata", from)),
+        source("returndata[").map(|(from, _)| copy("_copy_returned", from)),
+        source("mem[").map(|(from, _)| copy("_copy", from)),
+        zeros.map(|_| copy("_copy_calldata", "msg.data.length")),
+    ];
+    copied.into_iter().flatten().next()
+}
+
+/* A compiler tests that a new block fits before it takes it, and code may write a block
+before it takes it. Either names the block ahead of its taking. Nothing is lost by taking
+it first, where the lines between do nothing but that test and those writes, and the end
+of the block is known as they start. The test names the end by the block that would
+follow, which this function never takes, so it is given the end the taking states. */
+fn taken_first(lines: &[String], block: &str, first: usize, taking: usize) -> Option<Vec<String>> {
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let taken = lines[taking].trim_start();
+    let end = taken.strip_prefix(&format!("{block} = _free(); _take("))?;
+    let end = end.strip_suffix(");")?;
+    let plain = end
+        .match_indices('(')
+        .all(|(at, _)| !end[..at].ends_with(word));
+    let between = &lines[first..taking];
+    let level = indent(&lines[taking]);
+    let inside = indent(&lines[first]) == level && between.iter().all(|l| indent(l) >= level);
+    let calm = between.iter().all(|l| quiet(l, &["_panic", "type"]));
+    let gives = |l: &String, name: &str| {
+        let left = l
+            .trim_start()
+            .split_once(" = ")
+            .map_or("", |(left, _)| left);
+        left.rsplit(' ').next() == Some(name)
+    };
+    let names = end.split(|c: char| !word(c)).filter(|w| !w.is_empty());
+    let mut names = names.filter(|w| *w != block && !w.starts_with(|c: char| c.is_ascii_digit()));
+    let known = names.all(|name| !between.iter().any(|l| gives(l, name)));
+    if !(plain && inside && calm && known) {
+        return None;
+    }
+    let tested = |code: &str| -> Option<String> {
+        let test = code
+            .strip_prefix("if ((")?
+            .strip_suffix(")) _panic(0x41);")?;
+        let (one, other) = test.split_once(" || ")?;
+        let sides = [one.split_once(" > "), other.split_once(" > ")];
+        let (new_end, _) = sides.into_iter().flatten().next()?;
+        let follows = numbered_name(new_end, "ptr") == Some(new_end) && new_end != block;
+        let given = lines.iter().any(|l| gives(l, new_end));
+        (follows && !given).then(|| renamed(code, &[(new_end.into(), end.into())]))
+    };
+    let mut out: Vec<String> = lines[..first].to_vec();
+    out.push(lines[taking].clone());
+    for line in between {
+        let code = line.trim_start();
+        let pad = &line[..line.len() - code.len()];
+        let written = written_block(line) == Some(block);
+        let shown = match written {
+            true => raw_write(code),
+            false => tested(code),
+        };
+        out.push(shown.map_or(line.clone(), |code| format!("{pad}{code}")));
+    }
+    out.extend_from_slice(&lines[taking + 1..]);
+    Some(out)
+}
+
 /* Data for a call that is not shown by its values is laid out in free memory and read
 back as bytes. Free memory is whatever the compiler last left there, so a file may write
 to it and read it back only with nothing in between that makes the compiler use it. Where
 that holds the block is named as the writes start and taken as the call is made. Where
 it does not the block stays unnamed, and the function fails to build and stays exact. */
 fn scratch_taken_for_its_call(mut lines: Vec<String>) -> Vec<String> {
-    const QUIET: [&str; 12] = [
-        "_memory",
-        "_store",
-        "_store8",
-        "_copy",
-        "_copy_calldata",
-        "_copy_returned",
-        "_calldata",
-        "_returndatasize",
-        "_word",
-        "require",
-        "if",
-        "while",
-    ];
     let indent = |l: &str| l.len() - l.trim_start().len();
-    let quiet = |l: &String| {
-        let called = l.match_indices('(').map(|(at, _)| {
-            let mut name = l[..at].rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-            name.next().unwrap_or("")
-        });
-        let mut called = called.filter(|name| !name.is_empty());
-        !l.contains('"') && called.all(|name| QUIET.contains(&name) || elementary(name))
-    };
+    let quiet = |l: &String| quiet(l, &[]);
     let named = lines.iter().flat_map(|l| blocks_named(l));
     let named: BTreeSet<String> = named.map(str::to_string).collect();
     for block in named {
@@ -3767,6 +3879,44 @@ mod tests {
         let want = "        _sstore(arg0 + 1, _sload(arg0) - 1);\n        _tstore(0, 1);\n        \
                     require(_tload(0) != prev_tstor_0);\n        v1 = stor[arg0][v2];";
         assert_eq!(through_slots(text), want);
+    }
+
+    #[test]
+    fn a_block_tested_or_written_before_it_is_taken_is_taken_first() {
+        let line = |text: &str| format!("        {text}");
+        let tested = vec![
+            line("if ((ptr2 > type(uint64).max || ptr2 < ptr1)) _panic(0x41);"),
+            line("mem[ptr1:+32] = msg.data[4:+32];"),
+            line("ptr1 = _free(); _take(ptr1 + 64);"),
+            line("return ptr1;"),
+        ];
+        let want = vec![
+            line("ptr1 = _free(); _take(ptr1 + 64);"),
+            line("if ((ptr1 + 64 > type(uint64).max || ptr1 + 64 < ptr1)) _panic(0x41);"),
+            line("_copy_calldata(ptr1, 4, 32);"),
+            line("return ptr1;"),
+        ];
+        assert_eq!(without_scratch_before_taking(tested), want);
+        // An end that is worked out between the first line and the taking is not known
+        // as the lines start, so the block stays where the code takes it.
+        let late = vec![
+            line("mem[ptr1] = 5;"),
+            line("v1 = f(ptr1);"),
+            line("ptr1 = _free(); _take(ptr1 + v1);"),
+        ];
+        let kept = without_scratch_before_taking(late.clone());
+        assert_eq!(kept[2], line("ptr1 = mem[64];"));
+        assert_eq!(
+            raw_write("mem[0x80] = v1;").as_deref(),
+            Some("_store(0x80, v1);")
+        );
+        let zeros = "mem[ptr1:+64] = address(this).code[address(this).code.length:+64];";
+        let filled = "_copy_calldata(ptr1, msg.data.length, 64);";
+        assert_eq!(raw_write(zeros).as_deref(), Some(filled));
+        assert_eq!(
+            raw_write("mem[ptr1:+64] = address(this).code[5:+64];"),
+            None
+        );
     }
 
     #[test]

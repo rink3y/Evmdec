@@ -76,6 +76,8 @@ struct Input {
     unset: bool,
     well_formed: bool,
     seed: u64,
+    // The first word an outside call answers with, where a comparison asked for one.
+    answers: BTreeMap<usize, U256>,
 }
 
 /* One thing about a call to set so that a comparison the code made comes out equal.
@@ -88,6 +90,7 @@ enum Change {
     Timestamp(U256),
     Argument(usize, U256),
     Stored(U256, U256),
+    Answer(usize, U256),
 }
 
 impl Input {
@@ -103,6 +106,9 @@ impl Input {
             Change::Stored(slot, v) => {
                 next.stored.insert(*slot, *v);
             }
+            Change::Answer(call, v) => {
+                next.answers.insert(*call, *v);
+            }
         }
         next
     }
@@ -112,7 +118,13 @@ impl Input {
         set.unwrap_or_else(|| host.storage(slot))
     }
 
-    fn changes(&self, loads: &[(U256, U256)], mine: U256, other: U256) -> Vec<Change> {
+    fn changes(
+        &self,
+        loads: &[(U256, U256)],
+        answered: &[(usize, U256)],
+        mine: U256,
+        other: U256,
+    ) -> Vec<Change> {
         let mut found = Vec::new();
         if mine == self.caller && other.bits() <= 160 {
             found.push(Change::Caller(other));
@@ -131,6 +143,8 @@ impl Input {
         }
         let read = loads.iter().filter(|(_, value)| *value == mine);
         found.extend(read.map(|(slot, _)| Change::Stored(*slot, other)));
+        let said = answered.iter().filter(|(_, value)| *value == mine);
+        found.extend(said.map(|(call, _)| Change::Answer(*call, other)));
         found
     }
 }
@@ -266,6 +280,7 @@ fn run(
     m.storage = input.stored.iter().map(|(k, v)| (*k, *v)).collect();
     let mut calls: Vec<Called> = Vec::new();
     let mut loads: Vec<(U256, U256)> = Vec::new();
+    let mut answered: Vec<(usize, U256)> = Vec::new();
     let mut wanted: Vec<Change> = Vec::new();
     let mut short = false;
     let mut gas_read = 0u64;
@@ -290,7 +305,7 @@ fn run(
                         if mine.is_zero() {
                             continue;
                         }
-                        for change in input.changes(&loads, mine, other) {
+                        for change in input.changes(&loads, &answered, mine, other) {
                             wanted.retain(|w| *w != change);
                             wanted.push(change);
                         }
@@ -355,10 +370,17 @@ fn run(
                         // An account that holds no code answers nothing and never fails.
                         // The first few addresses hold none and answer all the same.
                         let built_in = to <= U256::from_u64(LAST_BUILT_IN) && !to.is_zero();
-                        let said = match host.extcodesize(to).is_zero() && !built_in {
-                            true => (true, Vec::new()),
-                            false => answer(input.seed, calls.len()),
+                        let asked = input.answers.get(&calls.len());
+                        let said = match (host.extcodesize(to).is_zero() && !built_in, asked) {
+                            (true, _) => (true, Vec::new()),
+                            (false, Some(first)) => (true, word(*first)),
+                            (false, None) => answer(input.seed, calls.len()),
                         };
+                        if let (Some(first), true) =
+                            (said.1.first_chunk::<32>(), answered.len() < NOTED)
+                        {
+                            answered.push((calls.len(), U256::from_be_bytes(first)));
+                        }
                         let room = call.out_len.as_usize();
                         short |= said.0 && room.is_none_or(|n| said.1.len() < n);
                         calls.push(Called {
@@ -616,6 +638,7 @@ fn draw(entry: &Entry, rng: &mut Rng) -> Input {
         unset: below(rng, 4) == 0,
         well_formed,
         seed,
+        answers: BTreeMap::new(),
     }
 }
 
@@ -922,6 +945,19 @@ mod tests {
         };
         assert!(compare(&original, &source, &[entry(Some(0xaabb_ccdd))], 16).equal());
         assert!(!compare(&original, &source, &[entry(None)], 16).equal());
+    }
+
+    #[test]
+    fn an_answer_a_comparison_asks_for_is_given() {
+        let asks =
+            "6020600060006000600061beef5af150611234600051146".to_string() + "01b57005b600160005500";
+        let code = crate::hex::decode(&asks).unwrap();
+        let report = compare(&code, &code, &raw(), 16);
+        assert!(report.equal());
+        assert_eq!(
+            report.branches_reached, 2,
+            "the answer 0x1234 is never drawn by chance"
+        );
     }
 
     #[test]

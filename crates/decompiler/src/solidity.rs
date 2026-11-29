@@ -4273,12 +4273,32 @@ the function still does what the bytecode does. Whatever fails either test goes 
 to the exact translation, and so does everything that calls it. */
 #[cfg(feature = "rpc")]
 pub fn raised_file(c: &Contract, runs: usize) -> Result<Output, String> {
-    use crate::check;
     let floor = exact_file(c, runs)?;
+    /* The exact file may have had to drop the names of the events to be built at all.
+    A plain function logs by name, so the events are declared for it where the file
+    still builds with them, and left out as before where no function is kept that way. */
+    if !floor.shape.events {
+        let named = raised_as(c, runs, &floor, true)?;
+        if let Some(kept) = named.filter(|out| !out.plain.is_empty()) {
+            return Ok(kept);
+        }
+    }
+    Ok(raised_as(c, runs, &floor, false)?.unwrap_or(floor))
+}
+
+#[cfg(feature = "rpc")]
+fn raised_as(
+    c: &Contract,
+    runs: usize,
+    floor: &Output,
+    events: bool,
+) -> Result<Option<Output>, String> {
+    use crate::check;
     let trace = std::env::var_os("EVMDEC_RAISE_TRACE").is_some();
     let trace_text = std::env::var("EVMDEC_RAISE_TRACE").is_ok_and(|v| v == "2");
     let mut public = getters(c);
     let mut shape = floor.shape.clone();
+    shape.events |= events;
     let mut plain = printable(c);
     let callers = |of: usize| {
         let pc = c.functions[of].pc;
@@ -4476,15 +4496,15 @@ pub fn raised_file(c: &Contract, runs: usize) -> Result<Output, String> {
                         report.equal().then_some((draft, built, report))
                     });
                     let (draft, built, report) = tried.unwrap_or((draft, built, report));
-                    return Ok(Output {
+                    return Ok(Some(Output {
                         source: draft.text,
                         compiler: built.compiler,
                         report,
                         headers: built.signatures.len(),
-                        refused: floor.refused,
+                        refused: floor.refused.clone(),
                         plain: names,
                         shape,
-                    });
+                    }));
                 }
             }
         }
@@ -4494,7 +4514,7 @@ pub fn raised_file(c: &Contract, runs: usize) -> Result<Output, String> {
             }
         }
     }
-    Ok(floor)
+    Ok(None)
 }
 
 #[cfg(test)]

@@ -141,6 +141,8 @@ pub struct Names {
     pub offsets: Offsets,
     pub bare: RefCell<HashMap<ExprId, (String, u8)>>,
     pub temps: RefCell<Vec<(String, String)>>,
+    // The temporaries that hold the outcome of a test, which a file declares a flag.
+    pub flags: RefCell<HashSet<String>>,
     pub temp_of: RefCell<HashMap<ExprId, String>>,
     pub pure_callees: HashSet<usize>,
     pub bools: HashSet<ExprId>,
@@ -1197,6 +1199,9 @@ fn fmt_prec(e: ExprId, outer: u8, n: &Names) -> String {
         let name = format!("t{}", n.temp_seq.borrow());
         n.temps.borrow_mut().push((name.clone(), s));
         n.temp_of.borrow_mut().insert(e, name.clone());
+        if is_bool(e, n) {
+            n.flags.borrow_mut().insert(name.clone());
+        }
         return name;
     }
     n.memo.borrow_mut().insert(e, (s.clone(), p));

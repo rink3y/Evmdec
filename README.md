@@ -259,9 +259,9 @@ known for, and functions a compiler would refuse.
 |---|---|
 | contracts | 74 |
 | runs | 16,368 |
-| steps of a run checked against the graph | 683,310 |
-| internal calls whose result was checked | 34,534 |
-| values and statements checked against a run | 2,175,458 |
+| steps of a run checked against the graph | 683,035 |
+| internal calls whose result was checked | 34,520 |
+| values and statements checked against a run | 2,174,113 |
 | steps, calls or values off | 0 |
 
 A value is checked only where the run shows it: the gas left, the size of memory and what
@@ -332,8 +332,21 @@ between, so it cannot be wrong in the way a decompiled body can. That is the flo
 there each function is written out as plain Solidity, with the state variables declared on
 the slots and bytes the code uses, and the file is built and checked again. A function whose
 text the compiler refuses, or that does not do what the bytecode does, goes back to the
-exact form, and so does everything that calls it. What is printed is the file that
-survives, after one longer comparison.
+exact form. What is printed is the file that survives, after one longer comparison.
+
+A helper that goes back does not take its callers with it. Its code is kept, block by
+block as the exact form keeps it, behind a private function with the header its text would
+have had. That function lays out the machine's stack as a call to the helper finds it, runs
+the code until it jumps back, and hands on what the code left. The code runs on the file's
+own memory, so a place in memory a caller hands it is the place it reads. Only its stack
+is elsewhere, at a fixed place sixteen megabytes up, which costs more gas to reach than a
+block holds. A function that calls such a helper stays text and is compared like any
+other. What the comparison then shows is that its own text is right. The text of the
+helper it calls is not what ran, so the summary says how many helpers are kept as code.
+A helper that asks how much memory is in use cannot be kept this way, as the file uses
+memory of its own, and it takes its callers with it as before. A function that is
+compared and differs is tried once more with the helpers it calls kept as code, in case
+the fault was in one of them. Where that does not help, those helpers are text again.
 
 A function no signature is known for is written out and compared as well. It has no header
 that would hash to its selector, so the checked file gives it one under the name its
@@ -415,11 +428,37 @@ was made from. A read at a fixed place is written as the number that stands ther
 read at a place worked out as the code runs goes to a copy of those bytes kept in the file.
 
 Where the compiler refuses a value because it has another type than the place it is put
-in, the file states the conversion the compiler names and asks again, up to six times for
+in, the file states the conversion the compiler names and asks again, up to 24 times for
 one draft. Each conversion is the same word read another way, such as an address as a
 number, or the cut to fewer bytes that a store to a narrower variable makes. A signed
 number against an unsigned one is left alone, as stating it another way would make it
-another test. A function the compiler still refuses goes back to the exact form.
+another test. The same is done where the compiler finds that a function reads or writes
+state its header said it does not, or reads the ether sent to a function whose header
+takes none: the header is corrected to what the compiler names. A header that now takes
+ether where the original refuses it shows in the comparison. A function the compiler
+still refuses goes back to the exact form.
+
+Vyper keeps every variable in a slot of its own and reads, writes and returns the whole
+word, whatever the type. The checked file of Vyper code declares each such variable a
+word, and each value a function gives back, so nothing is cut on the way in or out. A
+division is the machine's, where a division by nothing gives nothing, and a place in a
+list is the slot the code goes to, since the code tests the place itself. A stretch of
+memory the code logs as it lies is logged as it lies.
+
+Arithmetic the code does not test, inside a line that also has arithmetic it does test,
+is worked out on a line of its own just before, in an `unchecked` block, and the line reads
+the result. That is done only where the line works everything out whichever way it goes.
+
+A compiler before 0.8 copies every `bytes` argument into memory before the function's own
+code runs. The first lands at a fixed place. Each later one lands behind it, at a place
+worked out from the lengths. The file declares each as held in memory, the compiler makes
+the copies, and the place the code worked out is the argument itself. Data a function
+lays out by hand to give back or to fail with is written into free memory the same way
+data for a call is.
+
+The compiler gives no place for an error in code it writes itself, as for a call with
+more values than it can reach. The function behind it is found by leaving out half of the
+functions at a time.
 
 A function that only returns one variable is not written at all: the variable is declared
 `public` under the function's name, as an author would have, and the compiler writes the
@@ -435,7 +474,9 @@ A plain function from a contract built before solc 0.8 cannot match the original
 input, because the file is written for a current compiler: that compiler refuses an argument
 wider than its type where the old one cut it, and names its own failures with a panic code
 where the old one gave no data. Such a function is compared on well-formed calls, and two
-built-in failures count as the same failure. A run in which another contract answers with
+built-in failures count as the same failure. Two failures with the same reason text count as
+the same too, whatever lies after the text inside its last word: old code copies a text a
+word at a time and leaves there what memory held before. A run in which another contract answers with
 fewer bytes than the old code gave it room for is left out as well: past the end of a
 short answer that code reads whatever its compiler had left in memory, which no source
 says. `evmdec check --loose` makes the same comparison. A contract built with solc 0.8 is
@@ -446,15 +487,18 @@ compare equal on every function, solc 0.4 to 0.8 and Vyper, and so do the 17 reg
 vulnerable and 5 source fixtures in `testdata`: 74 of 74. Those contracts answer 1,972
 functions between them. With the short list of names the tests use
 (`testdata/signatures.txt`, about 1,300 signatures) and no index installed,
-the files declare 916 of them by name, and 723 of the 916 are plain Solidity: all 11 of
+the files declare 975 of them by name, and 939 of the 975 are plain Solidity: all 11 of
 WETH, 29 of 29 in USDT, 25 of 25 in the Uniswap V2 pair, 21 of 21 in the Uniswap V2
-router, 5 of 5 in the USDC proxy, 37 of 39 in USDC, 38 of 43 in Compound cETH. Another
-498 functions that no signature of that list names are plain Solidity under the name of
-their selector. That is 1,221 of the 1,972 written out and compared equal. The seven Vyper
-contracts among them have 193 of their 375 functions written out that way. The rest answer
-in their exact form: some take a struct, some are decoded differently by a current
-compiler than by the original, and many use memory in a way the file does not yet write.
-Over all 74 contracts the comparison reaches 20,419 of 33,748 branch outcomes, 60.5%.
+router, 5 of 5 in the USDC proxy, 43 of 43 in USDC, 45 of 45 in Compound cETH. Another
+768 functions that no signature of that list names are plain Solidity under the name of
+their selector. That is 1,707 of the 1,972 written out and compared equal. The seven Vyper
+contracts among them have 365 of their 375 functions written out that way, and 27 of the
+74 files have every function written out. In 47 of the files the functions written out
+call helpers that are kept as code, 233 helpers in all. The comparison shows that a
+function's own text is right, not the text of such a helper. The rest answer in their exact
+form: some take a struct, some are decoded differently by a current compiler than by the
+original, and some use memory in a way the file does not yet write.
+Over all 74 contracts the comparison reaches 19,868 of 33,748 branch outcomes, 58.9%.
 
 With the full signature index installed (see below) a run declared 1,617 of the 1,972 by
 name and 1,030 of those were plain Solidity. That run was made before calls by name,
@@ -462,15 +506,15 @@ modifiers and the other rules of the list above were added, and has not been rep
 them. USDT, the BEC token and the BOB pool then come out with no exact block at all, as
 WETH does without it.
 
-A function goes back to the exact form for the first thing the compiler or the comparison
-finds wrong with it, and everything that calls it goes with it. Counted by that first
-thing over the 74 contracts: 123 times a function was built and did not do what the
-bytecode does on some call, 49 times data is copied into memory the file does not own,
-which is printed in a notation no compiler reads, 42 times a function needs more values
-at once than a compiler can reach even with its values in a struct, 30 times it keeps a
-jump the printer could not turn into a loop or a branch, 27 times it names something the
-file does not declare, such as the size of memory, and 19 times arithmetic that must not
-be tested for overflow stands inside a larger line, where a file has no way to say so.
+A function that is called from outside goes back to the exact form for the first thing
+the compiler or the comparison finds wrong with its own text. Counted by that first thing
+over the 74 contracts, for the 215 such functions the run could put a cause to: 65 were
+built and did not do what the bytecode does on some call, 60 name something the file does
+not declare, most of them the size of memory, which older MakerDAO code logs by, or a
+block of memory the function never takes, 39 need more values at once than a compiler can
+reach even with their values in a struct, 21 have a value of a type no conversion makes
+right, 19 copy data into memory the file does not own, which is printed in a notation no
+compiler reads, and 11 keep a jump the printer could not turn into a loop or a branch.
 The compiler stops at the first line it cannot read, so a function counted under one of
 these may fail for another once that one is solved.
 

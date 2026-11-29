@@ -164,7 +164,7 @@ fn a_slot_just_below_an_arrays_data_is_not_printed_as_its_first_element() {
     let below = "b10e2d527612073b26eecdfd717e6a320cf44b4afac2b0732d9fcbe2b7fa0cf5";
     let first = "b10e2d527612073b26eecdfd717e6a320cf44b4afac2b0732d9fcbe2b7fa0cf6";
     let out = text(&format!("6004357f{first}556024357f{below}5500"));
-    assert_eq!(out.matches("stor_1[0] = ").count(), 1, "{out}");
+    assert_eq!(out.matches("_put(stor_1, 0, ").count(), 1, "{out}");
 }
 
 #[test]

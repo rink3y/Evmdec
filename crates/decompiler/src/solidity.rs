@@ -556,6 +556,7 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
     let text = unused_answers(&text);
     let text = saved_as_stored(c, &plain.layout.renamed, &text);
     let text = through_accessors(&text, &hashed_variables(c));
+    let text = through_items(&text, &lists_without_length(c, &plain.layout.renamed));
     let head = crate::decompile::fmt_function_header(f);
     let named = c.functions.iter().map(|f| f.name.as_str());
     let stored = plain.layout.renamed.iter().map(|(_, to)| to.as_str());
@@ -1557,6 +1558,74 @@ fn accessors(out: &str, hashed: &[(&str, &str, &str)]) -> String {
     text
 }
 
+/* An array the code never asks the length of is not one a file can index. Old Vyper
+keeps a list where Solidity keeps the elements of an array, at the hash of its slot, and
+keeps no length beside it. Solidity tests every index against the length, finds nothing
+there, and fails. Such an array is read and written through two functions that go to the
+element as the code does. Only arrays of whole words are taken, where an element is a slot. */
+fn lists_without_length<'a>(c: &'a Contract, renamed: &'a [(String, String)]) -> Vec<&'a str> {
+    let unasked = |name: &str| {
+        let asks = [
+            format!("{name}.length"),
+            format!("{name}.push("),
+            format!("{name}.pop("),
+        ];
+        let asked = |f: &Function| asks.iter().any(|a| f.code.contains(a));
+        !c.functions.iter().any(asked)
+    };
+    let listed = |v: &&crate::decompile::StorageVar| {
+        matches!(v.ty.as_str(), "address[]" | "uint256[]") && !v.fixed_array && unasked(&v.name)
+    };
+    let now = |v: &'a crate::decompile::StorageVar| {
+        let given = renamed.iter().find(|(from, _)| *from == v.name);
+        given.map_or(v.name.as_str(), |(_, to)| to.as_str())
+    };
+    c.storage.iter().filter(listed).map(now).collect()
+}
+
+fn through_items(text: &str, lists: &[&str]) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let close = |rest: &str| {
+        let mut depth = 1i32;
+        rest.char_indices().find_map(|(i, c)| {
+            depth += i32::from(c == '[') - i32::from(c == ']');
+            (depth == 0).then_some(i)
+        })
+    };
+    let mut text = text.to_string();
+    for list in lists {
+        let open = format!("{list}[");
+        let mut out: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let code = line.trim_start();
+            let pad = &line[..line.len() - code.len()];
+            // A line that sets an element, then every place one is read.
+            let set = code.strip_prefix(&open).and_then(|rest| {
+                let end = close(rest)?;
+                let value = rest[end + 1..].strip_prefix(" = ")?.strip_suffix(';')?;
+                Some(format!("{pad}_put({list}, {}, {value});", &rest[..end]))
+            });
+            let mut line = set.unwrap_or_else(|| line.to_string());
+            let mut from = 0;
+            while let Some(found) = line[from..].find(&open) {
+                let at = from + found;
+                let inside = at + open.len();
+                let apart = !line[..at].ends_with(word) && !line[..at].ends_with("_put(");
+                let Some(end) = close(&line[inside..]).filter(|_| apart) else {
+                    from = inside;
+                    continue;
+                };
+                let read = format!("_item({list}, {})", &line[inside..inside + end]);
+                line.replace_range(at..inside + end + 1, &read);
+                from = at + read.len();
+            }
+            out.push(line);
+        }
+        text = out.join("\n");
+    }
+    text
+}
+
 fn words_of(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
 }
@@ -2137,7 +2206,43 @@ fn helpers(c: &Contract, plain: &BTreeSet<usize>, mut work: Vec<usize>) -> BTree
 /* What plain Solidity has no word for, written once and called by name: a string taken
 as the place it lies at and back, a word of the data a call gave back, and how much it
 gave. */
-const HELPERS: [(&str, &str); 21] = [
+const HELPERS: [(&str, &str); 23] = [
+    (
+        "_item(",
+        "    function _item(uint256[] storage list, uint256 at) private view returns (uint256 value) {
+        assembly {
+            mstore(0, list.slot)
+            value := sload(add(keccak256(0, 32), at))
+        }
+    }
+
+    function _item(address[] storage list, uint256 at) private view returns (address value) {
+        assembly {
+            mstore(0, list.slot)
+            value := and(sload(add(keccak256(0, 32), at)), 0xffffffffffffffffffffffffffffffffffffffff)
+        }
+    }
+
+",
+    ),
+    (
+        "_put(",
+        "    function _put(uint256[] storage list, uint256 at, uint256 value) private {
+        assembly {
+            mstore(0, list.slot)
+            sstore(add(keccak256(0, 32), at), value)
+        }
+    }
+
+    function _put(address[] storage list, uint256 at, address value) private {
+        assembly {
+            mstore(0, list.slot)
+            sstore(add(keccak256(0, 32), at), value)
+        }
+    }
+
+",
+    ),
     (
         "_free(",
         "    function _free() private pure returns (uint256 at) {
@@ -3706,6 +3811,16 @@ mod tests {
         assert!(written
             .contains("value := and(sload(0x36), 0xffffffffffffffffffffffffffffffffffffffff)"));
         assert!(written.contains("function _set_implementation(address value) private {"));
+    }
+
+    #[test]
+    fn an_array_with_no_length_is_read_and_written_by_its_elements() {
+        let text =
+            "        coins[i] = balances[coins[i + 1]] + rates[i];\n        return _coins[i];";
+        assert_eq!(
+            through_items(text, &["coins", "balances"]),
+            "        _put(coins, i, _item(balances, _item(coins, i + 1)) + rates[i]);\n        return _coins[i];"
+        );
     }
 
     #[test]

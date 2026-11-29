@@ -1288,7 +1288,7 @@ fn an_old_value_is_named_where_every_use_of_it_passes() {
     assert!(
         gauge.contains(
             "uint256 prev_stor_14 = stor_14;\n            \
-             uint256 prev_timestamp_15_stor_14 = timestamp_15[prev_stor_14];"
+             uint256 prev_timestamp_15_stor_14 = _item(timestamp_15, prev_stor_14);"
         ) && gauge.contains("if (prev_stor_5 >= prev_timestamp_15_stor_14) {"),
         "the period is read once, ahead of both branches"
     );

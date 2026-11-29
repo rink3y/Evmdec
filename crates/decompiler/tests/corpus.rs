@@ -949,6 +949,136 @@ fn a_loop_that_pushes_by_count_ends_once() {
 }
 
 #[test]
+fn every_step_of_a_real_run_is_a_step_of_the_graph() {
+    for path in [
+        "../../testdata/mainnet/weth9.hex",
+        "../../testdata/mainnet/curve_3pool_vyper.hex",
+        "../../testdata/mainnet/univ2_pair.hex",
+    ] {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);
+        let code = evmdec::hex::decode(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+        let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+        let walked = evmdec::walk::walk(&c, 4);
+        assert!(
+            walked.steps > 500 && walked.calls > 10,
+            "{path:?}: {walked:?}"
+        );
+        assert!(walked.off.is_empty(), "{path:?}: {:?}", walked.off);
+    }
+}
+
+/* Vyper from 0.3 keeps a value at 0x40, where Solidity keeps the start of free memory.
+A write there is a write to that value. For a file that is built the same function is
+kept with its memory as raw memory, moved up past the words a compiler keeps. */
+#[test]
+fn vyper_memory_is_shown_as_values_and_kept_as_memory() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/source/StableSwapNG.hex");
+    let code = evmdec::hex::decode(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+    let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let approve = c.functions.iter().find(|f| f.name == "approve").unwrap();
+    assert!(
+        approve.code.contains("loc_40 = account;"),
+        "{}",
+        approve.code
+    );
+    let (raw, reach) = approve.framed.as_ref().unwrap();
+    assert!(
+        raw.contains("_store(0xc0, uint256(uint160(account)));"),
+        "{raw}"
+    );
+    assert!(!raw.contains("loc_") && *reach >= 0x60, "{raw}");
+    let hashed = "stor[uint256(keccak256(abi.encode(";
+    assert!(
+        raw.contains(hashed) && !approve.code.contains(hashed),
+        "{raw}"
+    );
+}
+
+/* An argument that is a fixed list takes a word of the call data for each element, so
+the argument after it lies further on, and an event declared with such a list logs its
+elements one after another. Both are read as the lists they are. */
+#[test]
+fn a_fixed_list_is_read_as_a_list_in_arguments_and_events() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vuln/curve_peth_impl.hex");
+    let code = evmdec::hex::decode(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+    let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let two = |f: &&evmdec::decompile::Function| f.name == "add_liquidity" && f.params.len() == 2;
+    let text = &c.functions.iter().find(two).unwrap().code;
+    assert!(text.contains("arg0[1]") && !text.contains("arg2"), "{text}");
+    assert!(
+        text.contains("emit AddLiquidity(msg.sender, [uint256("),
+        "{text}"
+    );
+}
+
+/* A compiler before 0.8 copies every `bytes` argument into memory before the function's
+own code runs. The copy of each one after the first is bound to the argument, as the
+copy of the first is. */
+#[test]
+fn a_later_bytes_argument_is_the_copy_the_compiler_makes() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vuln/poly_eccm.hex");
+    let code = evmdec::hex::decode(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+    let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let draft = evmdec::solidity::draft(&c, "Contract");
+    assert!(draft.contains("assembly { ptr2 := arg1 }"), "{draft}");
+    assert!(!draft.contains("msg.data[_calldata(36) + 36:+"), "{draft}");
+}
+
+/* The walk holds what the text is printed from against real runs. A check that never
+fails says nothing, so the read is broken here on purpose, one way at a time, and each
+break has to be found. */
+#[test]
+fn a_statement_read_wrong_is_found_by_a_run() {
+    use evmdec::lift::{Stmt, Term};
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/mainnet/weth9.hex");
+    let code = evmdec::hex::decode(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+    let whole = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let right = evmdec::walk::walk(&whole, 4);
+    assert!(right.off.is_empty() && right.values > 10_000, "{right:?}");
+    let one = evmdec::U256::from_u64(1);
+    let broken = |change: &dyn Fn(&mut evmdec::lift::LNode)| {
+        let mut c = whole.clone();
+        let lifted = c.functions.iter_mut().filter_map(|f| f.lifted.as_mut());
+        lifted.flat_map(|l| l.nodes.iter_mut()).for_each(change);
+        evmdec::walk::walk(&c, 4).off.join("\n")
+    };
+    let stored = broken(&|nd| {
+        for s in nd.stmts.iter_mut() {
+            if let Stmt::SStore { val, .. } = s {
+                *val = evmdec::expr::add_const(*val, one);
+            }
+        }
+    });
+    assert!(
+        stored.contains("the value of a store is read as"),
+        "{stored}"
+    );
+    let tested = broken(&|nd| {
+        if let Term::Branch {
+            t: Some(yes),
+            f: no,
+            ..
+        } = &mut nd.term
+        {
+            std::mem::swap(yes, no);
+        }
+    });
+    assert!(
+        tested.contains("the test before goes the other way"),
+        "{tested}"
+    );
+    let carried = broken(&|nd| {
+        let sums = nd.entry_stack.iter_mut();
+        for e in sums.filter(|e| matches!(evmdec::expr::node(**e), evmdec::expr::Node::Op(..))) {
+            *e = evmdec::expr::add_const(*e, one);
+        }
+    });
+    assert!(carried.contains("on the stack is read as"), "{carried}");
+}
+
+#[test]
 fn stores_nothing_reads_are_left_out() {
     let source = |path: &str| {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);
@@ -1269,7 +1399,7 @@ fn an_old_value_is_named_where_every_use_of_it_passes() {
     assert!(
         gauge.contains(
             "uint256 prev_stor_14 = stor_14;\n            \
-             uint256 prev_timestamp_15_stor_14 = timestamp_15[prev_stor_14];"
+             uint256 prev_timestamp_15_stor_14 = _item(timestamp_15, prev_stor_14);"
         ) && gauge.contains("if (prev_stor_5 >= prev_timestamp_15_stor_14) {"),
         "the period is read once, ahead of both branches"
     );

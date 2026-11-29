@@ -40,7 +40,7 @@ The decompiler is `crates/decompiler`, the command-line tool `crates/cli` and th
 | `cfg` | jump resolution by compositional summaries; dispatcher, internal functions, argument and return counts |
 | `expr`, `lift`, `ssa`, `idiom` | hash-consed expression IR, symbolic execution of blocks, def-use index, compiler idioms |
 | `types` | type recovery as constraint solving over parameters, storage, helpers and merges |
-| `structure`, `emit`, `function`, `sigs`, `sigdb`, `naming` | loops, conditionals and short-circuits; printing; signature dictionary and local index; names inferred from roles |
+| `structure`, `emit`, `function`, `sigs`, `sigdb`, `naming` | loops, conditionals and short-circuits; printing; the signature index and the online fallback; names inferred from roles |
 | `compiler` | compiler version and feature fingerprints when the metadata is missing |
 | `interp`, `verify` | reference EVM interpreter and the block oracle |
 | `check`, `solc` | runs the original bytecode beside a compiled Solidity source and compares what they do; fetches the compiler a pragma asks for |
@@ -105,14 +105,17 @@ The decompiler is `crates/decompiler`, the command-line tool `crates/cli` and th
   the leading arguments when only the head is known. Precompiles are called by name.
   Vyper has no free pointer and keeps every variable at a fixed address, so there a word at
   one prints as a local (`loc_280`) and a word-scaled index from one as an element of the
-  list that starts there (`loc_240[loc_280]`). A store to a fixed address is printed only
+  list that starts there (`loc_240[loc_280]`). Vyper from 0.3 keeps a value at `0x40`, where
+  Solidity keeps the start of free memory, and a store there is printed as the store of a
+  value like any other. A store to a fixed address is printed only
   when something that runs afterwards can read it: a later load, a byte range handed to a
   call, a hash or a return, or an internal function that loads the address before writing it
   itself (the lifter records, load by load, whether the function had already written those
   bytes on every path). In code without a free pointer the lifter also keeps what it knows
   of memory across a call to an internal function whose writes are all to fixed addresses.
-- Names. A built-in dictionary of about 1,300 selectors, topics and errors; an optional local
-  index of the whole public signature database; online lookup with `--lookup`. Where no
+- Names. The program carries no list of names. They come from a local index of the whole
+  public signature database, and only where none is installed from Sourcify's public
+  service, asked once for the names one contract needs. Where no
   signature gives a name, the code does: a variable is named by its getter, by the setter that
   writes it (`setFee` writes `fee`), by the event announcing its change, or by its role (the
   `owner` the guards compare the caller with, the `reentrancyLock` toggled around calls, the
@@ -181,7 +184,7 @@ verified source.
 
 ### Interface recovery against verified ABIs
 
-`python3 corpus/bench.py`, signature dictionary disabled.
+`python3 corpus/bench.py`, with no signature used.
 
 | metric | result |
 |---|---|
@@ -214,7 +217,7 @@ and 9 structs. A member or element is `address` where the code masks it to 160 b
 layouts still missed are arrays whose elements the code walks with a moving pointer. With the
 right shapes the search enters 9 more functions of the development set, 6,228 of 9,684.
 
-With the signature dictionary on, the declared parameter
+With signatures used, the declared parameter
 types are used directly (939 / 955) and flow on into the storage and helpers they reach.
 
 ### Block oracle
@@ -234,6 +237,43 @@ storage, logs, calls and the control decision are compared.
 A mismatch is a decompiler bug by definition. An inconclusive run is one the reference cannot
 execute from the drawn state, or one that makes two differently based memory accesses alias.
 
+### Graph walk
+
+The block oracle says nothing about how blocks are joined. What the decompiler prints is
+read off a graph: which block follows which, where one function calls another, and what
+the call leaves on the stack. The same script walks that graph beside whole runs of the
+code. Every step a run takes has to be a step the graph has, and after every internal call
+the stack has to hold as many values as the graph says, with the values it says where it
+names them.
+
+The walk also holds each function, as the text of it is read, against the run. As a run
+enters a block, every value the text says is on the stack is worked out from the run's own
+call data, memory and storage, and has to be the value the run has there. As the run makes
+a store, a write to memory, a call or a log, the slot, the place, the address, the topics
+and the values the text states for it have to be the ones the run uses. A test has to send
+the run the way the text says it goes, and a function has to give back the values the text
+says it gives back. No compiler is asked, so this covers Vyper, functions no signature is
+known for, and functions a compiler would refuse.
+
+| | |
+|---|---|
+| contracts | 74 |
+| runs | 16,368 |
+| steps of a run checked against the graph | 683,035 |
+| internal calls whose result was checked | 34,520 |
+| values and statements checked against a run | 2,174,113 |
+| steps, calls or values off | 0 |
+
+A value is checked only where the run shows it: the gas left, the size of memory and what
+another contract answered are taken from the run, not worked out. A statement is matched to
+the instruction that makes it by its place in the block, which holds only where the block
+keeps one statement for each such instruction, so a block that ends in a call, or whose
+stores were folded into a hash or a call, has its values checked and its statements left
+out. A run that takes a way through a function the text does not have is followed no
+further in that function. What is checked is what the text is printed from, one step
+before it is laid out as `if` and `while`. The layout is checked where a function is
+compiled and compared.
+
 ### Source check
 
 `evmdec check original.hex source.sol` compiles a Solidity file with the compiler its pragma
@@ -241,13 +281,17 @@ asks for and runs the result beside the original bytecode. Both get the same cal
 state: every function with arguments drawn for its types, as several callers, with and
 without ether, on drawn storage and on storage nobody has used. Drawn storage is a mix of
 empty words, small numbers and random words, and a quarter of the other accounts hold no
-code, as on a chain. Each run must agree on what
+code, as on a chain. An account without code answers a call with nothing and never fails,
+except the few a chain provides itself. Each run must agree on what
 another account can see: whether it returned, the data, every storage slot written, events,
-outside calls in order, and contracts created. Gas and the layout of memory are left out,
+outside calls in order, and contracts created. A call is compared by the low twenty bytes of
+its address, which is all a chain uses of it. Gas and the layout of memory are left out,
 since two builds of one source differ in both.
 
 Where a run compared two values, the call is made again with the two made equal, so the edge
-between `<` and `<=` is tried and a function open to one account is run as that account. On
+between `<` and `<=` is tried and a function open to one account is run as that account.
+A value another contract answered is made equal the same way, so code that goes on only
+when a balance is high enough is reached. On
 the four source fixtures every one of 20 single changes to an operator or a check is caught.
 The WETH contract on mainnet, built with solc 0.4.19, compares equal to its published source
 built with 0.4.26 on all 12 functions with every branch reached.
@@ -288,8 +332,28 @@ between, so it cannot be wrong in the way a decompiled body can. That is the flo
 there each function is written out as plain Solidity, with the state variables declared on
 the slots and bytes the code uses, and the file is built and checked again. A function whose
 text the compiler refuses, or that does not do what the bytecode does, goes back to the
-exact form, and so does everything that calls it. What is printed is the file that
-survives, after one longer comparison.
+exact form. What is printed is the file that survives, after one longer comparison.
+
+A helper that goes back does not take its callers with it. Its code is kept, block by
+block as the exact form keeps it, behind a private function with the header its text would
+have had. That function lays out the machine's stack as a call to the helper finds it, runs
+the code until it jumps back, and hands on what the code left. The code runs on the file's
+own memory, so a place in memory a caller hands it is the place it reads. Only its stack
+is elsewhere, at a fixed place sixteen megabytes up, which costs more gas to reach than a
+block holds. A function that calls such a helper stays text and is compared like any
+other. What the comparison then shows is that its own text is right. The text of the
+helper it calls is not what ran, so the summary says how many helpers are kept as code.
+A helper that asks how much memory is in use cannot be kept this way, as the file uses
+memory of its own, and it takes its callers with it as before. A function that is
+compared and differs is tried once more with the helpers it calls kept as code, in case
+the fault was in one of them. Where that does not help, those helpers are text again.
+
+A function no signature is known for is written out and compared as well. It has no header
+that would hash to its selector, so the checked file gives it one under the name its
+selector has, `func_6a627842(address)`, with the types its code shows. Built that way it
+answers a selector of its own, and the comparison calls the original under the real
+selector and the file under that one. A function that reads its own selector or the whole
+call data then differs, and goes back to the exact form.
 
 What Solidity has a word for is written with it. A failure reason longer than a word is
 one string, whether the code copies it out of itself or stores it a word at a time. A
@@ -338,6 +402,64 @@ by is the argument's own. The file is checked for all this: a block named on som
 does not pass its taking, or data laid out with anything in between, is put back in a
 notation no compiler reads, so the function fails to build and stays exact.
 
+Where the code tests that a new block fits before it takes it, or writes a block before it
+takes it, the file takes the block first and makes the test and the writes after. That is
+done only where the lines between do nothing else and the end of the block is known as they
+start.
+
+A slot the code works out as it runs, with no variable a file could declare for it, is read
+and written through two small functions that go to the slot as the code does. A slot in
+transient storage is as well.
+
+Vyper keeps every value at a fixed place in memory, and keeps nothing where Solidity keeps
+the start of free memory. The file `decompile` prints shows those places as values,
+`loc_140`. The checked file keeps the memory as it is. Every place is moved up by 128
+bytes, past the words a Solidity compiler keeps for itself. A function that is called from
+outside first moves the start of free memory past all of it, so what the compiler puts in
+memory lands behind. A mapping in Vyper hashes the key after the slot, where a mapping a
+Solidity file declares hashes it before, so a Vyper mapping is read and written at the
+hash the code takes. The end of the memory the code uses is taken to be the highest fixed
+place the text names plus 64 kB. Code that reached past that through a place it works out
+as it runs would be written over by the compiler's data, and the comparison shows that
+only on a call that does it.
+
+Code reads itself for the values it was deployed with. What it reads is the bytes the file
+was made from. A read at a fixed place is written as the number that stands there, and a
+read at a place worked out as the code runs goes to a copy of those bytes kept in the file.
+
+Where the compiler refuses a value because it has another type than the place it is put
+in, the file states the conversion the compiler names and asks again, up to 24 times for
+one draft. Each conversion is the same word read another way, such as an address as a
+number, or the cut to fewer bytes that a store to a narrower variable makes. A signed
+number against an unsigned one is left alone, as stating it another way would make it
+another test. The same is done where the compiler finds that a function reads or writes
+state its header said it does not, or reads the ether sent to a function whose header
+takes none: the header is corrected to what the compiler names. A header that now takes
+ether where the original refuses it shows in the comparison. A function the compiler
+still refuses goes back to the exact form.
+
+Vyper keeps every variable in a slot of its own and reads, writes and returns the whole
+word, whatever the type. The checked file of Vyper code declares each such variable a
+word, and each value a function gives back, so nothing is cut on the way in or out. A
+division is the machine's, where a division by nothing gives nothing, and a place in a
+list is the slot the code goes to, since the code tests the place itself. A stretch of
+memory the code logs as it lies is logged as it lies.
+
+Arithmetic the code does not test, inside a line that also has arithmetic it does test,
+is worked out on a line of its own just before, in an `unchecked` block, and the line reads
+the result. That is done only where the line works everything out whichever way it goes.
+
+A compiler before 0.8 copies every `bytes` argument into memory before the function's own
+code runs. The first lands at a fixed place. Each later one lands behind it, at a place
+worked out from the lengths. The file declares each as held in memory, the compiler makes
+the copies, and the place the code worked out is the argument itself. Data a function
+lays out by hand to give back or to fail with is written into free memory the same way
+data for a call is.
+
+The compiler gives no place for an error in code it writes itself, as for a call with
+more values than it can reach. The function behind it is found by leaving out half of the
+functions at a time.
+
 A function that only returns one variable is not written at all: the variable is declared
 `public` under the function's name, as an author would have, and the compiler writes the
 function. When every function of a contract is plain, its fallback is written out too and
@@ -352,7 +474,9 @@ A plain function from a contract built before solc 0.8 cannot match the original
 input, because the file is written for a current compiler: that compiler refuses an argument
 wider than its type where the old one cut it, and names its own failures with a panic code
 where the old one gave no data. Such a function is compared on well-formed calls, and two
-built-in failures count as the same failure. A run in which another contract answers with
+built-in failures count as the same failure. Two failures with the same reason text count as
+the same too, whatever lies after the text inside its last word: old code copies a text a
+word at a time and leaves there what memory held before. A run in which another contract answers with
 fewer bytes than the old code gave it room for is left out as well: past the end of a
 short answer that code reads whatever its compiler had left in memory, which no source
 says. `evmdec check --loose` makes the same comparison. A contract built with solc 0.8 is
@@ -361,13 +485,20 @@ compared with no such allowance.
 `./corpus/exact_all.sh` runs this over a directory. All 22 corpus contracts compile and
 compare equal on every function, solc 0.4 to 0.8 and Vyper, and so do the 17 regression, 30
 vulnerable and 5 source fixtures in `testdata`: 74 of 74. Those contracts answer 1,972
-functions between them. With the signatures built into the binary and no index installed,
-the files declare 900 of them by name, and 618 of the 900 are plain Solidity: all 11 of
+functions between them. With the short list of names the tests use
+(`testdata/signatures.txt`, about 1,300 signatures) and no index installed,
+the files declare 975 of them by name, and 939 of the 975 are plain Solidity: all 11 of
 WETH, 29 of 29 in USDT, 25 of 25 in the Uniswap V2 pair, 21 of 21 in the Uniswap V2
-router, 35 of 39 in USDC, 38 of 43 in Compound cETH. The other 1,072 answer through
-`fallback` in their exact form: 932 have a
-selector no built-in signature hashes to, so no header can be written for them, 28 take a
-struct, and the rest are decoded differently by a current compiler than by the original.
+router, 5 of 5 in the USDC proxy, 43 of 43 in USDC, 45 of 45 in Compound cETH. Another
+768 functions that no signature of that list names are plain Solidity under the name of
+their selector. That is 1,707 of the 1,972 written out and compared equal. The seven Vyper
+contracts among them have 365 of their 375 functions written out that way, and 27 of the
+74 files have every function written out. In 47 of the files the functions written out
+call helpers that are kept as code, 233 helpers in all. The comparison shows that a
+function's own text is right, not the text of such a helper. The rest answer in their exact
+form: some take a struct, some are decoded differently by a current compiler than by the
+original, and some use memory in a way the file does not yet write.
+Over all 74 contracts the comparison reaches 19,868 of 33,748 branch outcomes, 58.9%.
 
 With the full signature index installed (see below) a run declared 1,617 of the 1,972 by
 name and 1,030 of those were plain Solidity. That run was made before calls by name,
@@ -375,15 +506,17 @@ modifiers and the other rules of the list above were added, and has not been rep
 them. USDT, the BEC token and the BOB pool then come out with no exact block at all, as
 WETH does without it.
 
-What holds a named function back now is mostly not memory. A few functions keep a jump
-the printer could not turn into a loop or a branch, two return more values than a compiler
-can reach at once, and one helper in its exact form holds back every function that calls
-it. In memory three things are still printed in a notation no compiler reads: memory an
-older contract takes at a place it works out from the length of an argument copied before
-it, which happens with a second `bytes` or array argument, memory cleared by copying from
-past the end of the code, and the hand-written logging of older MakerDAO code. Vyper keeps
-its values at fixed places in memory and not in blocks it takes, so a Vyper function that
-copies through memory is not plain yet either.
+A function that is called from outside goes back to the exact form for the first thing
+the compiler or the comparison finds wrong with its own text. Counted by that first thing
+over the 74 contracts, for the 215 such functions the run could put a cause to: 65 were
+built and did not do what the bytecode does on some call, 60 name something the file does
+not declare, most of them the size of memory, which older MakerDAO code logs by, or a
+block of memory the function never takes, 39 need more values at once than a compiler can
+reach even with their values in a struct, 21 have a value of a type no conversion makes
+right, 19 copy data into memory the file does not own, which is printed in a notation no
+compiler reads, and 11 keep a jump the printer could not turn into a loop or a branch.
+The compiler stops at the first line it cannot read, so a function counted under one of
+these may fail for another once that one is solved.
 
 On the WETH file, 52 of 55 single changes to an operator, a check or an event are caught, and
 the other three change a value nothing reads. On the plain part of the USDT file, 66 of 80
@@ -459,7 +592,6 @@ cargo build --release
 
 solc --bin MyContract.sol | tail -1 > my.hex
 ./target/release/evmdec decompile my.hex
-./target/release/evmdec decompile my.hex --lookup
 ./target/release/evmdec sigs 0xa9059cbb
 ./target/release/evmdec disasm my.hex
 ./target/release/evmdec verify my.hex --runs 8
@@ -477,13 +609,13 @@ machine, which would be decompiled as if it were EVM bytecode. Public endpoints 
 returns empty code or zero storage falls through to the next.
 
 Docker: `docker build -t evmdec . && docker run -p 8080:8080 evmdec`. The image builds the full
-signature index in its own stage; `--build-arg SIGS=0` skips it and leaves only the built-in
-dictionary.
+signature index in its own stage; `--build-arg SIGS=0` skips it, and the names are then
+asked for online.
 
 ### Full signature index
 
-The binary names about 1,300 signatures. The whole public database, 10.7 million function,
-event and error signatures from Sourcify's export, installs as one local file:
+The whole public database, 10.7 million function, event and error signatures from
+Sourcify's export, installs as one local file:
 
 ```sh
 pip install pyarrow numpy
@@ -493,8 +625,17 @@ sudo install -D sigs.idx /var/lib/evmdec/sigs.idx
 
 The index is a sorted table searched in place with positional reads, so nothing is loaded at
 start-up and a lookup costs microseconds. `evmdec sigs` shows which index is in use, and the
-server prints the same at start-up. Without an index most functions of an unverified contract
-print as `func_<selector>`.
+server prints the same at start-up.
+
+With no index installed the program asks `api.4byte.sourcify.dev` for the names of the
+selectors and topics one contract holds, and `4byte.directory` for a few it did not find
+there. It asks at most 200 of each for one contract, keeps the answers while it runs, and
+takes a name only when its own hash gives the number asked for. With an index installed it
+asks nothing. `--no-sigs` uses neither. What has no name anywhere prints as
+`func_<selector>`.
+
+`EVMDEC_SIGS` can also point at a plain text file with one signature to a line, such as
+the functions and events of a project's own contracts.
 
 ### Web app and API
 
@@ -520,8 +661,7 @@ written. The command line prints the same text.
 
 ```
 POST /v1/decompile       {"address": "0x...", "chainid": 1}  or  {"bytecode": "0x..."}
-                         optional: "depth": 0..3, "no_follow_proxy": true, "lookup": true,
-                         "full": true
+                         optional: "depth": 0..3, "no_follow_proxy": true, "full": true
 GET  /v1/address/{chainid}/{address}
 GET  /v1/chains          every chain with its name and id
 GET  /v1                 the API described as JSON, for a program to read
@@ -596,7 +736,7 @@ code over 1 MiB is refused.
 |---|---|
 | `EVMDEC_RPC_URL` | comma-separated JSON-RPC endpoints, used in place of the public list. The chain asked for has to be the chain they serve; a request for another chain is refused |
 | `EVMDEC_API_DAILY` | requests a day the public API answers in all, shared by every caller (default 5000). The count is kept in memory, so a restart fills the pool again |
-| `EVMDEC_SIGS` | path of the signature index; empty disables it. Default search: `./sigs.idx`, next to the binary, `/var/lib/evmdec/sigs.idx`, `~/.evmdec/sigs.idx` |
+| `EVMDEC_SIGS` | path of the signature index, or of a text file with one signature to a line; empty means none is installed. Default search: `./sigs.idx`, next to the binary, `/var/lib/evmdec/sigs.idx`, `~/.evmdec/sigs.idx` |
 | `EVMDEC_TIMING` | print the time spent in each stage |
 | `SOLC`, `EVMDEC_SOLC_DIR` | a compiler binary for `check` and the checked file of the tests to use as it is, and where downloaded compilers are kept (default `~/.cache/evmdec/solc`). A download is the build for the machine's processor, x86-64 or ARM64, and is checked against the hash its list gives. The ARM64 builds start at 0.8.31, so there a contract built with an older 0.8 compiler gets its file under the pragma any current compiler takes |
 | `PORT` | listening port of the server, default 8080 |

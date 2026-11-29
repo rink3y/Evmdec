@@ -265,9 +265,6 @@ impl<'a> Eval<'a> {
             Node::Op(o, v) => {
                 let a: Vec<U256> = v.iter().map(|x| self.eval(*x, memo)).collect();
                 match (o, a.len()) {
-                    (op::ISZERO, 1) => U256::from(a[0].is_zero()),
-                    (op::NOT, 1) => !a[0],
-                    (op::CLZ, 1) => U256::from_u64(u64::from(a[0].leading_zeros())),
                     (op::BALANCE, 1 | 2) => {
                         if a[0] == self.host.address {
                             self.host.selfbalance
@@ -285,61 +282,71 @@ impl<'a> Eval<'a> {
                     (op::EXTCODEHASH, 1 | 2) => self.host.extcodehash(a[0]),
                     (op::BLOCKHASH, 1) => self.host.blockhash(a[0]),
                     (op::BLOBHASH, 1) => self.host.blobhash(a[0]),
-                    (op::ADD, 2) => a[0].wrapping_add(a[1]),
-                    (op::MUL, 2) => a[0].wrapping_mul(a[1]),
-                    (op::SUB, 2) => a[0].wrapping_sub(a[1]),
-                    (op::DIV, 2) => a[0] / a[1],
-                    (op::SDIV, 2) => a[0].sdiv(a[1]),
-                    (op::MOD, 2) => a[0] % a[1],
-                    (op::SMOD, 2) => a[0].smod(a[1]),
-                    (op::EXP, 2) => a[0].pow(a[1]),
-                    (op::SIGNEXTEND, 2) => U256::signextend(a[0], a[1]),
-                    (op::LT, 2) => U256::from(a[0] < a[1]),
-                    (op::GT, 2) => U256::from(a[0] > a[1]),
-                    (op::SLT, 2) => U256::from(a[0].scmp(&a[1]) == std::cmp::Ordering::Less),
-                    (op::SGT, 2) => U256::from(a[0].scmp(&a[1]) == std::cmp::Ordering::Greater),
-                    (op::EQ, 2) => U256::from(a[0] == a[1]),
-                    (op::AND, 2) => a[0] & a[1],
-                    (op::OR, 2) => a[0] | a[1],
-                    (op::XOR, 2) => a[0] ^ a[1],
-                    (op::BYTE, 2) => U256::byte(a[0], a[1]),
-                    (op::SHL, 2) => {
-                        if a[0] >= U256::from_u64(256) {
-                            U256::ZERO
-                        } else {
-                            a[1] << a[0].low_u64() as u32
-                        }
-                    }
-                    (op::SHR, 2) => {
-                        if a[0] >= U256::from_u64(256) {
-                            U256::ZERO
-                        } else {
-                            a[1] >> a[0].low_u64() as u32
-                        }
-                    }
-                    (op::SAR, 2) => {
-                        if a[0] >= U256::from_u64(256) {
-                            if a[1].is_negative() {
-                                U256::MAX
-                            } else {
-                                U256::ZERO
-                            }
-                        } else {
-                            a[1].sar(a[0].low_u64() as u32)
-                        }
-                    }
-                    (op::ADDMOD, 3) => a[0].addmod(a[1], a[2]),
-                    (op::MULMOD, 3) => a[0].mulmod(a[1], a[2]),
-                    _ => {
+                    _ => computed(o, &a).unwrap_or_else(|| {
                         self.inconclusive = Some(format!("op {}", op::name(o)));
                         U256::ZERO
-                    }
+                    }),
                 }
             }
         };
         memo.insert(e, v);
         v
     }
+}
+
+// What an operator gives for these values, where the values alone decide it.
+pub(crate) fn computed(o: u8, a: &[U256]) -> Option<U256> {
+    Some(match (o, a.len()) {
+        (op::ISZERO, 1) => U256::from(a[0].is_zero()),
+        (op::NOT, 1) => !a[0],
+        (op::CLZ, 1) => U256::from_u64(u64::from(a[0].leading_zeros())),
+        (op::ADD, 2) => a[0].wrapping_add(a[1]),
+        (op::MUL, 2) => a[0].wrapping_mul(a[1]),
+        (op::SUB, 2) => a[0].wrapping_sub(a[1]),
+        (op::DIV, 2) => a[0] / a[1],
+        (op::SDIV, 2) => a[0].sdiv(a[1]),
+        (op::MOD, 2) => a[0] % a[1],
+        (op::SMOD, 2) => a[0].smod(a[1]),
+        (op::EXP, 2) => a[0].pow(a[1]),
+        (op::SIGNEXTEND, 2) => U256::signextend(a[0], a[1]),
+        (op::LT, 2) => U256::from(a[0] < a[1]),
+        (op::GT, 2) => U256::from(a[0] > a[1]),
+        (op::SLT, 2) => U256::from(a[0].scmp(&a[1]) == std::cmp::Ordering::Less),
+        (op::SGT, 2) => U256::from(a[0].scmp(&a[1]) == std::cmp::Ordering::Greater),
+        (op::EQ, 2) => U256::from(a[0] == a[1]),
+        (op::AND, 2) => a[0] & a[1],
+        (op::OR, 2) => a[0] | a[1],
+        (op::XOR, 2) => a[0] ^ a[1],
+        (op::BYTE, 2) => U256::byte(a[0], a[1]),
+        (op::SHL, 2) => {
+            if a[0] >= U256::from_u64(256) {
+                U256::ZERO
+            } else {
+                a[1] << a[0].low_u64() as u32
+            }
+        }
+        (op::SHR, 2) => {
+            if a[0] >= U256::from_u64(256) {
+                U256::ZERO
+            } else {
+                a[1] >> a[0].low_u64() as u32
+            }
+        }
+        (op::SAR, 2) => {
+            if a[0] >= U256::from_u64(256) {
+                if a[1].is_negative() {
+                    U256::MAX
+                } else {
+                    U256::ZERO
+                }
+            } else {
+                a[1].sar(a[0].low_u64() as u32)
+            }
+        }
+        (op::ADDMOD, 3) => a[0].addmod(a[1], a[2]),
+        (op::MULMOD, 3) => a[0].mulmod(a[1], a[2]),
+        _ => return None,
+    })
 }
 
 fn call_index(seq: u32) -> usize {

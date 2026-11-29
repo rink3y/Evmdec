@@ -43,13 +43,11 @@ struct Asked {
         help = "Also decompile embedded contracts (CREATE/CREATE2 payloads)"
     )]
     embedded: bool,
-    #[arg(long, help = "Disable the built-in signature dictionary")]
-    no_sigs: bool,
     #[arg(
         long,
-        help = "Resolve unknown selectors online (openchain.xyz, 4byte.directory)"
+        help = "Name nothing by its signature: use no index and ask no service"
     )]
-    lookup: bool,
+    no_sigs: bool,
 }
 
 enum Shown {
@@ -140,15 +138,17 @@ fn load(file: &PathBuf) -> Result<Vec<u8>> {
     Ok(code)
 }
 
-fn look_up(c: &Contract) -> std::collections::HashMap<u32, String> {
-    let selectors = c.unknown_selectors();
-    let found = evmdec::sigs::lookup_online(&selectors);
-    eprintln!(
-        "resolved {} of {} unknown selectors online",
-        found.len(),
-        selectors.len()
-    );
-    found
+// Whether names were learned online that this result was printed without. Only a
+// program with no index installed learns any.
+fn learned(c: &Contract) -> bool {
+    let (selectors, topics) = c.unnamed();
+    if evmdec::sigdb::global().is_some() || (selectors.is_empty() && topics.is_empty()) {
+        return false;
+    }
+    let found = evmdec::sigs::learn(&selectors, &topics);
+    let asked = selectors.len() + topics.len();
+    eprintln!("no signature index is installed: found {found} of {asked} names online");
+    found > 0
 }
 
 // Output piped into a command that stops reading, such as head, is not a failure.
@@ -185,7 +185,6 @@ fn fetch_and_decompile(
     chain: &str,
     policy: Policy,
     opts: &mut Options,
-    lookup: bool,
 ) -> Result<Contract> {
     let client = Client::new(rpc, chain).map_err(|e| anyhow::anyhow!(e))?;
     let mut cache = CodeCache::new();
@@ -195,16 +194,12 @@ fn fetch_and_decompile(
             .map_err(|e| anyhow::anyhow!(e))
     };
     let c = fetch(opts)?;
-    if !lookup {
-        return Ok(c);
-    }
     // The names can only be asked for once the code is here. The second pass reads the
     // code from the cache and uses them.
-    opts.extra_sigs = look_up(&c);
-    if opts.extra_sigs.is_empty() {
-        return Ok(c);
+    match !opts.no_sigs && learned(&c) {
+        true => fetch(opts),
+        false => Ok(c),
     }
-    fetch(opts)
 }
 
 fn print_check(report: &evmdec::check::Report) {
@@ -251,21 +246,16 @@ fn decompiled(asked: Asked, shown: &Shown) -> Result<()> {
         depth,
         embedded,
         no_sigs,
-        lookup,
     } = asked;
-    let mut opts = Options {
-        embedded,
-        no_sigs,
-        extra_sigs: Default::default(),
-    };
+    let mut opts = Options { embedded, no_sigs };
     let is_addr = evmdec::rpc::is_address(&input);
     let code = if is_addr {
         None
     } else {
         Some(load_input(&input)?)
     };
-    if let (true, Some(code)) = (lookup, &code) {
-        opts.extra_sigs = look_up(&evmdec::decompile::decompile(code, &opts));
+    if let (false, Some(code)) = (no_sigs, &code) {
+        learned(&evmdec::decompile::decompile(code, &opts));
     }
     let c = match code {
         None => fetch_and_decompile(
@@ -278,7 +268,6 @@ fn decompiled(asked: Asked, shown: &Shown) -> Result<()> {
                 ..Policy::default()
             },
             &mut opts,
-            lookup,
         )?,
         Some(code) => {
             let opts2 = opts.clone();
@@ -303,14 +292,25 @@ fn decompiled(asked: Asked, shown: &Shown) -> Result<()> {
             let first = why.lines().take(3).collect::<Vec<_>>().join(" ");
             eprintln!("a fuller form was refused: {first}");
         }
+        // A function no signature is known for is written under the name its selector
+        // gives it. It is checked like the others and counted apart from them.
+        let unnamed = out.plain.iter().filter(|n| n.starts_with("func_")).count();
         eprintln!(
-            "built with solc {}, {} functions by name, {} as plain Solidity{}{}",
+            "built with solc {}, {} functions by name, {} as plain Solidity, and {} more under their selector{}{}",
             out.compiler,
-            out.headers,
-            out.plain.len(),
+            out.headers - unnamed,
+            out.plain.len() - unnamed,
+            unnamed,
             if out.plain.is_empty() { "" } else { ": " },
             out.plain.join(", ")
         );
+        if !out.kept.is_empty() {
+            eprintln!(
+                "{} helpers they call are kept as their code: {}",
+                out.kept.len(),
+                out.kept.join(", ")
+            );
+        }
         let equal = out.report.functions.iter().filter(|f| f.differs.is_none());
         eprintln!(
             "{} of {} equal, branch outcomes reached in the original: {} of {}",
@@ -423,9 +423,25 @@ fn run(cli: Cli) -> Result<()> {
                     verbose,
                 },
             );
+            let c = evmdec::decompile::decompile(&code, &Options::default());
+            let walked = evmdec::walk::walk(&c, runs);
             if json {
-                println!("{}", serde_json::to_string_pretty(&st)?);
+                let mut all = serde_json::to_value(&st)?;
+                all["walk"] = serde_json::to_value(&walked)?;
+                println!("{}", serde_json::to_string_pretty(&all)?);
             } else {
+                println!(
+                    "graph walked beside {} runs: {} steps, {} calls and {} values, {} runs left unsure, {} off the graph",
+                    walked.runs,
+                    walked.steps,
+                    walked.calls,
+                    walked.values,
+                    walked.unsure,
+                    walked.off.len()
+                );
+                for said in walked.off.iter().take(20) {
+                    println!("  {said}");
+                }
                 println!(
                     "blocks={} runs={} agree={} mismatch={} inconclusive={}",
                     st.blocks, st.runs, st.agree, st.mismatch, st.inconclusive
@@ -446,7 +462,7 @@ fn run(cli: Cli) -> Result<()> {
                 match evmdec::sigdb::global() {
                     Some(db) => println!("local index: {} signatures", db.len()),
                     None => println!(
-                        "local index: none (set EVMDEC_SIGS or install sigs.idx; see corpus/build_sigs.py)"
+                        "local index: none, names are asked for online (set EVMDEC_SIGS or install sigs.idx; see corpus/build_sigs.py)"
                     ),
                 }
             }

@@ -141,6 +141,8 @@ pub struct Names {
     pub offsets: Offsets,
     pub bare: RefCell<HashMap<ExprId, (String, u8)>>,
     pub temps: RefCell<Vec<(String, String)>>,
+    // The temporaries that hold the outcome of a test, which a file declares a flag.
+    pub flags: RefCell<HashSet<String>>,
     pub temp_of: RefCell<HashMap<ExprId, String>>,
     pub pure_callees: HashSet<usize>,
     pub bools: HashSet<ExprId>,
@@ -171,6 +173,72 @@ pub struct Names {
     pub elem_types: HashMap<U256, String>,
     pub array_resizers: HashSet<usize>,
     pub memo: RefCell<HashMap<ExprId, (String, u8)>>,
+    /* Vyper gives every value a fixed place in memory and keeps nothing where Solidity
+    keeps the start of free memory. A file that is built has that memory as it is, moved
+    up past the words a Solidity compiler keeps for itself. */
+    pub framed: bool,
+    // The highest fixed place the text reaches, and the lowest place it reads its own
+    // code from other than as a number.
+    pub reach: std::cell::Cell<u64>,
+}
+
+// Where the memory of framed code starts in a file.
+pub const FRAME: u64 = 0x80;
+
+fn framed_at(off: ExprId, n: &Names) -> ExprId {
+    if !n.framed {
+        return off;
+    }
+    let fixed = expr::split_offset(off).1;
+    if fixed.fits_u64() {
+        n.reach
+            .set(n.reach.get().max(fixed.low_u64().saturating_add(WORD)));
+    }
+    expr::add_const(off, U256::from_u64(FRAME))
+}
+
+fn code_word(at: u64, n: &Names) -> String {
+    let mut word = [0u8; 32];
+    let held = n.code.get(at as usize..).unwrap_or(&[]);
+    let length = held.len().min(32);
+    word[..length].copy_from_slice(&held[..length]);
+    literal_word(U256::from_be_bytes(&word))
+}
+
+/* Code reads itself for the values it was deployed with. What it reads is the bytes this
+text was made from, so a read at a fixed place is the number that stands there. A read at
+a place worked out as the code runs goes to a copy of those bytes the file keeps. */
+fn fmt_code_copy(dest: ExprId, src: ExprId, len: ExprId, n: &Names) -> String {
+    let to = |k: u64| fmt_mem_off(expr::add_const(dest, U256::from_u64(k)), n);
+    if matches!(expr::node(src), Node::Env(op::CODESIZE, _)) {
+        return format!(
+            "_copy_calldata({}, msg.data.length, {});",
+            to(0),
+            fmt_expr(len, n)
+        );
+    }
+    let fixed = |e: ExprId| {
+        expr::as_const(e)
+            .filter(|c| c.fits_u64())
+            .map(|c| c.low_u64())
+    };
+    match (fixed(src), fixed(len)) {
+        (Some(at), Some(size)) if size.is_multiple_of(WORD) && size <= 32 * WORD => {
+            let words = (0..size / WORD)
+                .map(|k| format!("_store({}, {});", to(k * WORD), code_word(at + k * WORD, n)));
+            words.collect::<Vec<String>>().join(" ")
+        }
+        _ => {
+            let (from, at) = fmt_code_place(src, n);
+            format!("_code({}, {from}, {at}, {});", to(0), fmt_expr(len, n))
+        }
+    }
+}
+
+fn fmt_code_place(src: ExprId, n: &Names) -> (String, String) {
+    let (base, fixed) = expr::split_offset(src);
+    let from = base.map_or("0".to_string(), |b| fmt_expr(b, n));
+    (from, fixed.to_decimal())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1131,6 +1199,9 @@ fn fmt_prec(e: ExprId, outer: u8, n: &Names) -> String {
         let name = format!("t{}", n.temp_seq.borrow());
         n.temps.borrow_mut().push((name.clone(), s));
         n.temp_of.borrow_mut().insert(e, name.clone());
+        if is_bool(e, n) {
+            n.flags.borrow_mut().insert(name.clone());
+        }
         return name;
     }
     n.memo.borrow_mut().insert(e, (s.clone(), p));
@@ -1153,6 +1224,36 @@ fn as_declared(ty: &str, e: ExprId, n: &Names) -> String {
     }
 }
 
+/* An event declared with a fixed list of numbers logs the numbers one after another.
+They are given as the list, where the words fit the types exactly. */
+fn listed(types: &[String], words: Vec<String>) -> Vec<String> {
+    fn count(ty: &str) -> Option<(&str, usize)> {
+        let (element, length) = ty.strip_suffix(']')?.rsplit_once('[')?;
+        let plain = element.starts_with("uint") && !element.contains('[');
+        Some((element, length.parse::<usize>().ok().filter(|_| plain)?))
+    }
+    let needed: usize = types.iter().map(|ty| count(ty).map_or(1, |(_, k)| k)).sum();
+    if needed != words.len() || !types.iter().any(|ty| count(ty).is_some()) {
+        return words;
+    }
+    let mut rest = words.into_iter();
+    let mut given = Vec::new();
+    for ty in types {
+        match count(ty) {
+            Some((element, k)) => {
+                let items: Vec<String> = rest.by_ref().take(k).collect();
+                let first = items
+                    .first()
+                    .map_or(String::new(), |a| format!("{element}({a})"));
+                let more = items.iter().skip(1).map(|a| format!(", {a}"));
+                given.push(format!("[{first}{}]", more.collect::<String>()));
+            }
+            None => given.extend(rest.next()),
+        }
+    }
+    given
+}
+
 pub fn fmt_log_parts(topics: &[ExprId], data_args: Vec<String>, n: &Names) -> String {
     let mut args: Vec<String> = Vec::new();
     let mut name = None;
@@ -1169,7 +1270,10 @@ pub fn fmt_log_parts(topics: &[ExprId], data_args: Vec<String>, n: &Names) -> St
             None => fmt_expr(*t, n),
         });
     }
-    args.extend(data_args);
+    args.extend(listed(
+        types.get(topics.len() - start..).unwrap_or(&[]),
+        data_args,
+    ));
     match name {
         Some(nm) => format!("emit {}({});", nm, args.join(", ")),
         None => match topics.first().and_then(|t| expr::as_const(*t)) {
@@ -1414,6 +1518,9 @@ fn logical(v: &[ExprId], n: &Names) -> bool {
 }
 
 fn bool_element(e: ExprId, n: &Names) -> bool {
+    if n.framed {
+        return false;
+    }
     let load = element_typed_load(e, n).unwrap_or(e);
     match expr::node(load) {
         Node::SLoad(key, false, _) => element_root(key)
@@ -1427,6 +1534,10 @@ fn bool_element(e: ExprId, n: &Names) -> bool {
 number: it is compared with `address(0)`, and a number becomes one through a cast. */
 fn is_address(e: ExprId, n: &Names) -> bool {
     let typed = |ty: Option<&String>| ty.is_some_and(|t| t == "address");
+    // Framed code reads a slot as the whole word, which a file there declares it as.
+    if n.framed && matches!(expr::node(e), Node::SLoad(..)) {
+        return false;
+    }
     match expr::node(e) {
         Node::Op(op::AND, v) => expr::as_const(v[1]) == Some(expr::mask_bits(160)),
         Node::Env(o, _) => matches!(o, op::CALLER | op::ORIGIN | op::ADDRESS | op::COINBASE),
@@ -1618,6 +1729,41 @@ fn as_word(e: ExprId, n: &Names) -> String {
     match is_bool(e, n) && !expr::is_const(e) {
         true => format!("({} ? 1 : 0)", fmt_expr(e, n)),
         false => fmt_expr(e, n),
+    }
+}
+
+/* A word for memory, from a value the header gives another type. A number as long as an
+address is read by a compiler as one, so it is stated as the number it is. */
+fn stored_word(e: ExprId, n: &Names) -> String {
+    let declared = match expr::node(e) {
+        Node::CallDataLoad(at) if !n.in_helper => {
+            calldata_word_index(at).and_then(|i| n.param_types.get(&i))
+        }
+        Node::Arg(i) => n.arg_types.get(&i),
+        _ => None,
+    };
+    let fixed = expr::as_const(e)
+        .filter(|c| c.to_hex().len() == 42)
+        .map(literal_word);
+    let signed = matches!(expr::node(e), Node::Op(op::SDIV | op::SMOD | op::SAR, _));
+    match (fixed, declared.map(String::as_str)) {
+        (Some(number), _) => number,
+        (None, _) if signed => format!("uint256({})", fmt_expr(e, n)),
+        (None, Some(ty)) if ty.starts_with("int") => {
+            format!("uint256(int256({}))", fmt_expr(e, n))
+        }
+        (None, Some(ty)) if ty.starts_with("bytes") && ty != "bytes" => {
+            format!("uint256(bytes32({}))", fmt_expr(e, n))
+        }
+        (None, _) => as_word(e, n),
+    }
+}
+
+fn literal_word(c: U256) -> String {
+    let number = c.to_hex();
+    match number.len() == 42 {
+        true => format!("uint256(uint160({number}))"),
+        false => number,
     }
 }
 
@@ -1937,6 +2083,7 @@ pub fn fmt_mem_word(off: ExprId, n: &Names) -> String {
 
 // A place is spelled the way a store to it spells it, so one buffer has one spelling.
 fn fmt_mem_at(e: ExprId, n: &Names) -> String {
+    let e = framed_at(e, n);
     match (expr::as_const(e), block_ref(e, n)) {
         (Some(_), Some((number, offset))) => fmt_block_ref(number, offset),
         (Some(c), None) if !c.is_zero() && c.bits() <= 64 => c.to_hex(),
@@ -1945,6 +2092,9 @@ fn fmt_mem_at(e: ExprId, n: &Names) -> String {
 }
 
 pub fn fmt_mem_range(off: ExprId, len: ExprId, n: &Names) -> String {
+    if n.framed {
+        return fmt_bytes_range(off, len, n);
+    }
     let start = fmt_mem_at(off, n);
     let end = expr::op2(op::ADD, off, len);
     let (past, from) = expr::split_offset(end);
@@ -1962,7 +2112,7 @@ values of its own between two lines of the text, and a fixed address is scratch 
 uses as well. A write to either is left in the notation no compiler reads. */
 fn owned_memory(off: ExprId, n: &Names) -> bool {
     if n.layout == MappingLayout::Vyper {
-        return false;
+        return n.framed;
     }
     let within = block_ref(off, n).map(|(number, _)| number);
     match (
@@ -2120,6 +2270,19 @@ pub fn note_block_lengths(l: &Lifted, n: &mut Names) {
             *known = known.filter(|k| Some(*k) == fixed);
         }
     }
+    // What a function gives back or fails with is laid out the same way, and read as
+    // the function ends.
+    for nd in &l.nodes {
+        if let Term::Return {
+            off, data: None, ..
+        }
+        | Term::Revert {
+            off, data: None, ..
+        } = &nd.term
+        {
+            laid_out.extend(block_ref(*off, n).filter(|(_, at)| at.is_zero()));
+        }
+    }
     n.lengths = lengths
         .into_iter()
         .filter_map(|(number, length)| Some((number, length?)))
@@ -2129,7 +2292,7 @@ pub fn note_block_lengths(l: &Lifted, n: &mut Names) {
 }
 
 pub fn fmt_mem_read(off: ExprId, n: &Names) -> String {
-    let raw = n.layout != MappingLayout::Vyper && scalar_word(off, n).is_none();
+    let raw = (n.layout != MappingLayout::Vyper || n.framed) && scalar_word(off, n).is_none();
     match raw {
         true => format!("_memory({})", fmt_mem_off(off, n)),
         false => fmt_mem_word(off, n),
@@ -2144,6 +2307,7 @@ fn fmt_bytes_range(off: ExprId, len: ExprId, n: &Names) -> String {
 }
 
 pub fn fmt_mem_off(off: ExprId, n: &Names) -> String {
+    let off = framed_at(off, n);
     match (expr::as_const(off), block_ref(off, n)) {
         (Some(_), Some((number, offset))) => fmt_block_ref(number, offset),
         (Some(c), None) if c.bits() <= 64 => c.to_hex(),
@@ -2481,6 +2645,21 @@ fn member_field(key: ExprId, bit_offset: u32, bits: u32, n: &Names) -> Option<St
 }
 
 pub fn fmt_slot(e: ExprId, n: &Names, space: SlotSpace) -> String {
+    /* Framed code hashes a key after its slot, where a mapping a file declares hashes it
+    before, and it tests the place in a list itself, where a file would test it against
+    a length the code never states. So a slot that is worked out, or that lies inside a
+    list, is shown as the slot the code goes to, which a file can state. */
+    let worked_out = match expr::as_const(e) {
+        Some(c) => array_element(c).is_some(),
+        None => true,
+    };
+    if n.framed && worked_out {
+        let prefix = match space {
+            SlotSpace::Persistent => "stor",
+            SlotSpace::Transient => "tstor",
+        };
+        return format!("{prefix}[{}]", fmt_expr(e, n));
+    }
     let text = fmt_slot_path(e, n, space);
     match struct_member(e, n) {
         Some((_, 0, name)) if space == SlotSpace::Persistent => format!("{text}.{name}"),
@@ -2752,6 +2931,17 @@ fn fmt_inner(e: ExprId, n: &Names) -> (String, u8) {
         Node::CopiedWord(op::CALLDATACOPY, src, _) => {
             (format!("_calldata({})", fmt_expr(src, n)), P_PRIMARY)
         }
+        Node::CopiedWord(op::CODECOPY, src, _) if n.framed => {
+            let fixed = expr::as_const(src).filter(|c| c.fits_u64());
+            let word = match fixed {
+                Some(at) => code_word(at.low_u64(), n),
+                None => {
+                    let (from, at) = fmt_code_place(src, n);
+                    format!("_coded({from}, {at})")
+                }
+            };
+            (word, P_PRIMARY)
+        }
         Node::CopiedWord(kind, src, _) => (
             format!("{}[{}]", copy_source(kind), fmt_expr(src, n)),
             P_PRIMARY,
@@ -2818,6 +3008,24 @@ fn fmt_bare(e: ExprId, outer: u8, n: &Names) -> String {
 }
 
 fn fmt_op(o: u8, v: &[ExprId], n: &Names) -> (String, u8) {
+    /* Framed code divides as the machine does, where a division by nothing gives
+    nothing. A file's own division fails there, so the machine's is asked for by name
+    unless the divisor is a number that is not zero. */
+    let by_number = v
+        .get(1)
+        .and_then(|d| expr::as_const(*d))
+        .is_some_and(|c| !c.is_zero());
+    let machine = match o {
+        op::DIV => Some("_div"),
+        op::MOD => Some("_mod"),
+        op::SDIV => Some("_sdiv"),
+        op::SMOD => Some("_smod"),
+        _ => None,
+    };
+    if let Some(name) = machine.filter(|_| n.framed && v.len() == 2 && !by_number) {
+        let divided = format!("{name}({}, {})", as_word(v[0], n), as_word(v[1], n));
+        return (divided, P_PRIMARY);
+    }
     match (o, v.len()) {
         (op::ISZERO, 1) => {
             let a = v[0];
@@ -3264,10 +3472,9 @@ pub fn fmt_payload(words: &[ExprId], len: Option<U256>, n: &Names, kind: Payload
                 .map(|l| l.saturating_sub(4) / 32)
                 .unwrap_or(words.len().saturating_sub(1));
             let word = |i: usize| shifted_word_len(words, i, lenu);
-            let known = sigs::error(sel).filter(|sig| {
-                sigs::error_named(sigs::name_of(sig), nargs).is_some_and(|s| s == *sig)
-            });
+            let known = sigs::error(sel).filter(|sig| sigs::params_of(sig).len() == nargs);
             if let Some(sig) = known {
+                sigs::failure_printed(&sig);
                 let types = sigs::params_of(&sig);
                 let typed = |i: usize| match types.get(i) {
                     Some(ty) => as_type(ty, word(i), n),
@@ -3836,7 +4043,8 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
             off, val, width, ..
         } => {
             n.answers.borrow_mut().remove(off);
-            if is_free_pointer(*off) {
+            // Only code that keeps the start of free memory there takes a block by this.
+            if is_free_pointer(*off) && n.blocks.is_some() {
                 return fmt_taken(*val, n).unwrap_or_default();
             }
             if let Some((number, index)) = held_argument(*off, *val, n) {
@@ -3859,7 +4067,7 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
                     1 => "_store8",
                     _ => "_store",
                 };
-                let (at, word) = (fmt_mem_off(*off, n), as_word(*val, n));
+                let (at, word) = (fmt_mem_off(*off, n), stored_word(*val, n));
                 return format!("{ahead}{store}({at}, {word});");
             }
             if *width == 1 {
@@ -3943,6 +4151,14 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
             topics,
             data,
         } => {
+            /* Framed code that logs a stretch of memory whose values the text could not
+            read off logs just that: the stretch, under its topics. */
+            let raw = data.is_none() && expr::as_const(*len) != Some(U256::ZERO);
+            if n.framed && raw {
+                let mut given = vec![fmt_mem_off(*off, n), fmt_expr(*len, n)];
+                given.extend(topics.iter().map(|t| as_word(*t, n)));
+                return format!("_log{}({});", topics.len(), given.join(", "));
+            }
             let first = topics.first().and_then(|t| expr::as_const(*t));
             let unnamed = first.is_some_and(|t0| sigs::event(&t0.to_be_bytes()).is_none());
             let types = known_event_types(topics);
@@ -4193,8 +4409,16 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
                 Some(_) => taken_ahead(*dest, n),
                 None => String::new(),
             };
+            if n.framed && *kind == op::CODECOPY && addr.is_none() {
+                return fmt_code_copy(*dest, *src, *len, n);
+            }
             if let Some(copier) = copier.filter(|_| owned_memory(*dest, n)) {
-                let (to, from) = (fmt_mem_off(*dest, n), fmt_mem_off(*src, n));
+                // Only a copy within memory reads from a place in it.
+                let from = match n.framed && *kind != op::MCOPY {
+                    true => fmt_expr(*src, n),
+                    false => fmt_mem_off(*src, n),
+                };
+                let to = fmt_mem_off(*dest, n);
                 return format!("{ahead}{copier}({to}, {from}, {});", fmt_expr(*len, n));
             }
             let src_s = match addr {
@@ -4478,6 +4702,10 @@ pub fn error_string(stmts: &[Stmt], off: ExprId, n: &Names) -> Option<String> {
 fn flag_or(j: usize, v: ExprId, n: &Names) -> String {
     if let Some(word) = handed_word(v, n) {
         return word;
+    }
+    // Framed code gives back the word it holds, whatever type the value has.
+    if n.framed {
+        return as_word(v, n);
     }
     if let Some(ty) = n.return_types.get(j) {
         return as_declared(ty, v, n);

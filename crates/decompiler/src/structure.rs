@@ -2735,7 +2735,11 @@ impl<'a> Printer<'a> {
             for _ in 0..depth {
                 self.out.push_str("    ");
             }
-            self.out.push_str(&format!("uint256 {} = {};\n", name, def));
+            let ty = match self.names.flags.borrow().contains(&name) {
+                true => "bool",
+                false => "uint256",
+            };
+            self.out.push_str(&format!("{ty} {name} = {def};\n"));
         }
         for _ in 0..depth {
             self.out.push_str("    ");

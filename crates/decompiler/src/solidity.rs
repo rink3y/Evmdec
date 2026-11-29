@@ -87,14 +87,24 @@ fn selector(f: &Function) -> Option<u32> {
     u32::from_str_radix(text.trim_start_matches("0x"), 16).ok()
 }
 
-// A header is only written when its signature hashes to the selector the code answers.
+/* A header is written when its signature hashes to the selector the code answers. A
+function no signature is known for has no such header. Written out whole it still gets
+one, under the name its selector gives it and with the types its code shows, so that it
+is a function a compiler builds and the check can call. It then answers a selector of
+its own, which the check knows to use in place of the original's. */
 fn header(f: &Function, shape: &Shape, whole: bool) -> Option<String> {
     let names = shape.names || whole;
-    let signature = f.signature.as_deref()?;
+    let hashes = |s: &&str| Some(keccak::selector_u32(s)) == selector(f);
+    let types: Vec<&str> = f.params.iter().map(|p| p.ty.as_str()).collect();
+    let stand_in = format!("{}({})", f.name, types.join(","));
+    let signature = match f.signature.as_deref().filter(hashes) {
+        Some(known) => known,
+        None if whole && f.signature.is_none() && f.name.starts_with("func_") => &stand_in,
+        None => return None,
+    };
     let (name, rest) = signature.split_once('(')?;
     let types = abi::split_top(rest.strip_suffix(')')?);
-    let hashed = Some(keccak::selector_u32(signature)) == selector(f);
-    if f.kind != FnKind::External || !hashed || !identifier(name) || name == "_original" {
+    if f.kind != FnKind::External || !identifier(name) || name == "_original" {
         return None;
     }
     let mut seen = BTreeSet::new();
@@ -458,6 +468,155 @@ pub struct Plain<'a> {
     // Functions the compiler found to hold more values at once than it can reach.
     packed: &'a BTreeSet<usize>,
     called: &'a Called,
+    // Helpers kept as the code they are, for the functions written out to call.
+    bridged: &'a BTreeMap<usize, Bridge>,
+}
+
+/* A helper whose text the compiler refuses is still the code it was. That code is kept,
+block by block as the exact form keeps it, behind a function with the header the text
+would have had. The function lays out the machine's stack as a call to the helper finds
+it, runs the code until it goes back, and hands on what the code left. So the functions
+that call the helper stay text, where they used to go back to the exact form with it. */
+#[derive(Clone, Debug)]
+pub struct Bridge {
+    entry: usize,
+    starts: Vec<usize>,
+    // How many values the helper takes off the stack, the address to go back to among
+    // them, and how many it leaves.
+    taken: usize,
+    left: usize,
+    back: usize,
+    // How far down the stack each argument of the header lies, and where among the
+    // values left each result lies.
+    given: Vec<usize>,
+    results: Vec<usize>,
+}
+
+/* The machine's stack lies at a fixed place far above anything the code can reach: to
+use memory up to there costs more gas than a block holds. It is not taken from free
+memory, as what a helper leaves behind in memory has to lie where the original left it.
+Code that reads past a short text it has just written gives back those leftovers. */
+const STACK: u64 = 0x100_0000;
+
+fn bridge(c: &Contract, i: usize) -> Option<Bridge> {
+    use crate::cfg::AVal;
+    let f = &c.functions[i];
+    let (slots, back) = f.lifted.as_ref()?.frame.clone()?;
+    let (prog, graph) = c.graph.as_deref()?;
+    let block = *prog.block_at_pc.get(&f.pc)?;
+    let unit = graph.functions.get(&block)?;
+    let exit = unit.exits.first()?;
+    let passed =
+        |e: &crate::cfg::Exit| -> Vec<bool> { e.pushed.iter().map(AVal::passes_through).collect() };
+    let same = |e: &crate::cfg::Exit| {
+        e.consumed == exit.consumed && e.via == exit.via && passed(e) == passed(exit)
+    };
+    let words = |ty: &String| elementary(ty);
+    let typed = f.params.iter().all(|p| words(&p.ty)) && f.returns.iter().all(words);
+    let shown = f.kind == FnKind::Internal && !f.inlined && f.n_args == slots.len();
+    let returns = f.returns.len() == f.n_rets || f.returns.is_empty();
+    if !shown
+        || !typed
+        || !returns
+        || !unit.exits.iter().all(same)
+        || exit.via != AVal::Slot(back as u16)
+    {
+        return None;
+    }
+    let taken = usize::from(exit.consumed);
+    let given: Vec<usize> = (0..f.n_args)
+        .map(|idx| slots[slots.len() - 1 - idx] as usize)
+        .collect();
+    let results: Vec<usize> = (0..exit.pushed.len())
+        .filter(|p| !passed(exit)[*p])
+        .collect();
+    let within = given.iter().all(|slot| *slot < taken) && (back as usize) < taken;
+    if !within || results.len() != f.n_rets {
+        return None;
+    }
+    let code = &c.info.runtime;
+    let end = c.info.metadata.as_ref().map_or(code.len(), |m| m.offset);
+    // Code that asks how much memory is in use cannot be kept this way.
+    let starts = exact::reached(code, end, f.pc);
+    exact::machine(code, end, true, &starts, 0)?;
+    Some(Bridge {
+        entry: f.pc,
+        starts,
+        taken,
+        left: exit.pushed.len(),
+        back: back as usize,
+        given,
+        results,
+    })
+}
+
+// The function that stands for a helper kept as code.
+fn bridged(f: &Function, b: &Bridge) -> String {
+    let place = |slot: usize| 32 * (b.taken - 1 - slot);
+    let params: Vec<String> = (0..f.n_args)
+        .map(|i| {
+            format!(
+                "{} a{i}",
+                f.params.get(i).map_or("uint256", |p| p.ty.as_str())
+            )
+        })
+        .collect();
+    let returns: Vec<String> = (0..f.n_rets)
+        .map(|j| {
+            format!(
+                "{} r{j}",
+                f.returns.get(j).map_or("uint256", String::as_str)
+            )
+        })
+        .collect();
+    let returns = match returns.is_empty() {
+        true => String::new(),
+        false => format!(" returns ({})", returns.join(", ")),
+    };
+    let mut laid = format!(
+        "            mstore(add(base, {:#x}), {:#x})\n",
+        place(b.back),
+        exact::BACK
+    );
+    for slot in (0..b.taken).filter(|slot| *slot != b.back) {
+        let value = match b.given.iter().position(|given| *given == slot) {
+            Some(i) => format!("a{i}"),
+            None => "0".to_string(),
+        };
+        laid.push_str(&format!(
+            "            mstore(add(base, {:#x}), {value})\n",
+            place(slot)
+        ));
+    }
+    let handed: String = b
+        .results
+        .iter()
+        .enumerate()
+        .map(|(j, at)| {
+            format!(
+                "            r{j} := mload(sub(top, {:#x}))\n",
+                32 * (b.left - at)
+            )
+        })
+        .collect();
+    format!(
+        "    function {}({}) private{returns} {{
+        uint256 top;
+        assembly {{
+            let base := {STACK:#x}
+{laid}            top := add(base, {:#x})
+        }}
+        top = _machine({:#x}, top);
+        assembly {{
+{handed}        }}
+    }}
+
+",
+        f.name,
+        params.join(", "),
+        32 * b.taken,
+        b.entry
+    )
 }
 
 // The functions of other contracts the text calls by name: for each interface and
@@ -525,13 +684,46 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
         let counted = long_enough.and_then(|rest| rest.strip_suffix(");"));
         let sized = counted.is_some_and(|n| n.parse::<usize>().is_ok());
         let made = external && (sized || decoder_test(code));
-        (payable || code != "require(msg.value == 0);") && !made
+        // Framed code tests each address it is given, as the compiler does for a header.
+        let high = code.strip_prefix("require(");
+        let high = high.and_then(|rest| rest.strip_suffix(" >> 160 == 0);"));
+        let address = |name: &str| f.params.iter().any(|p| p.name == name && p.ty == "address");
+        let tested = external && f.framed.is_some() && high.is_some_and(address);
+        (payable || code != "require(msg.value == 0);") && !made && !tested
     };
-    let lines: Vec<String> = f.code.lines().filter(own).map(one_value).collect();
+    /* A function that takes no ether is not let read the value sent, and the compiler
+    has already refused a call that sent any. Where framed code tests the value together
+    with something else, the value in that test is the nothing it has to be. */
+    let unpaid = |l: String| {
+        let code = l.trim_start();
+        let joined = code.starts_with("require(msg.value | ") && code.ends_with(" == 0);");
+        match !payable && !plain.drafted && f.framed.is_some() && joined {
+            true => l.replace("msg.value", "0"),
+            false => l,
+        }
+    };
+    let framed = f.framed.as_ref().filter(|_| !plain.drafted);
+    let code = framed.map_or(f.code.as_str(), |(text, _)| text.as_str());
+    let mut lines: Vec<String> = code
+        .lines()
+        .filter(own)
+        .map(one_value)
+        .map(unpaid)
+        .collect();
+    // The memory of the code is the file's own before the compiler puts anything in it.
+    let taken = frame_end(c).filter(|_| framed.is_some() && f.kind != FnKind::Internal);
+    if let Some(end) = taken {
+        lines.insert(0, format!("        _take({end:#x});"));
+    }
     // Data written only for a failure goes first. What is left is what the checks on a
     // block's taking have to account for.
+    let lines = match external {
+        true => later_arguments_held(lines, f),
+        false => lines,
+    };
     let lines = without_writes_before_failure(answers_kept(held_strings(lines)));
     let lines = scratch_taken_for_its_call(without_scratch_before_taking(lines));
+    let lines = ends_stated(lines);
     let lines = without_dead_stores(lines);
     let mut lines = shared_tails(copies_kept(pushed(without_unread_blocks(lines))));
     if lines.last().is_some_and(|l| l == "        return;") {
@@ -546,6 +738,15 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
     let text = unused_answers(&text);
     let text = saved_as_stored(c, &plain.layout.renamed, &text);
     let text = through_accessors(&text, &hashed_variables(c));
+    let text = through_items(&text, &lists_without_length(c, &plain.layout.renamed));
+    let text = match plain.drafted {
+        true => text,
+        false => through_slots(
+            &copies_called(&text),
+            f.framed.is_some(),
+            &plain.layout.text,
+        ),
+    };
     let head = crate::decompile::fmt_function_header(f);
     let named = c.functions.iter().map(|f| f.name.as_str());
     let stored = plain.layout.renamed.iter().map(|(_, to)| to.as_str());
@@ -554,7 +755,15 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
     let text = typed_calls(&text, taken, validated, plain.called);
     let declared = declarations(c, f, &text);
     let text = returned_as_declared(&f.returns, &declared, &text);
-    let marked: Vec<String> = text.lines().map(unchecked_statement).collect();
+    let marked = text.lines().enumerate().map(|(i, line)| {
+        let placed = unchecked_statement(line);
+        // The draft keeps the mark where the code has the arithmetic.
+        match placed == line && !plain.drafted {
+            true => unchecked_ahead(line, i).unwrap_or(placed),
+            false => placed,
+        }
+    });
+    let marked: Vec<String> = marked.collect();
     let text = placed(&marked.join("\n"), &declared);
     // Arithmetic before 0.8 wraps. In a current file only an unchecked block does.
     let wraps = ["+", "*", " - ", "-=", "(-"]
@@ -676,6 +885,11 @@ fn checksummed(text: &str) -> String {
                 });
             }
         } else {
+            // A number one digit off that length is refused as a miswritten address, and
+            // read as a number with two zeros before it.
+            if matches!(end, 39 | 41) && !joined {
+                out.push_str("00");
+            }
             out.push_str(&digits[..end]);
         }
         rest = &digits[end..];
@@ -702,6 +916,88 @@ fn unused_answers(text: &str) -> String {
         }
     }
     out
+}
+
+/* A compiler before 0.8 copies each `bytes` or text argument into memory before the
+function's own code runs. The first lands at a fixed place, which the printer knows. Each
+later one lands behind the one before, at a place worked out from the lengths. A file
+declares the argument as held in memory and the compiler makes the copy, so the three
+lines that make it go, and the place the code worked out is the argument's own. */
+fn later_arguments_held(mut lines: Vec<String>, f: &Function) -> Vec<String> {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let made = |l: &String| {
+        let code = l.trim_start();
+        raw_write(code).unwrap_or_else(|| code.to_string())
+    };
+    let behind = |place: &str, by: u64| match place.rsplit_once(" + ") {
+        Some((base, fixed)) if fixed.parse::<u64>().is_ok() => {
+            format!("{base} + {}", fixed.parse::<u64>().unwrap_or(0) + by)
+        }
+        _ => format!("{place} + {by}"),
+    };
+    let simple = f
+        .params
+        .iter()
+        .all(|p| !p.ty.contains(['[', '(']) || p.ty.ends_with("[]"));
+    let mut at = 0;
+    while simple && at + 1 < lines.len() {
+        let (length_kept, copied) = (made(&lines[at]), made(&lines[at + 1]));
+        let held = (|| {
+            let (place, length) = length_kept
+                .strip_prefix("_store(")?
+                .strip_suffix(");")?
+                .split_once(", ")?;
+            let head = length
+                .strip_prefix("_calldata(_calldata(")?
+                .strip_suffix(") + 4)")?;
+            let index = head.parse::<usize>().ok()?.checked_sub(4)? / 32;
+            let p = f
+                .params
+                .get(index)
+                .filter(|p| matches!(p.ty.as_str(), "bytes" | "string"))?;
+            let data = behind(place, 32);
+            let copy = format!("_copy_calldata({data}, _calldata({head}) + 36, {length});");
+            (copied == copy).then(|| {
+                (
+                    place.to_string(),
+                    p.name.clone(),
+                    format!("_store({data} + {length}, 0);"),
+                )
+            })
+        })();
+        let Some((place, name, padded)) = held else {
+            at += 1;
+            continue;
+        };
+        let taken = lines.iter().flat_map(|l| blocks_named(l));
+        let number = taken
+            .filter_map(|b| b[3..].parse::<u32>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let pad = " ".repeat(lines[at].len() - lines[at].trim_start().len());
+        let ends = at + 2 + usize::from(lines.get(at + 2).is_some_and(|l| made(l) == padded));
+        lines.splice(
+            at..ends,
+            [format!("{pad}assembly {{ ptr{number} := {name} }}")],
+        );
+        let named = format!("ptr{number}");
+        for line in lines[at + 1..].iter_mut() {
+            let mut out = String::with_capacity(line.len());
+            let mut rest = line.as_str();
+            while let Some(found) = rest.find(&place) {
+                let after = &rest[found + place.len()..];
+                let whole = !rest[..found].ends_with(word) && !after.starts_with(word);
+                out.push_str(&rest[..found]);
+                out.push_str(if whole { &named } else { &place });
+                rest = after;
+            }
+            out.push_str(rest);
+            *line = out;
+        }
+        at += 1;
+    }
+    lines
 }
 
 /* A string put in memory to be handed to a helper. The printer shows it as a block, or
@@ -1047,9 +1343,23 @@ fn without_scratch_before_taking(mut lines: Vec<String>) -> Vec<String> {
             .collect();
         if loose.iter().all(|i| scratch(*i)) {
             loose.into_iter().for_each(|i| dropped[i] = true);
-        } else {
-            for t in takings {
-                lines[t] = format!("{}{block} = mem[64];", " ".repeat(indent(&lines[t])));
+            continue;
+        }
+        let ahead = match (loose.first(), takings.as_slice()) {
+            (Some(first), [taking]) if loose.iter().all(|i| i < taking) => {
+                taken_first(&lines, &block, *first, *taking).map(|moved| (moved, *first, *taking))
+            }
+            _ => None,
+        };
+        match ahead {
+            Some((moved, first, taking)) => {
+                lines = moved;
+                dropped[first..=taking].rotate_right(1);
+            }
+            None => {
+                for t in takings {
+                    lines[t] = format!("{}{block} = mem[64];", " ".repeat(indent(&lines[t])));
+                }
             }
         }
     }
@@ -1060,48 +1370,193 @@ fn without_scratch_before_taking(mut lines: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+// What a line may call and still leave free memory as it found it.
+const QUIET: [&str; 12] = [
+    "_memory",
+    "_store",
+    "_store8",
+    "_copy",
+    "_copy_calldata",
+    "_copy_returned",
+    "_calldata",
+    "_returndatasize",
+    "_word",
+    "require",
+    "if",
+    "while",
+];
+
+fn quiet(line: &str, also: &[&str]) -> bool {
+    let called = line.match_indices('(').map(|(at, _)| {
+        let mut name = line[..at].rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        name.next().unwrap_or("")
+    });
+    let mut called = called.filter(|name| !name.is_empty());
+    let known = |name: &str| QUIET.contains(&name) || also.contains(&name) || elementary(name);
+    !line.contains('"') && called.all(known)
+}
+
+fn split_top<'a>(text: &'a str, at: &str) -> Option<(&'a str, &'a str)> {
+    let mut depth = 0i32;
+    let found = text.char_indices().find(|(i, c)| {
+        depth += i32::from(matches!(c, '(' | '[')) - i32::from(matches!(c, ')' | ']'));
+        depth == 0 && text[*i..].starts_with(at)
+    });
+    found.map(|(i, _)| (&text[..i], &text[i + at.len()..]))
+}
+
+/* A write to memory in the notation of the draft, as the call that makes it. A copy
+from past the end of the code brings zeros, as one from past the end of the call data
+does, and a file has that one. */
+fn raw_write(code: &str) -> Option<String> {
+    let inner = code.strip_prefix("mem[")?;
+    let end = closing(inner, '[', ']')?;
+    let value = inner[end + 1..].strip_prefix(" = ")?.strip_suffix(';')?;
+    let Some((to, size)) = split_top(&inner[..end], ":+") else {
+        return Some(format!("_store({}, {value});", &inner[..end]));
+    };
+    let source = |opened: &str| {
+        let from = value.strip_prefix(opened)?.strip_suffix(']')?;
+        split_top(from, ":+").filter(|(_, length)| *length == size)
+    };
+    let copy = |with: &str, from: &str| format!("{with}({to}, {from}, {size});");
+    let own = source("address(this).code[");
+    let zeros = own.filter(|(from, _)| *from == "address(this).code.length");
+    let copied = [
+        source("msg.data[").map(|(from, _)| copy("_copy_calldata", from)),
+        source("returndata[").map(|(from, _)| copy("_copy_returned", from)),
+        source("mem[").map(|(from, _)| copy("_copy", from)),
+        zeros.map(|_| copy("_copy_calldata", "msg.data.length")),
+    ];
+    copied.into_iter().flatten().next()
+}
+
+/* A compiler tests that a new block fits before it takes it, and code may write a block
+before it takes it. Either names the block ahead of its taking. Nothing is lost by taking
+it first, where the lines between do nothing but that test and those writes, and the end
+of the block is known as they start. The test names the end by the block that would
+follow, which this function never takes, so it is given the end the taking states. */
+fn taken_first(lines: &[String], block: &str, first: usize, taking: usize) -> Option<Vec<String>> {
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let taken = lines[taking].trim_start();
+    let end = taken.strip_prefix(&format!("{block} = _free(); _take("))?;
+    let end = end.strip_suffix(");")?;
+    let plain = end
+        .match_indices('(')
+        .all(|(at, _)| !end[..at].ends_with(word));
+    let between = &lines[first..taking];
+    let level = indent(&lines[taking]);
+    let inside = indent(&lines[first]) == level && between.iter().all(|l| indent(l) >= level);
+    let calm = between.iter().all(|l| quiet(l, &["_panic", "type"]));
+    let gives = |l: &String, name: &str| {
+        let left = l
+            .trim_start()
+            .split_once(" = ")
+            .map_or("", |(left, _)| left);
+        left.rsplit(' ').next() == Some(name)
+    };
+    let names = end.split(|c: char| !word(c)).filter(|w| !w.is_empty());
+    let mut names = names.filter(|w| *w != block && !w.starts_with(|c: char| c.is_ascii_digit()));
+    let known = names.all(|name| !between.iter().any(|l| gives(l, name)));
+    if !(plain && inside && calm && known) {
+        return None;
+    }
+    let tested = |code: &str| -> Option<String> {
+        let test = code
+            .strip_prefix("if ((")?
+            .strip_suffix(")) _panic(0x41);")?;
+        let (one, other) = test.split_once(" || ")?;
+        let sides = [one.split_once(" > "), other.split_once(" > ")];
+        let (new_end, _) = sides.into_iter().flatten().next()?;
+        let follows = numbered_name(new_end, "ptr") == Some(new_end) && new_end != block;
+        let given = lines.iter().any(|l| gives(l, new_end));
+        (follows && !given).then(|| renamed(code, &[(new_end.into(), end.into())]))
+    };
+    let mut out: Vec<String> = lines[..first].to_vec();
+    out.push(lines[taking].clone());
+    for line in between {
+        let code = line.trim_start();
+        let pad = &line[..line.len() - code.len()];
+        let written = written_block(line) == Some(block);
+        let shown = match written {
+            true => raw_write(code),
+            false => tested(code),
+        };
+        out.push(shown.map_or(line.clone(), |code| format!("{pad}{code}")));
+    }
+    out.extend_from_slice(&lines[taking + 1..]);
+    Some(out)
+}
+
+/* A compiler tests that the end of a new block fits, and the printer names that end by
+the block that would start there. Where the function never takes such a block the name
+is given nothing, so the test is given the end the taking of the block itself states. */
+fn ends_stated(mut lines: Vec<String>) -> Vec<String> {
+    let given = |name: &str, lines: &[String]| {
+        let assigned = [format!("{name} = "), format!("assembly {{ {name} := ")];
+        let gives = |l: &String| assigned.iter().any(|a| l.trim_start().starts_with(a));
+        lines.iter().any(gives)
+    };
+    for at in 0..lines.len() {
+        let code = lines[at].trim_start();
+        let test = code.strip_prefix("if ((");
+        let test = test.and_then(|t| t.strip_suffix(")) _panic(0x41);"));
+        let sides = test.and_then(|t| t.split_once(" || "));
+        let named = sides.and_then(|(one, other)| {
+            let (end, _) = [one, other]
+                .iter()
+                .find_map(|side| side.split_once(" > "))?;
+            let (_, block) = [one, other]
+                .iter()
+                .find_map(|side| side.split_once(" < "))?;
+            let follows = numbered_name(end, "ptr") == Some(end) && end != block;
+            follows.then(|| (end.to_string(), block.to_string()))
+        });
+        let Some((end, block)) = named.filter(|(end, _)| !given(end, &lines)) else {
+            continue;
+        };
+        let taking = format!("{block} = _free(); _take(");
+        let stated = lines.iter().find_map(|l| {
+            let rest = l.trim_start().strip_prefix(&taking)?;
+            Some(rest[..close_of(rest)?].to_string())
+        });
+        if let Some(stated) = stated {
+            lines[at] = renamed(&lines[at], &[(end, stated)]);
+        }
+    }
+    lines
+}
+
 /* Data for a call that is not shown by its values is laid out in free memory and read
 back as bytes. Free memory is whatever the compiler last left there, so a file may write
 to it and read it back only with nothing in between that makes the compiler use it. Where
 that holds the block is named as the writes start and taken as the call is made. Where
 it does not the block stays unnamed, and the function fails to build and stays exact. */
 fn scratch_taken_for_its_call(mut lines: Vec<String>) -> Vec<String> {
-    const QUIET: [&str; 12] = [
-        "_memory",
-        "_store",
-        "_store8",
-        "_copy",
-        "_copy_calldata",
-        "_copy_returned",
-        "_calldata",
-        "_returndatasize",
-        "_word",
-        "require",
-        "if",
-        "while",
-    ];
     let indent = |l: &str| l.len() - l.trim_start().len();
-    let quiet = |l: &String| {
-        let called = l.match_indices('(').map(|(at, _)| {
-            let mut name = l[..at].rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-            name.next().unwrap_or("")
-        });
-        let mut called = called.filter(|name| !name.is_empty());
-        !l.contains('"') && called.all(|name| QUIET.contains(&name) || elementary(name))
-    };
+    // A failure handed on is copied to the first words of memory, not to free memory.
+    let handed_on =
+        "assembly { returndatacopy(0, 0, returndatasize()) revert(0, returndatasize()) }";
+    let quiet = |l: &String| quiet(l, &[]) || l.trim_start() == handed_on;
     let named = lines.iter().flat_map(|l| blocks_named(l));
     let named: BTreeSet<String> = named.map(str::to_string).collect();
     for block in named {
         let given = format!("{block} = ");
-        let read = format!("_range({block}, ");
+        // What a function gives back or fails with is read from memory the same way.
+        let readers = ["_range", "_return", "_revert"].map(|by| format!("{by}({block}, "));
+        let read_by = |l: &String| readers.iter().find(|read| l.contains(read.as_str()));
         let reads: Vec<usize> = (0..lines.len())
-            .filter(|i| lines[*i].contains(&read))
+            .filter(|i| read_by(&lines[*i]).is_some())
             .collect();
         let first = lines.iter().position(|l| mentions(l, &block));
         let (Some(first), [call]) = (first, reads.as_slice()) else {
             continue;
         };
         let call = *call;
+        let Some(read) = read_by(&lines[call]).cloned() else {
+            continue;
+        };
         let length = lines[call].split_once(&read).and_then(|(_, rest)| {
             let end = close_of(rest)?;
             (!rest[end..].contains(&read)).then(|| rest[..end].to_string())
@@ -1495,7 +1950,10 @@ fn hashed_variables(c: &Contract) -> Vec<(&str, &str, &str)> {
             .functions
             .iter()
             .any(|f| f.name.trim_start_matches('_') == v.name);
-        v.slot.len() > 18 && whole && named && !taken && v.fields.is_empty() && v.members.is_empty()
+        // A slot too far from the others to count up to is reached the same way.
+        let far = u64::from_str_radix(v.slot.trim_start_matches("0x"), 16);
+        let apart = v.slot.len() > 18 || far.is_ok_and(|at| at > WIDEST_GAP);
+        apart && whole && named && !taken && v.fields.is_empty() && v.members.is_empty()
     };
     let all = c.storage.iter().filter(hashed);
     all.map(|v| (v.name.as_str(), v.slot.as_str(), v.ty.as_str()))
@@ -1543,6 +2001,588 @@ fn accessors(out: &str, hashed: &[(&str, &str, &str)]) -> String {
                  assembly {{\n            sstore({slot}, value)\n        }}\n    }}\n\n"
             ));
         }
+    }
+    text
+}
+
+/* A value the compiler reads as one type, stated as another. Each is the same word read
+another way, or the cut to fewer bytes that a store to a variable of that type makes. */
+fn converted(from: &str, to: &str, value: &str) -> Option<String> {
+    let width = |ty: &str, kind: &str| ty.strip_prefix(kind).and_then(|n| n.parse::<u32>().ok());
+    let plain = |ty: &'static str| move |t: &str| t.strip_suffix(" payable").unwrap_or(t) == ty;
+    let from = match from.strip_prefix("int_const ") {
+        Some(number) if number.starts_with('-') => return None,
+        Some(_) => "uint256",
+        None => from,
+    };
+    let (unsigned, signed, bytes) = (
+        width(from, "uint"),
+        width(from, "int"),
+        width(from, "bytes"),
+    );
+    let (address, flag) = (plain("address")(from), from == "bool");
+    let held = match value.contains(' ') {
+        true => format!("({value})"),
+        false => value.to_string(),
+    };
+    let to = to.strip_suffix(" payable").unwrap_or(to);
+    let stated = match (to, width(to, "uint"), width(to, "int"), width(to, "bytes")) {
+        ("address", ..) if unsigned.is_some() => format!("address(uint160({value}))"),
+        ("address", ..) if bytes == Some(32) => format!("address(uint160(uint256({value})))"),
+        ("bool", ..) if unsigned.is_some() => format!("({held} != 0)"),
+        ("bool", ..) if address => format!("({held} != address(0))"),
+        (_, Some(256), ..) if address => format!("uint256(uint160({value}))"),
+        (_, Some(_), ..) if flag => format!("({held} ? 1 : 0)"),
+        (_, Some(256), ..) if bytes == Some(32) => format!("uint256({value})"),
+        (_, Some(256), ..) if bytes.is_some() => format!("uint256(bytes32({value}))"),
+        (_, Some(n), ..) if signed == Some(n) => format!("uint{n}({value})"),
+        (_, Some(256), ..) if signed.is_some() => format!("uint256(int256({value}))"),
+        (_, Some(n), ..) if unsigned.is_some_and(|m| m > n) => format!("uint{n}({value})"),
+        (_, _, Some(n), _) if unsigned == Some(n) => format!("int{n}({value})"),
+        (_, _, Some(n), _) if unsigned == Some(256) => format!("int{n}(int256({value}))"),
+        (_, _, _, Some(32)) if unsigned == Some(256) => format!("bytes32({value})"),
+        (_, _, _, Some(n)) if unsigned == Some(256) => format!("bytes{n}(bytes32({value}))"),
+        (_, _, _, Some(n)) if bytes.is_some_and(|m| m > n) => format!("bytes{n}({value})"),
+        (_, _, _, Some(32)) if address => format!("bytes32(uint256(uint160({value})))"),
+        _ => return None,
+    };
+    Some(stated)
+}
+
+/* What an error of the compiler asks for, where it asks for a value of another type: the
+text the error is about, with that type stated. An operator given two kinds of value
+has the one that is no number stated as the number it is. */
+fn asked(message: &str, value: &str) -> Option<String> {
+    let first = |text: &'_ str| {
+        text.split(". ")
+            .next()
+            .unwrap_or(text)
+            .trim_end_matches('.')
+            .to_string()
+    };
+    let wanted = [
+        ("Type ", " is not implicitly convertible to expected type "),
+        (
+            "Return argument type ",
+            " is not implicitly convertible to expected type (type of first return variable) ",
+        ),
+        (
+            "Invalid type for argument in function call. Invalid implicit conversion from ",
+            " to ",
+        ),
+    ];
+    for (opens, between) in wanted {
+        let found = message
+            .strip_prefix(opens)
+            .and_then(|rest| rest.split_once(between));
+        if let Some((from, to)) = found {
+            let to = first(to);
+            // The error for a value declared with its first value is about the whole line.
+            let (kept, given) = match split_top(value, " = ") {
+                Some((declared, given)) => (&value[..declared.len() + 3], given),
+                None => ("", value),
+            };
+            let stated = converted(from, to.strip_suffix(" requested").unwrap_or(&to), given);
+            return stated.map(|given| format!("{kept}{given}"));
+        }
+    }
+    // A contract or a payable address is made from an address, not from a number.
+    let made = message
+        .strip_prefix("Explicit type conversion not allowed from \"")
+        .and_then(|rest| rest.split_once("\" to \""))
+        .and_then(|(from, to)| {
+            let to = to.split('"').next().unwrap_or(to);
+            let (maker, given) = value.strip_suffix(')')?.split_once('(')?;
+            let holder = to.starts_with("contract ") || to == "address payable";
+            // A few bytes are the first bytes of a word, not a number cut short.
+            let first_bytes = to.starts_with("bytes") && to != "bytes32";
+            let stated = match (holder, first_bytes) {
+                (true, _) => converted(from, "address", given)?,
+                (false, true) => converted(from, "bytes32", given)?,
+                (false, false) => return None,
+            };
+            Some(format!("{maker}({stated})"))
+        });
+    if made.is_some() {
+        return made;
+    }
+    let member = message.strip_prefix("Member \"").and_then(|rest| {
+        let (name, rest) =
+            rest.split_once("\" not found or not visible after argument-dependent lookup in ")?;
+        let holder = value.strip_suffix(name)?.strip_suffix('.')?;
+        let known = ["code", "balance", "call", "staticcall", "delegatecall"].contains(&name);
+        let as_address = converted(&first(rest), "address", holder).filter(|_| known)?;
+        Some(format!("{as_address}.{name}"))
+    });
+    if member.is_some() {
+        return member;
+    }
+    let told = [
+        ("Built-in binary operator ", " cannot be applied to types "),
+        ("Operator ", " not compatible with types "),
+    ];
+    let (sign, kinds) = told
+        .iter()
+        .find_map(|(opens, between)| message.strip_prefix(opens)?.split_once(between))?;
+    let kinds = first(kinds);
+    let (left, right) = kinds.split_once(" and ")?;
+    let spaced = format!(" {sign} ");
+    let at = (0..value.len()).rev().find(|at| {
+        let before = value.get(..*at).unwrap_or("");
+        let depth = before.chars().fold(0i32, |depth, c| {
+            depth + i32::from(matches!(c, '(' | '[')) - i32::from(matches!(c, ')' | ']'))
+        });
+        depth == 0
+            && value
+                .get(*at..)
+                .is_some_and(|rest| rest.starts_with(&spaced))
+    })?;
+    let (one, other) = (&value[..at], &value[at + spaced.len()..]);
+    let unsigned = |kind: &str| kind.starts_with("uint") || kind.starts_with("int_const");
+    // A signed number against an unsigned one is another test, not another spelling.
+    let signed = |kind: &str| kind.starts_with("int") && !unsigned(kind);
+    let number = |kind: &str, side: &str| match unsigned(kind) {
+        true => None,
+        false => converted(kind, "uint256", side),
+    };
+    let (new_one, new_other) = (number(left, one), number(right, other));
+    let stated = !signed(left) && !signed(right) && (new_one.is_some() || new_other.is_some());
+    stated.then(|| {
+        let one = new_one.unwrap_or_else(|| one.to_string());
+        format!(
+            "{one}{spaced}{}",
+            new_other.unwrap_or_else(|| other.to_string())
+        )
+    })
+}
+
+/* Changes to the text of a draft, each inside one function, made from the last to the
+first so that the places of the others hold. One that lies around another is left for
+the next time the compiler is asked. */
+fn edited(draft: &Draft, mut edits: Vec<(usize, usize, String)>) -> Option<Draft> {
+    edits.sort_by_key(|(start, ..)| std::cmp::Reverse(*start));
+    let (mut text, mut spans) = (draft.text.clone(), draft.spans.clone());
+    let mut low = usize::MAX;
+    for (start, end, new) in edits {
+        // The header of a helper stands just before what is kept as the helper.
+        let line = text.get(..start).and_then(|before| before.rfind('\n'));
+        let header = text[line.map_or(0, |at| at + 1)..].starts_with("    function ");
+        let within = |(from, to, _): &(usize, usize, usize)| *from <= start && end <= *to;
+        let inside = header || spans.iter().any(within);
+        if end > low || !inside || text.get(start..end).is_none() {
+            continue;
+        }
+        text.replace_range(start..end, &new);
+        let moved = |at: &mut usize| {
+            if *at > start {
+                *at = *at + new.len() - (end - start);
+            }
+        };
+        spans.iter_mut().for_each(|(from, to, _)| {
+            moved(from);
+            moved(to);
+        });
+        low = start;
+    }
+    (low != usize::MAX).then_some(Draft { text, spans })
+}
+
+// The lines of a draft, each with where it starts and the function it is in.
+fn lines_of(draft: &Draft) -> impl Iterator<Item = (usize, Option<usize>, &str)> {
+    let mut at = 0;
+    draft.text.split('\n').map(move |line| {
+        let start = at;
+        at += line.len() + 1;
+        let within = draft
+            .spans
+            .iter()
+            .find(|(from, to, _)| *from <= start && start < *to);
+        let headed = || {
+            let after = draft.spans.iter().filter(|(from, _, _)| *from >= start);
+            let next = after.min_by_key(|(from, _, _)| *from);
+            next.filter(|_| line.starts_with("    function "))
+        };
+        (start, within.or_else(headed).map(|(_, _, i)| *i), line)
+    })
+}
+
+type Mends = BTreeMap<(usize, String), String>;
+
+// How often the compiler is asked again about one draft after its conversions are stated.
+const CONVERSIONS: usize = 24;
+
+/* A line the compiler was satisfied by once is written that way each time the file is
+made again, so the compiler is asked about it once. */
+fn mended(draft: Draft, mends: &Mends) -> Draft {
+    let known = lines_of(&draft).filter_map(|(start, within, line)| {
+        let mut new = mends.get(&(within?, line.to_string()))?;
+        for _ in 0..8 {
+            match mends.get(&(within?, new.clone())) {
+                Some(next) => new = next,
+                None => break,
+            }
+        }
+        Some((start, start + line.len(), new.clone()))
+    });
+    let known: Vec<(usize, usize, String)> = known.collect();
+    edited(&draft, known).unwrap_or(draft)
+}
+
+/* A function the printer declared as reading nothing, or changing nothing, where the
+compiler finds that it does: the word in its header that says so, and what stands there
+after. The compiler names what the function needs. */
+fn declared_wrong(draft: &Draft, at: usize, message: &str) -> Option<(usize, usize, String)> {
+    // A function that reads the ether it was sent takes ether, whatever its header said.
+    let from = draft.text.get(..at)?.rfind("\n    function ")? + 1;
+    if message.starts_with("\"msg.value\" and \"callvalue()\" can only be used in payable") {
+        let head = &draft.text[from..at];
+        let head = &head[..head.find(" {\n")?];
+        let stated = [" external view", " external pure", " external"];
+        let (found, word) = stated.iter().find_map(|w| Some((head.find(w)?, *w)))?;
+        let paid = (!head.contains(" payable")).then(|| " external payable".to_string())?;
+        return Some((from + found, from + found + word.len(), paid));
+    }
+    let worded = [
+        ("Function declared as ", ", but this expression"),
+        (
+            "Function cannot be declared as ",
+            " because this expression",
+        ),
+    ];
+    let (was, rest) = worded
+        .iter()
+        .find_map(|(opens, then)| message.strip_prefix(opens)?.split_once(then))?;
+    let needs = match rest.contains("requires \"view\"") || rest.contains("reads from") {
+        true => " view",
+        false if rest.contains("modifies the state") => "",
+        false => return None,
+    };
+    let head = &draft.text[from..at];
+    let head = &head[..head.find(" {\n")?];
+    let word = format!(" {was}");
+    let found = head
+        .rfind(&word)
+        .filter(|_| matches!(was, "pure" | "view"))?;
+    Some((from + found, from + found + word.len(), needs.to_string()))
+}
+
+/* The draft with every conversion the compiler asked for stated, and those conversions
+remembered by the line they were made on. */
+fn converting(
+    draft: &Draft,
+    errors: &[(usize, usize, String)],
+    mends: &mut Mends,
+) -> Option<Draft> {
+    let stated = errors.iter().filter_map(|(start, end, message)| {
+        let value = draft.text.get(*start..*end)?;
+        let converted = asked(message, value).map(|new| (*start, *end, new));
+        converted.or_else(|| declared_wrong(draft, *start, message))
+    });
+    let mut stated: Vec<(usize, usize, String)> = stated.collect();
+    stated.sort();
+    stated.dedup();
+    let better = edited(draft, stated)?;
+    let before = lines_of(draft).zip(better.text.split('\n'));
+    for ((_, within, old), new) in before.filter(|((_, _, old), new)| old != new) {
+        if let Some(function) = within {
+            mends.insert((function, old.to_string()), new.to_string());
+        }
+    }
+    Some(better)
+}
+
+/* Framed code keeps every variable in a slot of its own and reads, writes and returns
+the whole word. A file that declares such a variable an address or a flag would cut the
+word to the type on the way in and out, which the code does not do. So each is declared
+a word, and so is each value a function gives back. Where a line needs the address or
+the flag in it, the compiler says so and the conversion is stated there. */
+fn in_whole_words(c: &Contract) -> Contract {
+    fn word(ty: &str) -> String {
+        if let Some((key, value)) = ty
+            .strip_prefix("mapping(")
+            .and_then(|m| m.split_once(" => "))
+        {
+            let value = value.strip_suffix(')').unwrap_or(value);
+            return format!("mapping({key} => {})", word(value));
+        }
+        if let Some((element, count)) = ty.rsplit_once('[') {
+            return format!("{}[{count}", word(element));
+        }
+        match (elementary(ty), ty.starts_with("bytes")) {
+            (true, true) => "bytes32".to_string(),
+            (true, false) => "uint256".to_string(),
+            (false, _) => ty.to_string(),
+        }
+    }
+    let mut whole = c.clone();
+    let alone = |v: &&mut crate::decompile::StorageVar| v.fields.is_empty() && v.members.is_empty();
+    for v in whole.storage.iter_mut().filter(alone) {
+        v.ty = word(&v.ty);
+    }
+    for f in whole.functions.iter_mut() {
+        f.returns = f.returns.iter().map(|ty| word(ty)).collect();
+    }
+    whole
+}
+
+/* The draft names the contract every chain has for copying memory, and shows the copy
+on the line after the call. A file calls it at its address. */
+fn copies_called(text: &str) -> String {
+    let lines = text.lines().map(|line| {
+        let called = line.split_once(" = identity.").and_then(|(answer, call)| {
+            let name = answer.trim_start();
+            let pad = &answer[..answer.len() - name.len()];
+            let one = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            one.then(|| format!("{pad}({name}, ) = address(4).{call}"))
+        });
+        called.unwrap_or_else(|| line.to_string())
+    });
+    lines.collect::<Vec<String>>().join("\n")
+}
+
+// shortcut: a place worked out as the code runs is taken to lie within this much of the
+// highest fixed place, give the frame its true end if code is found to reach past it
+const FRAME_SLACK: u64 = 0x1_0000;
+
+fn frame_end(c: &Contract) -> Option<u64> {
+    let reached = c
+        .functions
+        .iter()
+        .filter_map(|f| Some(f.framed.as_ref()?.1));
+    reached
+        .max()
+        .map(|reach| crate::emit::FRAME + reach + FRAME_SLACK)
+}
+
+/* The bytes of the original that the text reads at places it works out as it runs, kept
+in the file, with the two functions that read them. A place below the first one a call
+names cannot be answered and stops the call, which the check then reports. */
+fn own_code(out: &str, runtime: &[u8]) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let fixed = |name: &'static str, place: usize| {
+        let calls = out.match_indices(name);
+        let calls = calls.filter(move |(at, _)| !out[..*at].ends_with(word));
+        calls.map(move |(at, _)| {
+            let inside = &out[at + name.len()..];
+            let mut rest = &inside[..close_of(inside).unwrap_or(0)];
+            for _ in 0..place {
+                rest = split_top(rest, ", ").map_or("", |(_, after)| after);
+            }
+            let stated = split_top(rest, ", ").map_or(rest, |(first, _)| first);
+            stated.parse::<usize>().unwrap_or(0)
+        })
+    };
+    let Some(start) = fixed("_code(", 2).chain(fixed("_coded(", 1)).min() else {
+        return String::new();
+    };
+    let kept = runtime.get(start..).unwrap_or(&[]);
+    format!(
+        "    bytes private constant _CODE = hex\"{}\";
+
+    function _code(uint256 to, uint256 from, uint256 fixed_, uint256 size) private pure {{
+        bytes memory code = _CODE;
+        assembly {{
+            from := add(from, fixed_)
+            if lt(from, {start}) {{
+                invalid()
+            }}
+            from := sub(from, {start})
+            calldatacopy(to, calldatasize(), size)
+            let held := mload(code)
+            if lt(from, held) {{
+                let length := sub(held, from)
+                if gt(length, size) {{
+                    length := size
+                }}
+                let source := add(add(code, 32), from)
+                for {{ let i := 0 }} lt(i, length) {{ i := add(i, 1) }} {{
+                    mstore8(add(to, i), byte(0, mload(add(source, i))))
+                }}
+            }}
+        }}
+    }}
+
+    function _coded(uint256 from, uint256 fixed_) private pure returns (uint256 word) {{
+        bytes memory code = _CODE;
+        assembly {{
+            from := add(from, fixed_)
+            if lt(from, {start}) {{
+                invalid()
+            }}
+            from := sub(from, {start})
+            let held := mload(code)
+            if lt(from, held) {{
+                word := mload(add(add(code, 32), from))
+                let left := sub(held, from)
+                if lt(left, 32) {{
+                    word := and(word, not(shr(mul(8, left), not(0))))
+                }}
+            }}
+        }}
+    }}
+
+",
+        crate::hex::encode_plain(kept)
+    )
+}
+
+fn closing(text: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 1i32;
+    text.char_indices().find_map(|(i, c)| {
+        depth += i32::from(c == open) - i32::from(c == close);
+        (depth == 0).then_some(i)
+    })
+}
+
+/* A slot the code works out as it runs has no name a file can declare, and the draft
+shows it as the slot in brackets. A file that is built reads and writes it as the code
+does. A slot that is then indexed is left as it is: the text does not say whether the
+index is a key or a place in a list. */
+fn through_slots(text: &str, framed: bool, layout: &str) -> String {
+    fn word(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '_'
+    }
+    /* A slot the layout could not declare is still named by its number in the text: one
+    at a hash, or one whose bytes are declared piece by piece and that is read here as
+    the whole word. It is read and written as the slot it is. */
+    let named = |name: &str| {
+        let number = name.starts_with(|c: char| c.is_ascii_digit()) && !name.contains('_');
+        number && !layout.contains(&format!(" stor_{name};"))
+    };
+    // Framed text names a slot whole, so what follows the brackets is done to the word.
+    let read = |text: &str| slots_read(text, framed, &named);
+    fn slots_read(text: &str, framed: bool, named: &dyn Fn(&str) -> bool) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find("stor") {
+            let transient = rest[..at].ends_with('t');
+            let start = at - usize::from(transient);
+            let after = &rest[at + 4..];
+            let whole = |end: usize| framed || !after[end..].starts_with(['[', '.']);
+            let place = match after.strip_prefix('[') {
+                Some(inner) => closing(inner, '[', ']')
+                    .filter(|end| whole(end + 2))
+                    .map(|end| (slots_read(&inner[..end], framed, named), end + 2)),
+                None => after.strip_prefix('_').and_then(|name| {
+                    let end = name.find(|c: char| !word(c)).unwrap_or(name.len());
+                    let number = match transient {
+                        true => name.starts_with(|c: char| c.is_ascii_digit()),
+                        false => named(&name[..end]),
+                    };
+                    (number && whole(end + 1)).then(|| (name[..end].to_string(), end + 1))
+                }),
+            };
+            match place.filter(|_| !rest[..start].ends_with(word)) {
+                Some((slot, used)) => {
+                    let reader = if transient { "_tload" } else { "_sload" };
+                    out.push_str(&format!("{}{reader}({slot})", &rest[..start]));
+                    rest = &after[used..];
+                }
+                None => {
+                    out.push_str(&rest[..at + 4]);
+                    rest = after;
+                }
+            }
+        }
+        out + rest
+    }
+    let written = |code: &str| -> Option<String> {
+        let code = code.strip_suffix(';')?;
+        let worked_out = [("stor[", "_sstore"), ("tstor[", "_tstore")];
+        let worked_out = worked_out.into_iter().find_map(|(open, writer)| {
+            let inner = code.strip_prefix(open)?;
+            let end = closing(inner, '[', ']')?;
+            let value = inner[end + 1..].strip_prefix(" = ")?;
+            Some((writer, &inner[..end], value))
+        });
+        let fixed = || {
+            let (name, value) = code.strip_prefix("tstor_")?.split_once(" = ")?;
+            let number = name.starts_with(|c: char| c.is_ascii_digit()) && name.chars().all(word);
+            number.then_some(("_tstore", name, value))
+        };
+        let undeclared = || {
+            let (name, value) = code.strip_prefix("stor_")?.split_once(" = ")?;
+            (name.chars().all(word) && named(name)).then_some(("_sstore", name, value))
+        };
+        let (writer, slot, value) = worked_out.or_else(fixed).or_else(undeclared)?;
+        let one = !value.contains(';');
+        one.then(|| format!("{writer}({}, {});", read(slot), read(value)))
+    };
+    let lines = text.lines().map(|line| {
+        let code = line.trim_start();
+        let pad = &line[..line.len() - code.len()];
+        match written(code) {
+            Some(write) => format!("{pad}{write}"),
+            None => read(line),
+        }
+    });
+    lines.collect::<Vec<String>>().join("\n")
+}
+
+/* An array the code never asks the length of is not one a file can index. Old Vyper
+keeps a list where Solidity keeps the elements of an array, at the hash of its slot, and
+keeps no length beside it. Solidity tests every index against the length, finds nothing
+there, and fails. Such an array is read and written through two functions that go to the
+element as the code does. Only arrays of whole words are taken, where an element is a slot. */
+fn lists_without_length<'a>(c: &'a Contract, renamed: &'a [(String, String)]) -> Vec<&'a str> {
+    let unasked = |name: &str| {
+        let asks = [
+            format!("{name}.length"),
+            format!("{name}.push("),
+            format!("{name}.pop("),
+        ];
+        let asked = |f: &Function| asks.iter().any(|a| f.code.contains(a));
+        !c.functions.iter().any(asked)
+    };
+    let listed = |v: &&crate::decompile::StorageVar| {
+        matches!(v.ty.as_str(), "address[]" | "uint256[]") && !v.fixed_array && unasked(&v.name)
+    };
+    let now = |v: &'a crate::decompile::StorageVar| {
+        let given = renamed.iter().find(|(from, _)| *from == v.name);
+        given.map_or(v.name.as_str(), |(_, to)| to.as_str())
+    };
+    c.storage.iter().filter(listed).map(now).collect()
+}
+
+fn through_items(text: &str, lists: &[&str]) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let close = |rest: &str| {
+        let mut depth = 1i32;
+        rest.char_indices().find_map(|(i, c)| {
+            depth += i32::from(c == '[') - i32::from(c == ']');
+            (depth == 0).then_some(i)
+        })
+    };
+    let mut text = text.to_string();
+    for list in lists {
+        let open = format!("{list}[");
+        let mut out: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let code = line.trim_start();
+            let pad = &line[..line.len() - code.len()];
+            // A line that sets an element, then every place one is read.
+            let set = code.strip_prefix(&open).and_then(|rest| {
+                let end = close(rest)?;
+                let value = rest[end + 1..].strip_prefix(" = ")?.strip_suffix(';')?;
+                Some(format!("{pad}_put({list}, {}, {value});", &rest[..end]))
+            });
+            let mut line = set.unwrap_or_else(|| line.to_string());
+            let mut from = 0;
+            while let Some(found) = line[from..].find(&open) {
+                let at = from + found;
+                let inside = at + open.len();
+                let apart = !line[..at].ends_with(word) && !line[..at].ends_with("_put(");
+                let Some(end) = close(&line[inside..]).filter(|_| apart) else {
+                    from = inside;
+                    continue;
+                };
+                let read = format!("_item({list}, {})", &line[inside..inside + end]);
+                line.replace_range(at..inside + end + 1, &read);
+                from = at + read.len();
+            }
+            out.push(line);
+        }
+        text = out.join("\n");
     }
     text
 }
@@ -1801,8 +2841,10 @@ fn typed_call(
         call.target,
         call.given
     );
-    // A current compiler makes the test for code only where no answer is read, so beside
-    // a call that reads one the test stays as a line of its own.
+    /* A current compiler makes the test for code only where no answer is read, so beside
+    a call that reads one the test stays as a line of its own. It is not idle there: the
+    contracts a chain provides hold no code and answer all the same, and only the test
+    stops a call to one of them. */
     let kept = at - usize::from(holds_code && words.is_none());
     let mut out = lines[..kept].to_vec();
     out.push(made);
@@ -1956,6 +2998,58 @@ fn past_addresses(code: &str) -> &str {
 /* The printer marks arithmetic the code does not test for overflow. A file can say so
 only for a whole statement. A statement goes in an unchecked block when every sum in it
 is marked, as a block around one that is tested would stop the test. */
+/* Arithmetic that must not be tested, inside a line that also has arithmetic that must,
+or a text. A file can only mark a whole statement, so the untested part is worked out
+on a line of its own just before, and the line reads the result. That is the same where
+the line works everything out whichever way it goes: not in a test with `&&`, `||` or
+`?`, where a part may never be reached, and not in the test of a loop. */
+fn unchecked_ahead(line: &str, at: usize) -> Option<String> {
+    const MARK: &str = "unchecked(";
+    let code = line.trim_start();
+    let indent = &line[..line.len() - code.len()];
+    let simple = code.ends_with(';') || (code.starts_with("if (") && code.ends_with('{'));
+    // Marks are looked for outside texts, which may hold anything.
+    let mut outside = String::new();
+    for (i, part) in code.split('"').enumerate() {
+        outside.push_str(&match i % 2 {
+            0 => part.to_string(),
+            _ => "_".repeat(part.len() + 2),
+        });
+    }
+    let outside = match code.matches('"').count() % 2 {
+        0 => outside,
+        _ => return None,
+    };
+    let either = [" && ", " || ", " ? "]
+        .iter()
+        .any(|way| outside.contains(way));
+    if !simple || either || !outside.contains(MARK) {
+        return None;
+    }
+    let (mut ahead, mut reads, mut from) = (String::new(), String::new(), 0);
+    let mut count = 0;
+    while let Some(found) = outside[from..].find(MARK) {
+        let start = from + found;
+        let joined = outside[..start].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        let inner = &outside[start + MARK.len()..];
+        let end = close_of(inner)?;
+        let worked = code[start + MARK.len()..start + MARK.len() + end].replace(MARK, "(");
+        if joined || worked.contains("checked(") || worked.contains('"') {
+            return None;
+        }
+        let name = format!("u{at}_{count}");
+        count += 1;
+        ahead.push_str(&format!(
+            "{indent}uint256 {name};\n{indent}unchecked {{ {name} = {worked}; }}\n"
+        ));
+        reads.push_str(&code[from..start]);
+        reads.push_str(&name);
+        from = start + MARK.len() + end + 1;
+    }
+    reads.push_str(&code[from..]);
+    Some(format!("{ahead}{indent}{reads}"))
+}
+
 fn unchecked_statement(line: &str) -> String {
     const MARK: &str = "unchecked(";
     let code = line.trim_start();
@@ -2127,7 +3221,174 @@ fn helpers(c: &Contract, plain: &BTreeSet<usize>, mut work: Vec<usize>) -> BTree
 /* What plain Solidity has no word for, written once and called by name: a string taken
 as the place it lies at and back, a word of the data a call gave back, and how much it
 gave. */
-const HELPERS: [(&str, &str); 21] = [
+const HELPERS: [(&str, &str); 36] = [
+    (
+        "_log0(",
+        "    function _log0(uint256 at, uint256 size) private {
+        assembly {
+            log0(at, size)
+        }
+    }
+
+",
+    ),
+    (
+        "_log1(",
+        "    function _log1(uint256 at, uint256 size, uint256 t0) private {
+        assembly {
+            log1(at, size, t0)
+        }
+    }
+
+",
+    ),
+    (
+        "_log2(",
+        "    function _log2(uint256 at, uint256 size, uint256 t0, uint256 t1) private {
+        assembly {
+            log2(at, size, t0, t1)
+        }
+    }
+
+",
+    ),
+    (
+        "_log3(",
+        "    function _log3(uint256 at, uint256 size, uint256 t0, uint256 t1, uint256 t2) private {
+        assembly {
+            log3(at, size, t0, t1, t2)
+        }
+    }
+
+",
+    ),
+    (
+        "_log4(",
+        "    function _log4(uint256 at, uint256 size, uint256 t0, uint256 t1, uint256 t2, uint256 t3) private {
+        assembly {
+            log4(at, size, t0, t1, t2, t3)
+        }
+    }
+
+",
+    ),
+
+    (
+        "_div(",
+        "    function _div(uint256 a, uint256 b) private pure returns (uint256 c) {
+        assembly {
+            c := div(a, b)
+        }
+    }
+
+",
+    ),
+    (
+        "_mod(",
+        "    function _mod(uint256 a, uint256 b) private pure returns (uint256 c) {
+        assembly {
+            c := mod(a, b)
+        }
+    }
+
+",
+    ),
+    (
+        "_sdiv(",
+        "    function _sdiv(uint256 a, uint256 b) private pure returns (uint256 c) {
+        assembly {
+            c := sdiv(a, b)
+        }
+    }
+
+",
+    ),
+    (
+        "_smod(",
+        "    function _smod(uint256 a, uint256 b) private pure returns (uint256 c) {
+        assembly {
+            c := smod(a, b)
+        }
+    }
+
+",
+    ),
+    (
+        "_sload(",
+        "    function _sload(uint256 slot) private view returns (uint256 word) {
+        assembly {
+            word := sload(slot)
+        }
+    }
+
+",
+    ),
+    (
+        "_sstore(",
+        "    function _sstore(uint256 slot, uint256 word) private {
+        assembly {
+            sstore(slot, word)
+        }
+    }
+
+",
+    ),
+    (
+        "_tload(",
+        "    function _tload(uint256 slot) private view returns (uint256 word) {
+        assembly {
+            word := tload(slot)
+        }
+    }
+
+",
+    ),
+    (
+        "_tstore(",
+        "    function _tstore(uint256 slot, uint256 word) private {
+        assembly {
+            tstore(slot, word)
+        }
+    }
+
+",
+    ),
+    (
+        "_item(",
+        "    function _item(uint256[] storage list, uint256 at) private view returns (uint256 value) {
+        assembly {
+            mstore(0, list.slot)
+            value := sload(add(keccak256(0, 32), at))
+        }
+    }
+
+    function _item(address[] storage list, uint256 at) private view returns (address value) {
+        assembly {
+            mstore(0, list.slot)
+            value := and(sload(add(keccak256(0, 32), at)), 0xffffffffffffffffffffffffffffffffffffffff)
+        }
+    }
+
+",
+    ),
+    (
+        "_put(",
+        "    function _put(uint256[] storage list, uint256 at, uint256 value) private {
+        assembly {
+            mstore(0, list.slot)
+            sstore(add(keccak256(0, 32), at), value)
+        }
+    }
+
+    function _put(address[] storage list, uint256 at, address value) private {
+        assembly {
+            mstore(0, list.slot)
+            sstore(add(keccak256(0, 32), at), value)
+        }
+    }
+
+",
+    ),
     (
         "_free(",
         "    function _free() private pure returns (uint256 at) {
@@ -2924,7 +4185,11 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
         if plain.is_some_and(|p| p.public.contains(&i)) {
             continue;
         }
+        // The file no compiler sees writes a function without a signature its own way,
+        // further down.
+        let own_way = |p: &&Plain<'_>| p.drafted && f.signature.is_none();
         let whole = plain.filter(|p| p.functions.contains(&i) && f.kind == FnKind::External);
+        let whole = whole.filter(|p| !own_way(p));
         if let Some((plain, head)) = whole.and_then(|p| Some((p, header(f, shape, true)?))) {
             let head = widened(head, plain.relaxed.get(&i));
             if written.insert(head.clone()) {
@@ -2984,12 +4249,46 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
             spans.push((start, out.len(), i));
         }
     }
+    if let Some(plain) = plain.filter(|p| !p.bridged.is_empty()) {
+        let printed = spans.iter().map(|(_, _, i)| *i);
+        let called = |i: usize| {
+            let at = |pc: &usize| c.functions.iter().position(|f| f.pc == *pc);
+            c.functions[i].calls.iter().filter_map(at)
+        };
+        let wanted: BTreeSet<usize> = printed.flat_map(called).collect();
+        let kept: Vec<(usize, &Bridge)> = plain.bridged.iter().map(|(i, b)| (*i, b)).collect();
+        let kept: Vec<(usize, &Bridge)> = kept
+            .into_iter()
+            .filter(|(i, _)| wanted.contains(i))
+            .collect();
+        let starts: BTreeSet<usize> = kept
+            .iter()
+            .flat_map(|(_, b)| b.starts.iter().copied())
+            .collect();
+        let starts: Vec<usize> = starts.into_iter().collect();
+        let code = &c.info.runtime;
+        let end = c.info.metadata.as_ref().map_or(code.len(), |m| m.offset);
+        let framed = c.functions.iter().any(|f| f.framed.is_some());
+        let shift = if framed { crate::emit::FRAME } else { 0 };
+        let renamed = own.is_none_or(|v| v >= RENAMED);
+        if let Some(run) =
+            exact::machine(code, end, renamed, &starts, shift).filter(|_| !kept.is_empty())
+        {
+            for (i, b) in kept {
+                out.push_str(&bridged(&c.functions[i], b));
+            }
+            out.push_str(&format!(
+                "    function _machine(uint256 from, uint256 top) private returns (uint256 left) {{\n        \
+                 assembly {{\n{run}        }}\n    }}\n\n"
+            ));
+        }
+    }
     for (used, helper) in HELPERS {
         if out.contains(used) {
             out.push_str(helper);
         }
     }
-    let kept = accessors(&out, &hashed_variables(c));
+    let kept = accessors(&out, &hashed_variables(c)) + &own_code(&out, &c.info.runtime);
     out.push_str(&kept);
     let modifiers = with_modifiers(&mut out, &mut spans) + &with_locks(&mut out, &mut spans);
     wrappers_filled(&mut out, &mut spans);
@@ -3035,6 +4334,8 @@ pub struct Output {
     pub headers: usize,
     pub refused: Vec<String>,
     pub plain: Vec<String>,
+    // Helpers the plain functions call that are kept as the code they are, not as text.
+    pub kept: Vec<String>,
     pub shape: Shape,
 }
 
@@ -3069,6 +4370,7 @@ fn attempt(c: &Contract, mut shape: Shape, runs: usize) -> Result<Output, String
                 headers: built.signatures.len(),
                 refused: Vec::new(),
                 plain: Vec::new(),
+                kept: Vec::new(),
                 shape,
             });
         }
@@ -3186,6 +4488,7 @@ pub fn draft(c: &Contract, name: &str) -> String {
         drafted: true,
         packed: &BTreeSet::new(),
         called: &Called::default(),
+        bridged: &BTreeMap::new(),
     };
     compose(c, name, &shape, Some(&plain)).text
 }
@@ -3257,7 +4560,7 @@ fn struct_getter<'a>(c: &'a Contract, f: &Function, line: &str) -> Option<&'a st
 fn getter<'a>(c: &'a Contract, f: &Function) -> Option<&'a str> {
     // The compiler names the function it writes after the variable, so only a function
     // whose own name gives its selector can be handed over.
-    let named = header(f, &Shape::default(), true).is_some();
+    let named = f.signature.is_some() && header(f, &Shape::default(), true).is_some();
     if !named || f.inlined || f.mutability != Mutability::View {
         return None;
     }
@@ -3301,12 +4604,35 @@ the function still does what the bytecode does. Whatever fails either test goes 
 to the exact translation, and so does everything that calls it. */
 #[cfg(feature = "rpc")]
 pub fn raised_file(c: &Contract, runs: usize) -> Result<Output, String> {
-    use crate::check;
+    let framed = c.functions.iter().any(|f| f.framed.is_some());
+    let whole = framed.then(|| in_whole_words(c));
+    let c = whole.as_ref().unwrap_or(c);
     let floor = exact_file(c, runs)?;
+    /* The exact file may have had to drop the names of the events to be built at all.
+    A plain function logs by name, so the events are declared for it where the file
+    still builds with them, and left out as before where no function is kept that way. */
+    if !floor.shape.events {
+        let named = raised_as(c, runs, &floor, true)?;
+        if let Some(kept) = named.filter(|out| !out.plain.is_empty()) {
+            return Ok(kept);
+        }
+    }
+    Ok(raised_as(c, runs, &floor, false)?.unwrap_or(floor))
+}
+
+#[cfg(feature = "rpc")]
+fn raised_as(
+    c: &Contract,
+    runs: usize,
+    floor: &Output,
+    events: bool,
+) -> Result<Option<Output>, String> {
+    use crate::check;
     let trace = std::env::var_os("EVMDEC_RAISE_TRACE").is_some();
     let trace_text = std::env::var("EVMDEC_RAISE_TRACE").is_ok_and(|v| v == "2");
     let mut public = getters(c);
     let mut shape = floor.shape.clone();
+    shape.events |= events;
     let mut plain = printable(c);
     let callers = |of: usize| {
         let pc = c.functions[of].pc;
@@ -3320,6 +4646,9 @@ pub fn raised_file(c: &Contract, runs: usize) -> Result<Output, String> {
     let mut depth = runs;
     let mut relaxed: BTreeMap<usize, Reach> = BTreeMap::new();
     let mut packed: BTreeSet<usize> = BTreeSet::new();
+    let mut mends = Mends::new();
+    let mut bridges: BTreeMap<usize, Bridge> = BTreeMap::new();
+    let mut tried: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for _ in 0..48 {
         crate::clock::check();
         let read: BTreeSet<usize> = public.iter().map(|(i, _)| *i).collect();
@@ -3341,13 +4670,26 @@ pub fn raised_file(c: &Contract, runs: usize) -> Result<Output, String> {
             drafted: false,
             packed: &packed,
             called: &Called::default(),
+            bridged: &bridges,
         };
-        let draft = compose(c, NAME, &shape, Some(&written));
+        let mut draft = mended(compose(c, NAME, &shape, Some(&written)), &mends);
         if draft.spans.is_empty() && read.is_empty() {
             break;
         }
         let mut failed: Vec<usize> = Vec::new();
-        match crate::solc::compile_with(&draft.text, false) {
+        let mut asked = 0;
+        let compiled = loop {
+            let refusal = match crate::solc::compile_with(&draft.text, false) {
+                Err(refusal) if asked < CONVERSIONS => refusal,
+                done => break done,
+            };
+            match converting(&draft, &refusal.errors, &mut mends) {
+                Some(better) => draft = better,
+                None => break Err(refusal),
+            }
+            asked += 1;
+        };
+        match compiled {
             Err(refusal) => {
                 let within = |at: &usize| {
                     let span = draft
@@ -3379,6 +4721,51 @@ pub fn raised_file(c: &Contract, runs: usize) -> Result<Output, String> {
                 if let Some((reach, i)) = asked.filter(|(r, i)| relaxed.get(i) < Some(r)) {
                     relaxed.insert(i, reach);
                     continue;
+                }
+                /* The compiler gives no place for an error it meets in code it writes
+                itself, as for a call with more values than it can reach. The function
+                that makes it write that code is found by leaving out half of them at a
+                time. A function left out takes its callers with it, so the one found
+                may be a callee of the one at fault, and the search then runs again. */
+                if failed.is_empty() && refusal.places.is_empty() {
+                    let mut suspects: Vec<usize> = draft.spans.iter().map(|(_, _, i)| *i).collect();
+                    suspects.sort_unstable();
+                    suspects.dedup();
+                    while suspects.len() > 1 {
+                        let (first, rest) = suspects.split_at(suspects.len() / 2);
+                        let (mut without, mut gone) = (plain.clone(), first.to_vec());
+                        while let Some(i) = gone.pop() {
+                            if without.remove(&i) {
+                                gone.extend(callers(i));
+                            }
+                        }
+                        let trial = Plain {
+                            functions: &without,
+                            layout: &layout,
+                            public: &read,
+                            clean: false,
+                            relaxed: &relaxed,
+                            drafted: false,
+                            packed: &packed,
+                            called: &Called::default(),
+                            bridged: &bridges,
+                        };
+                        let text = mended(compose(c, NAME, &shape, Some(&trial)), &mends).text;
+                        let unplaced = |r: &crate::solc::Refusal| r.places.is_empty();
+                        let still =
+                            crate::solc::compile_with(&text, false).is_err_and(|r| unplaced(&r));
+                        suspects = match still {
+                            true => rest.to_vec(),
+                            false => first.to_vec(),
+                        };
+                    }
+                    if let Some(found) = suspects.first().filter(|_| trace) {
+                        eprintln!(
+                            "an error with no place is laid to {}",
+                            c.functions[*found].name
+                        );
+                    }
+                    failed.extend(suspects);
                 }
                 // An error outside every function is in what they all share. The public
                 // variables are the part of that which can be taken back.
@@ -3446,7 +4833,38 @@ pub fn raised_file(c: &Contract, runs: usize) -> Result<Output, String> {
                         eprintln!("{}", &draft.text[*from..*to]);
                     }
                     match index.filter(|i| plain.contains(i)) {
-                        Some(i) => failed.push(i),
+                        /* A function that does not do what the code does may be right
+                        itself and call a helper whose text is not. Its helpers are kept
+                        as code once, and it is tried again before it is given up. */
+                        Some(i) => {
+                            let texts = helpers(c, &plain, vec![i]);
+                            let coded: Vec<(usize, Bridge)> = texts
+                                .iter()
+                                .filter_map(|h| Some((*h, bridge(c, *h)?)))
+                                .collect();
+                            match !tried.contains_key(&i) && !coded.is_empty() {
+                                true => {
+                                    tried.insert(i, coded.iter().map(|(h, _)| *h).collect());
+                                    for (h, kept) in coded {
+                                        plain.remove(&h);
+                                        bridges.insert(h, kept);
+                                    }
+                                    failed.push(usize::MAX);
+                                }
+                                // Helpers kept as code for nothing are text again, unless
+                                // another function was tried with them.
+                                false => {
+                                    let lent = tried.insert(i, Vec::new()).unwrap_or_default();
+                                    let others: BTreeSet<usize> =
+                                        tried.values().flatten().copied().collect();
+                                    for h in lent.into_iter().filter(|h| !others.contains(h)) {
+                                        bridges.remove(&h);
+                                        plain.insert(h);
+                                    }
+                                    failed.push(i);
+                                }
+                            }
+                        }
                         None if built.signatures.contains_key(&s) => {
                             shape.outside.insert(s);
                             failed.push(usize::MAX);
@@ -3480,8 +4898,10 @@ pub fn raised_file(c: &Contract, runs: usize) -> Result<Output, String> {
                         drafted: false,
                         packed: &packed,
                         called: &Called::default(),
+                        bridged: &bridges,
                     };
-                    let clean = every.then(|| compose(c, NAME, &shape, Some(&whole)));
+                    let clean =
+                        every.then(|| mended(compose(c, NAME, &shape, Some(&whole)), &mends));
                     let tried = clean.and_then(|draft| {
                         let built = crate::solc::compile_with(&draft.text, false).ok()?;
                         let built = built.into_iter().next()?;
@@ -3490,30 +4910,270 @@ pub fn raised_file(c: &Contract, runs: usize) -> Result<Output, String> {
                         report.equal().then_some((draft, built, report))
                     });
                     let (draft, built, report) = tried.unwrap_or((draft, built, report));
-                    return Ok(Output {
+                    let coded = bridges.keys().map(|i| c.functions[*i].name.clone());
+                    let stands =
+                        |name: &String| draft.text.contains(&format!("    function {name}("));
+                    let kept: Vec<String> = coded.filter(stands).collect();
+                    return Ok(Some(Output {
                         source: draft.text,
                         compiler: built.compiler,
                         report,
                         headers: built.signatures.len(),
-                        refused: floor.refused,
+                        refused: floor.refused.clone(),
                         plain: names,
+                        kept,
                         shape,
-                    });
+                    }));
                 }
             }
         }
         while let Some(i) = failed.pop() {
+            // A helper that cannot stay text stays as its code, and takes no caller with it.
+            let kept = (i != usize::MAX && plain.contains(&i) && !bridges.contains_key(&i))
+                .then(|| bridge(c, i))
+                .flatten();
+            if let Some(kept) = kept {
+                plain.remove(&i);
+                bridges.insert(i, kept);
+                if trace {
+                    eprintln!("{} is kept as its code", c.functions[i].name);
+                }
+                continue;
+            }
             if i != usize::MAX && plain.remove(&i) {
+                if trace {
+                    for caller in callers(i).filter(|caller| plain.contains(caller)) {
+                        let (fell, with) = (&c.functions[caller].name, &c.functions[i].name);
+                        eprintln!("{fell} falls with {with}");
+                    }
+                }
                 failed.extend(callers(i));
             }
         }
     }
-    Ok(floor)
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slot_worked_out_as_the_code_runs_is_read_and_written_as_the_code_does() {
+        let text = "        stor[arg0 + 1] = stor[arg0] - 1;\n        tstor_0 = 1;\n        \
+                    require(tstor_0 != prev_tstor_0);\n        v1 = stor[arg0][v2];";
+        let want = "        _sstore(arg0 + 1, _sload(arg0) - 1);\n        _tstore(0, 1);\n        \
+                    require(_tload(0) != prev_tstor_0);\n        v1 = stor[arg0][v2];";
+        assert_eq!(through_slots(text, false, ""), want);
+        let whole = "        uint256 prev_stor_0 = stor_0;\n        stor_0x3a = stor_5 + stor_0_1;";
+        let read =
+            "        uint256 prev_stor_0 = _sload(0);\n        _sstore(0x3a, stor_5 + stor_0_1);";
+        assert_eq!(through_slots(whole, false, "    uint256 stor_5;\n"), read);
+        let called = "        (ok, ) = stor[v1 + 6].call(\"\");";
+        let whole = "        (ok, ) = _sload(v1 + 6).call(\"\");";
+        assert_eq!(through_slots(called, true, ""), whole);
+    }
+
+    #[test]
+    fn a_block_tested_or_written_before_it_is_taken_is_taken_first() {
+        let line = |text: &str| format!("        {text}");
+        let tested = vec![
+            line("if ((ptr2 > type(uint64).max || ptr2 < ptr1)) _panic(0x41);"),
+            line("mem[ptr1:+32] = msg.data[4:+32];"),
+            line("ptr1 = _free(); _take(ptr1 + 64);"),
+            line("return ptr1;"),
+        ];
+        let want = vec![
+            line("ptr1 = _free(); _take(ptr1 + 64);"),
+            line("if ((ptr1 + 64 > type(uint64).max || ptr1 + 64 < ptr1)) _panic(0x41);"),
+            line("_copy_calldata(ptr1, 4, 32);"),
+            line("return ptr1;"),
+        ];
+        assert_eq!(without_scratch_before_taking(tested), want);
+        // An end that is worked out between the first line and the taking is not known
+        // as the lines start, so the block stays where the code takes it.
+        let late = vec![
+            line("mem[ptr1] = 5;"),
+            line("v1 = f(ptr1);"),
+            line("ptr1 = _free(); _take(ptr1 + v1);"),
+        ];
+        let kept = without_scratch_before_taking(late.clone());
+        assert_eq!(kept[2], line("ptr1 = mem[64];"));
+        assert_eq!(
+            raw_write("mem[0x80] = v1;").as_deref(),
+            Some("_store(0x80, v1);")
+        );
+        let zeros = "mem[ptr1:+64] = address(this).code[address(this).code.length:+64];";
+        let filled = "_copy_calldata(ptr1, msg.data.length, 64);";
+        assert_eq!(raw_write(zeros).as_deref(), Some(filled));
+        assert_eq!(
+            raw_write("mem[ptr1:+64] = address(this).code[5:+64];"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_conversion_the_compiler_asks_for_is_stated() {
+        let wanted = "Type uint256 is not implicitly convertible to expected type address.";
+        assert_eq!(
+            asked(wanted, "_memory(0xc0)").as_deref(),
+            Some("address(uint160(_memory(0xc0)))")
+        );
+        let declared = asked(wanted, "address to = v1 + 1");
+        assert_eq!(
+            declared.as_deref(),
+            Some("address to = address(uint160(v1 + 1))")
+        );
+        let given = "Invalid type for argument in function call. Invalid implicit conversion \
+                     from bool to uint256 requested.";
+        assert_eq!(asked(given, "a < b").as_deref(), Some("((a < b) ? 1 : 0)"));
+        let shifted = "Built-in binary operator >> cannot be applied to types address and \
+                       int_const 160. Arithmetic operations on addresses are not supported.";
+        assert_eq!(
+            asked(shifted, "to >> 160").as_deref(),
+            Some("uint256(uint160(to)) >> 160")
+        );
+        let member =
+            "Member \"code\" not found or not visible after argument-dependent lookup in uint256.";
+        assert_eq!(
+            asked(member, "v1.code").as_deref(),
+            Some("address(uint160(v1)).code")
+        );
+        let signed = "Built-in binary operator < cannot be applied to types int256 and uint256.";
+        assert_eq!(asked(signed, "a < b"), None);
+        assert_eq!(asked("Undeclared identifier.", "v1"), None);
+    }
+
+    #[test]
+    fn a_conversion_is_made_in_its_function_and_kept_for_the_next_draft() {
+        let text = "contract C {\n    function f() {\n        a = b;\n    }\n}\n".to_string();
+        let (from, to) = (
+            text.find("    function").unwrap(),
+            text.rfind("}\n").unwrap(),
+        );
+        let draft = Draft {
+            text,
+            spans: vec![(from, to, 7)],
+        };
+        let at = draft.text.find("b;").unwrap();
+        let said = "Type uint256 is not implicitly convertible to expected type address.";
+        let mut mends = Mends::new();
+        let errors = [(at, at + 1, said.to_string())];
+        let better = converting(&draft, &errors, &mut mends).unwrap();
+        assert!(better.text.contains("        a = address(uint160(b));\n"));
+        assert_eq!(
+            better.spans,
+            vec![(from, to + "address(uint160())".len(), 7)]
+        );
+        assert_eq!(mended(draft, &mends).text, better.text);
+        // Outside every function nothing is changed.
+        let outside = [(2, 3, said.to_string())];
+        assert!(converting(&better, &outside, &mut mends).is_none());
+    }
+
+    #[test]
+    fn the_code_a_text_reads_is_kept_from_the_first_place_it_reads() {
+        let out = "        _code(0x80, v1 << 5, 3, 32);\n        v2 = _coded(v1, 2);";
+        let kept = own_code(out, &[0xaa, 0xbb, 0xcc, 0xdd]);
+        assert!(
+            kept.contains("bytes private constant _CODE = hex\"ccdd\";"),
+            "{kept}"
+        );
+        assert!(kept.contains("if lt(from, 2) {"));
+        assert_eq!(own_code("        v2 = _decoded(v1, 2);", &[1, 2, 3]), "");
+    }
+
+    #[test]
+    fn a_copy_through_the_copying_contract_is_a_call_to_its_address() {
+        let text = "        success_2 = identity.staticcall(_range(0x80, 32));";
+        let want = "        (success_2, ) = address(4).staticcall(_range(0x80, 32));";
+        assert_eq!(copies_called(text), want);
+    }
+
+    #[test]
+    fn untested_arithmetic_inside_a_line_is_worked_out_ahead_of_it() {
+        let mixed = "        emit Sent(\"a(b)\", unchecked(x - 20), y + 1);";
+        let want = "        uint256 u3_0;\n        unchecked { u3_0 = x - 20; }\n        \
+                    emit Sent(\"a(b)\", u3_0, y + 1);";
+        assert_eq!(unchecked_ahead(mixed, 3).as_deref(), Some(want));
+        let tested = "        if (unchecked(a + b) < c) {";
+        assert!(unchecked_ahead(tested, 0).is_some_and(|out| out.ends_with("if (u0_0 < c) {")));
+        // A part that may never be reached is not worked out before it is known to be.
+        assert_eq!(
+            unchecked_ahead("        x = a != 0 && unchecked(b / a) > c;", 0),
+            None
+        );
+        assert_eq!(
+            unchecked_ahead("        while (i < unchecked(n - 1)) {", 0),
+            None
+        );
+    }
+
+    #[test]
+    fn a_header_the_compiler_finds_wrong_says_what_the_function_needs() {
+        let text = "contract C {\n    function f() private pure returns (uint256) {\n        \
+                    return total;\n    }\n}\n"
+            .to_string();
+        let body = text.find("        return").unwrap();
+        let draft = Draft {
+            text,
+            spans: vec![(body, body + 22, 0)],
+        };
+        let reads = "Function declared as pure, but this expression (potentially) reads from the \
+                     environment or state and thus requires \"view\".";
+        let mut mends = Mends::new();
+        let at = draft.text.find("total").unwrap();
+        let better = converting(&draft, &[(at, at + 5, reads.to_string())], &mut mends).unwrap();
+        assert!(better
+            .text
+            .contains("function f() private view returns (uint256) {"));
+        let writes = "Function cannot be declared as view because this expression (potentially) \
+                      modifies the state.";
+        let at = better.text.find("total").unwrap();
+        let free = converting(&better, &[(at, at + 5, writes.to_string())], &mut mends).unwrap();
+        assert!(free
+            .text
+            .contains("function f() private returns (uint256) {"));
+        assert_eq!(mended(draft, &mends).text, free.text);
+    }
+
+    #[test]
+    fn data_laid_out_for_what_a_function_gives_back_is_named_as_it_starts() {
+        let line = |text: &str| format!("        {text}");
+        let laid = vec![
+            line("_store(ptr2, 32);"),
+            line("_store(ptr2 + 32, v1);"),
+            line("_return(ptr2, 64);"),
+        ];
+        let named = scratch_taken_for_its_call(laid);
+        assert_eq!(named[0], line("ptr2 = _free();"));
+        assert_eq!(named[3], line("_take(ptr2 + (64));"));
+        assert_eq!(named[4], line("_return(ptr2, 64);"));
+    }
+
+    #[test]
+    fn a_test_of_where_a_block_ends_names_the_end_its_taking_states() {
+        let line = |text: &str| format!("        {text}");
+        let tested = vec![
+            line("ptr2 = _free(); _take(ptr2 + 96); _store(ptr2, 36);"),
+            line("if ((ptr3 > type(uint64).max || ptr3 < ptr2)) _panic(0x41);"),
+        ];
+        let stated = ends_stated(tested.clone());
+        let want = "if ((ptr2 + 96 > type(uint64).max || ptr2 + 96 < ptr2)) _panic(0x41);";
+        assert_eq!(stated[1], line(want));
+        let mut taken = tested;
+        taken.push(line("ptr3 = _free(); _take(ptr3 + 32);"));
+        assert_eq!(ends_stated(taken.clone()), taken);
+    }
+
+    #[test]
+    fn a_number_one_digit_off_an_address_is_written_as_a_number() {
+        let long = "x * 0x29d9dc38563c32e5c2f6dc192ee70ef65f9978af3";
+        assert_eq!(
+            checksummed(long),
+            "x * 0x0029d9dc38563c32e5c2f6dc192ee70ef65f9978af3"
+        );
+    }
 
     #[test]
     fn a_call_with_every_test_a_compiler_writes_is_made_by_name() {
@@ -3692,6 +5352,16 @@ mod tests {
         assert!(written
             .contains("value := and(sload(0x36), 0xffffffffffffffffffffffffffffffffffffffff)"));
         assert!(written.contains("function _set_implementation(address value) private {"));
+    }
+
+    #[test]
+    fn an_array_with_no_length_is_read_and_written_by_its_elements() {
+        let text =
+            "        coins[i] = balances[coins[i + 1]] + rates[i];\n        return _coins[i];";
+        assert_eq!(
+            through_items(text, &["coins", "balances"]),
+            "        _put(coins, i, _item(balances, _item(coins, i + 1)) + rates[i]);\n        return _coins[i];"
+        );
     }
 
     #[test]
@@ -3964,6 +5634,8 @@ v2 = _word(returned_1, 0) != 0;";
     #[test]
     fn a_named_error_is_declared_and_an_unnamed_one_is_not() {
         let text = "revert Unauthorized();\n_fail(abi.encodeWithSelector(bytes4(0x12345678)));";
+        assert_eq!(errors_declared(text), "", "a name the printer never gave");
+        crate::sigs::failure_printed("Unauthorized()");
         assert_eq!(errors_declared(text), "    error Unauthorized();\n\n");
     }
 

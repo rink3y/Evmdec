@@ -35,3 +35,4 @@ pub mod ssa;
 pub mod structure;
 pub mod types;
 pub mod verify;
+pub mod walk;

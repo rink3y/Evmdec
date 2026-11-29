@@ -16,6 +16,8 @@ const GAS_STEP: u64 = 1_000;
 const THIS: u64 = 0xc0de_c0de;
 const ACTORS: [u64; 3] = [0xa11ce, 0xb0b0, 0xca401];
 const IDENTITY: u64 = 4;
+// The contracts the chain itself provides sit at the addresses up to this one.
+const LAST_BUILT_IN: u64 = 0x11;
 const ORIGIN: u64 = 0x0419;
 const SHOWN_CALLDATA: usize = 1024;
 const NOTED: usize = 64;
@@ -32,6 +34,9 @@ pub struct Entry {
     Neither can be written away, so such a function is compared on well-formed calls
     and any two built-in failures count as the same failure. */
     pub loose: bool,
+    // The selector the source answers this function under, where no signature is known
+    // for it and the source gave it a name of its own.
+    pub under: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -71,6 +76,8 @@ struct Input {
     unset: bool,
     well_formed: bool,
     seed: u64,
+    // The first word an outside call answers with, where a comparison asked for one.
+    answers: BTreeMap<usize, U256>,
 }
 
 /* One thing about a call to set so that a comparison the code made comes out equal.
@@ -83,6 +90,7 @@ enum Change {
     Timestamp(U256),
     Argument(usize, U256),
     Stored(U256, U256),
+    Answer(usize, U256),
 }
 
 impl Input {
@@ -98,6 +106,9 @@ impl Input {
             Change::Stored(slot, v) => {
                 next.stored.insert(*slot, *v);
             }
+            Change::Answer(call, v) => {
+                next.answers.insert(*call, *v);
+            }
         }
         next
     }
@@ -107,7 +118,13 @@ impl Input {
         set.unwrap_or_else(|| host.storage(slot))
     }
 
-    fn changes(&self, loads: &[(U256, U256)], mine: U256, other: U256) -> Vec<Change> {
+    fn changes(
+        &self,
+        loads: &[(U256, U256)],
+        answered: &[(usize, U256)],
+        mine: U256,
+        other: U256,
+    ) -> Vec<Change> {
         let mut found = Vec::new();
         if mine == self.caller && other.bits() <= 160 {
             found.push(Change::Caller(other));
@@ -126,6 +143,8 @@ impl Input {
         }
         let read = loads.iter().filter(|(_, value)| *value == mine);
         found.extend(read.map(|(slot, _)| Change::Stored(*slot, other)));
+        let said = answered.iter().filter(|(_, value)| *value == mine);
+        found.extend(said.map(|(call, _)| Change::Answer(*call, other)));
         found
     }
 }
@@ -245,6 +264,7 @@ fn run(
     input: &Input,
     steps: usize,
     mut reached: Option<&mut HashSet<(usize, bool)>>,
+    mut seen: Option<&mut dyn FnMut(&Machine<'_>)>,
 ) -> Ran {
     let targets = jump_targets(code);
     let this = U256::from_u64(THIS);
@@ -260,6 +280,7 @@ fn run(
     m.storage = input.stored.iter().map(|(k, v)| (*k, *v)).collect();
     let mut calls: Vec<Called> = Vec::new();
     let mut loads: Vec<(U256, U256)> = Vec::new();
+    let mut answered: Vec<(usize, U256)> = Vec::new();
     let mut wanted: Vec<Change> = Vec::new();
     let mut short = false;
     let mut gas_read = 0u64;
@@ -271,6 +292,9 @@ fn run(
                 let effect = settled(&m, input, true, Vec::new(), calls);
                 break 'ran Some(effect);
             }
+            if let Some(seen) = seen.as_deref_mut() {
+                seen(&m);
+            }
             let top = m.stack.iter().rev().copied();
             match (code[m.pc], top.collect::<Vec<_>>().as_slice()) {
                 (op::SLOAD, [slot, ..]) if loads.len() < NOTED => {
@@ -281,7 +305,7 @@ fn run(
                         if mine.is_zero() {
                             continue;
                         }
-                        for change in input.changes(&loads, mine, other) {
+                        for change in input.changes(&loads, &answered, mine, other) {
                             wanted.retain(|w| *w != change);
                             wanted.push(change);
                         }
@@ -337,15 +361,31 @@ fn run(
                     let call = m.calls[i].clone();
                     // Old compilers copy memory by calling the identity contract and new ones
                     // use one instruction. The copy is not something another account sees.
-                    let (success, data) = if call.addr == U256::from_u64(IDENTITY) {
+                    // A call goes to the low twenty bytes of the word it is given, whatever
+                    // the code left above them.
+                    let to = call.addr & low_bits(160);
+                    let (success, data) = if to == U256::from_u64(IDENTITY) {
                         (true, call.input)
                     } else {
-                        let said = answer(input.seed, calls.len());
+                        // An account that holds no code answers nothing and never fails.
+                        // The first few addresses hold none and answer all the same.
+                        let built_in = to <= U256::from_u64(LAST_BUILT_IN) && !to.is_zero();
+                        let asked = input.answers.get(&calls.len());
+                        let said = match (host.extcodesize(to).is_zero() && !built_in, asked) {
+                            (true, _) => (true, Vec::new()),
+                            (false, Some(first)) => (true, word(*first)),
+                            (false, None) => answer(input.seed, calls.len()),
+                        };
+                        if let (Some(first), true) =
+                            (said.1.first_chunk::<32>(), answered.len() < NOTED)
+                        {
+                            answered.push((calls.len(), U256::from_be_bytes(first)));
+                        }
                         let room = call.out_len.as_usize();
                         short |= said.0 && room.is_none_or(|n| said.1.len() < n);
                         calls.push(Called {
                             kind: call.kind,
-                            to: call.addr,
+                            to,
                             value: call.value,
                             input: call.input,
                         });
@@ -598,6 +638,7 @@ fn draw(entry: &Entry, rng: &mut Rng) -> Input {
         unset: below(rng, 4) == 0,
         well_formed,
         seed,
+        answers: BTreeMap::new(),
     }
 }
 
@@ -661,8 +702,23 @@ fn built_in(failure: &[u8]) -> bool {
     failure.is_empty() || (failure.len() == 36 && failure[..4] == [0x4e, 0x48, 0x7b, 0x71])
 }
 
+/* The text a failure gives as its reason. Old code copies the text a word at a time and
+leaves whatever memory held after its last letter, inside the last word. Those bytes are
+no part of the reason, and no reader of it sees them. */
+fn reason(failure: &[u8]) -> Option<&[u8]> {
+    let word = |at: usize| failure.get(at..at + 32).map(U256::from_be_bytes);
+    let stated = failure.get(..4) == Some(&[0x08, 0xc3, 0x79, 0xa0][..]);
+    let length = word(36).filter(|_| stated && word(4) == Some(U256::from_u64(32)))?;
+    let length = length
+        .as_usize()
+        .filter(|l| failure.len() == 68 + l.div_ceil(32) * 32)?;
+    failure.get(68..68 + length)
+}
+
 fn same(a: &Effect, b: &Effect, loose: bool) -> bool {
-    a == b || (loose && !a.ok && !b.ok && built_in(&a.data) && built_in(&b.data))
+    let fails = loose && !a.ok && !b.ok;
+    let worded = reason(&a.data).is_some() && reason(&a.data) == reason(&b.data);
+    a == b || (fails && (worded || (built_in(&a.data) && built_in(&b.data))))
 }
 
 // An argument set to the far side of a comparison can stop fitting its type.
@@ -698,7 +754,7 @@ pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize
             if entry.loose && !input.well_formed {
                 continue;
             }
-            let a = run(original, &input, STEPS, Some(&mut reached));
+            let a = run(original, &input, STEPS, Some(&mut reached), None);
             // The last comparisons of a run are the ones that decided how it ended.
             if depth < DEPTH {
                 for change in a.wanted.iter().rev().take(FOLLOWED) {
@@ -719,7 +775,11 @@ pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize
                 checked.unsettled += 1;
                 continue;
             };
-            let b = run(candidate, &input, budget, None);
+            let mut asked = input.clone();
+            if let (Some(under), Some(called)) = (entry.under, asked.calldata.get_mut(..4)) {
+                called.copy_from_slice(&under.to_be_bytes());
+            }
+            let b = run(candidate, &asked, budget, None, None);
             let Some(b) = b.effect else {
                 // A source still running at many times the steps the original took to end
                 // does not do what the original does.
@@ -753,6 +813,24 @@ pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize
     }
 }
 
+/* The calls a comparison would make, run on one code alone. Each instruction is shown
+before it runs, and `None` is shown where a new call starts. */
+pub(crate) fn watched(
+    code: &[u8],
+    entries: &[Entry],
+    runs: usize,
+    seen: &mut dyn FnMut(Option<&Machine<'_>>),
+) {
+    for entry in entries {
+        let mut rng = Rng::new(u64::from(entry.selector.unwrap_or(0)) ^ 0x5eed_c0de);
+        for _ in 0..runs {
+            let input = draw(entry, &mut rng);
+            seen(None);
+            run(code, &input, STEPS, None, Some(&mut |m| seen(Some(m))));
+        }
+    }
+}
+
 fn selector_of(text: &str) -> Option<u32> {
     u32::from_str_radix(text.trim_start_matches("0x"), 16).ok()
 }
@@ -766,21 +844,32 @@ pub fn entries(original: &Contract, named: &[(u32, String)]) -> Vec<Entry> {
         let types: Vec<&str> = f.params.iter().map(|p| p.ty.as_str()).collect();
         let own = || format!("{}({})", f.name, types.join(","));
         let given = named.iter().find(|(s, _)| *s == selector);
-        let signature = given.map_or_else(own, |(_, signature)| signature.clone());
+        // A function with no signature is built under its own name, which nothing else
+        // in the source has.
+        let stood_in = |(_, signature): &&(u32, String)| {
+            f.signature.is_none() && crate::sigs::name_of(signature) == f.name
+        };
+        let stand_in = named.iter().find(stood_in).filter(|_| given.is_none());
+        let signature = given
+            .or(stand_in)
+            .map_or_else(own, |(_, signature)| signature.clone());
         if found.iter().all(|e| e.selector != Some(selector)) {
             found.push(Entry {
                 selector: Some(selector),
                 signature,
                 loose: false,
+                under: stand_in.map(|(under, _)| *under),
             });
         }
     }
     for (selector, signature) in named {
-        if found.iter().all(|e| e.selector != Some(*selector)) {
+        let stands_in = found.iter().any(|e| e.under == Some(*selector));
+        if !stands_in && found.iter().all(|e| e.selector != Some(*selector)) {
             found.push(Entry {
                 selector: Some(*selector),
                 signature: signature.clone(),
                 loose: false,
+                under: None,
             });
         }
     }
@@ -788,6 +877,7 @@ pub fn entries(original: &Contract, named: &[(u32, String)]) -> Vec<Entry> {
         selector: None,
         signature: "no selector".to_string(),
         loose: false,
+        under: None,
     });
     found
 }
@@ -829,6 +919,7 @@ mod tests {
             selector: None,
             signature: String::new(),
             loose: false,
+            under: None,
         }]
     }
 
@@ -844,6 +935,47 @@ mod tests {
     }
 
     #[test]
+    fn a_call_goes_to_the_low_twenty_bytes_of_its_address() {
+        let called = |address: &str| {
+            let code = format!("600060006000600060007f{address}5af100");
+            crate::hex::decode(&code).unwrap()
+        };
+        let clean = called(&format!("{:0>64}", "beef"));
+        let dirty = called(&format!("{:0>64}", format!("01{:0>40}", "beef")));
+        let other = called(&format!("{:0>64}", "dead"));
+        assert!(compare(&dirty, &clean, &raw(), 16).equal());
+        assert!(!compare(&dirty, &other, &raw(), 16).equal());
+    }
+
+    #[test]
+    fn a_function_without_a_name_is_called_under_the_selector_the_source_gave_it() {
+        let original = crate::hex::decode("600160005500").unwrap();
+        let source = "60003560e01c63aabbccdd146015576002600055005b600160005500";
+        let source = crate::hex::decode(source).unwrap();
+        let entry = |under| Entry {
+            selector: Some(0x1122_3344),
+            signature: "func_11223344()".to_string(),
+            loose: false,
+            under,
+        };
+        assert!(compare(&original, &source, &[entry(Some(0xaabb_ccdd))], 16).equal());
+        assert!(!compare(&original, &source, &[entry(None)], 16).equal());
+    }
+
+    #[test]
+    fn an_answer_a_comparison_asks_for_is_given() {
+        let asks =
+            "6020600060006000600061beef5af150611234600051146".to_string() + "01b57005b600160005500";
+        let code = crate::hex::decode(&asks).unwrap();
+        let report = compare(&code, &code, &raw(), 16);
+        assert!(report.equal());
+        assert_eq!(
+            report.branches_reached, 2,
+            "the answer 0x1234 is never drawn by chance"
+        );
+    }
+
+    #[test]
     fn a_function_for_one_account_is_run_as_that_account() {
         let only = "73000000000000000000000000000000000000beef3314601d575f5ffd5b600160015500";
         let guarded = crate::hex::decode(only).unwrap();
@@ -851,6 +983,25 @@ mod tests {
         let report = compare(&guarded, &guarded, &raw(), 8);
         assert!(report.functions[0].returned > 0);
         assert!(!compare(&guarded, &open, &raw(), 8).equal());
+    }
+
+    #[test]
+    fn a_reason_is_its_text_and_not_what_memory_held_after_it() {
+        let stated = |text: &[u8], after: u8| {
+            let mut data = vec![0x08, 0xc3, 0x79, 0xa0];
+            data.extend(word(U256::from_u64(32)));
+            data.extend(word(U256::from_u64(text.len() as u64)));
+            data.extend(text);
+            data.resize(68 + text.len().div_ceil(32) * 32, after);
+            data
+        };
+        assert_eq!(reason(&stated(b"short", 0x41)), Some(&b"short"[..]));
+        assert_eq!(
+            reason(&stated(b"short", 0)),
+            reason(&stated(b"short", 0x41))
+        );
+        assert_ne!(reason(&stated(b"short", 0)), reason(&stated(b"shirt", 0)));
+        assert_eq!(reason(&[0x08, 0xc3, 0x79, 0xa0, 1, 2]), None);
     }
 
     #[test]

@@ -19,7 +19,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub struct Options {
     pub embedded: bool,
     pub no_sigs: bool,
-    pub extra_sigs: HashMap<u32, String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -35,6 +34,10 @@ pub struct Function {
     pub returns: Vec<String>,
     pub pc: usize,
     pub code: String,
+    // The text with memory as raw memory, for a file that is built, and the highest
+    // fixed place it reaches. Only code with a fixed layout of memory has one.
+    #[serde(skip)]
+    pub framed: Option<(String, u64)>,
     pub nodes: usize,
     pub effects: function::Effects,
     #[serde(skip)]
@@ -206,6 +209,10 @@ pub struct Contract {
     pub composite: Option<Composite>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diamond_lookup: Option<DiamondLookup>,
+    // The graph the functions were read from, kept for the check that walks it beside
+    // a run of the code.
+    #[serde(skip)]
+    pub graph: Option<std::rc::Rc<(Program, Recovered)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -286,12 +293,27 @@ pub struct StorageCollision {
 
 impl Contract {
     #[must_use]
-    pub fn unknown_selectors(&self) -> Vec<u32> {
-        let unnamed = self.functions.iter().filter(|f| f.signature.is_none());
-        let selectors = unnamed.filter_map(|f| f.selector.as_ref());
-        selectors
-            .filter_map(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
-            .collect()
+    // The selectors and topics no name was found for: of the functions, of what the code
+    // calls and fails with, and of what it logs.
+    pub fn unnamed(&self) -> (Vec<u32>, Vec<[u8; 32]>) {
+        let selector = |text: &str| u32::from_str_radix(text.get(2..10)?, 16).ok();
+        let own = self.functions.iter().filter(|f| f.signature.is_none());
+        let own = own.filter_map(|f| selector(f.selector.as_deref()?));
+        let lone = |text: &&String| text.len() == 10 || text.contains("(unknown custom error)");
+        let outside = self
+            .selectors_called
+            .iter()
+            .chain(&self.errors)
+            .filter(lone);
+        let topic = |event: &String| -> Option<[u8; 32]> {
+            let (_, hash) = event.split_once("// topic0 ")?;
+            crate::hex::decode(hash.trim()).ok()?.try_into().ok()
+        };
+        let logged = self.events.iter().filter_map(topic).collect();
+        (
+            own.chain(outside.filter_map(|t| selector(t))).collect(),
+            logged,
+        )
     }
 }
 
@@ -910,12 +932,7 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
         let signature = if opts.no_sigs {
             None
         } else {
-            selector.and_then(|sel| {
-                opts.extra_sigs
-                    .get(&sel)
-                    .cloned()
-                    .or_else(|| sigs::function(sel).map(|s| s.into_owned()))
-            })
+            selector.and_then(|sel| sigs::function(sel).map(|s| s.into_owned()))
         };
         let name = match (&signature, name_hint, selector) {
             (Some(s), _, _) => sigs::name_of(s).to_string(),
@@ -925,7 +942,14 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
         };
         if let Some(sig) = &signature {
             let tys = sigs::params_of(sig);
-            if tys.len() >= params.len() {
+            // A fixed list takes a word of the call data for each of its elements.
+            let words = |ty: &String| {
+                let fixed = ty.strip_suffix(']').and_then(|t| t.rsplit_once('['));
+                fixed
+                    .and_then(|(_, count)| count.parse::<usize>().ok())
+                    .unwrap_or(1)
+            };
+            if tys.iter().map(words).sum::<usize>() >= params.len() {
                 params = tys
                     .iter()
                     .enumerate()
@@ -970,6 +994,7 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
             returns,
             pc,
             code: String::new(),
+            framed: None,
             nodes: l.nodes.len(),
             effects: eff,
             lifted: Some(l),
@@ -1234,7 +1259,16 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
     for (f, (names, l)) in functions.iter_mut().zip(ready) {
         crate::clock::check();
         let t1 = std::time::Instant::now();
+        let raw = (layout == MappingLayout::Vyper).then(|| {
+            let mut raw = names.clone();
+            raw.framed = true;
+            raw
+        });
         let body = crate::structure::fmt_structured(&l, &names, "        ");
+        f.framed = raw.map(|raw| {
+            let text = crate::structure::fmt_structured(&l, &raw, "        ");
+            (text, raw.reach.get())
+        });
         if timing && t1.elapsed().as_millis() > 200 {
             eprintln!(
                 "[timing] slow render {} nodes={} {:?}",
@@ -1458,6 +1492,7 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
         parts: Vec::new(),
         composite: None,
         diamond_lookup,
+        graph: Some(std::rc::Rc::new((prog, rec))),
     };
     c.source = render(&c, "Contract");
     c
@@ -2042,9 +2077,30 @@ pub fn make_names(
         ..Default::default()
     };
     if f.kind != FnKind::Internal {
+        /* A fixed list of words lies in the call data one word after another, so each
+        argument after it lies that much further on, and each word of it is an element. */
+        let mut past = 0;
         for p in &f.params {
-            n.params.insert(p.index, p.name.clone());
-            n.param_types.insert(p.index, p.ty.clone());
+            let fixed = p.ty.strip_suffix(']').and_then(|ty| ty.rsplit_once('['));
+            let fixed = fixed.and_then(|(element, count)| {
+                let whole = !element.contains(['[', '(']) && element != "bytes";
+                Some((element, count.parse::<u32>().ok().filter(|_| whole)?))
+            });
+            match fixed {
+                Some((element, count)) => {
+                    for j in 0..count {
+                        n.params
+                            .insert(p.index + past + j, format!("{}[{j}]", p.name));
+                        n.param_types
+                            .insert(p.index + past + j, element.to_string());
+                    }
+                    past += count.saturating_sub(1);
+                }
+                None => {
+                    n.params.insert(p.index + past, p.name.clone());
+                    n.param_types.insert(p.index + past, p.ty.clone());
+                }
+            }
         }
     }
     // A parameter declared narrower than a word packs to fewer bytes than the word it is.

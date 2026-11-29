@@ -48,6 +48,10 @@ def mut(item):
     if item.get('payable'): return 'payable'
     return 'nonpayable'
 
+# The program carries no names of its own. The numbers of a run are those of the
+# list the tests use, unless another index is named.
+os.environ.setdefault('EVMDEC_SIGS', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'testdata', 'signatures.txt'))
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--bin', default='target/release/evmdec')

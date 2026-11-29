@@ -113,7 +113,15 @@ fn the_solidity_file_compiles_and_does_what_the_code_does() {
     assert!(said.contains("5 of 5 equal"), "{said}");
     let file = String::from_utf8_lossy(&out.stdout);
     assert!(file.starts_with("// SPDX-License-Identifier: UNLICENSED\npragma solidity 0.8."));
-    assert!(file.contains("fallback() external payable {"));
+    // Every function of this one is plain Solidity, so nothing is left in the exact form.
+    assert!(
+        file.contains("function func_68110b2f() external {"),
+        "{file}"
+    );
+    assert!(
+        !file.contains("assembly") && !file.contains("fallback()"),
+        "{file}"
+    );
 }
 
 #[test]

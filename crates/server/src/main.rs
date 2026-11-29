@@ -102,8 +102,6 @@ struct DecompileReq {
     #[serde(default)]
     no_follow_proxy: bool,
     depth: Option<usize>,
-    #[serde(default)]
-    lookup: bool,
 }
 
 struct Waiting(Arc<AtomicUsize>);
@@ -154,12 +152,6 @@ fn error(status: StatusCode, msg: impl Into<String>) -> axum::response::Response
     (status, Json(json!({"error": msg.into()}))).into_response()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lookup {
-    Offline,
-    Online,
-}
-
 enum Source<'a> {
     Bytecode(&'a [u8]),
     Address {
@@ -185,17 +177,16 @@ impl Source<'_> {
     }
 }
 
-fn run(source: &Source<'_>, lookup: Lookup) -> Result<Value, String> {
-    let mut opts = Options::default();
+fn run(source: &Source<'_>) -> Result<Value, String> {
+    let opts = Options::default();
     let mut cache = CodeCache::new();
     let mut c = source.obtain(&opts, &mut cache)?;
-    if lookup == Lookup::Online {
-        let sels = c.unknown_selectors();
-        if !sels.is_empty() {
-            opts.extra_sigs = evmdec::sigs::lookup_online(&sels);
-            if !opts.extra_sigs.is_empty() {
-                c = source.obtain(&opts, &mut cache)?;
-            }
+    // With no index installed the names are asked for online, which can only be done
+    // once the code is here. The second pass reads the code from the cache.
+    if evmdec::sigdb::global().is_none() {
+        let (selectors, topics) = c.unnamed();
+        if evmdec::sigs::learn(&selectors, &topics) > 0 {
+            c = source.obtain(&opts, &mut cache)?;
         }
     }
     let disasm: Vec<String> = evmdec::disasm::disassemble(&c.info.runtime)
@@ -260,7 +251,6 @@ struct Asked {
     full: bool,
     chain: String,
     follow: bool,
-    lookup: Lookup,
     depth: usize,
 }
 
@@ -280,10 +270,6 @@ fn asked(request: Result<Json<DecompileReq>, JsonRejection>) -> Result<Asked, Re
         full: req.full,
         chain,
         follow: !req.no_follow_proxy,
-        lookup: match req.lookup {
-            true => Lookup::Online,
-            false => Lookup::Offline,
-        },
         depth: req.depth.unwrap_or(Policy::default().depth).min(3),
     })
 }
@@ -293,18 +279,10 @@ async fn answer(st: &AppState, asked: Asked) -> Result<Bytes, Refused> {
         input,
         chain,
         follow,
-        lookup,
         depth,
         ..
     } = asked;
-    let mut label = format!(
-        "{}|{}|{}|{}|",
-        chain,
-        !follow,
-        lookup == Lookup::Online,
-        depth
-    )
-    .into_bytes();
+    let mut label = format!("{}|{}|{}|", chain, !follow, depth).into_bytes();
     match &input {
         Input::Address(address) => label.extend_from_slice(address.as_bytes()),
         Input::Code(code) => label.extend_from_slice(&evmdec::keccak::keccak256(code)),
@@ -346,7 +324,7 @@ async fn answer(st: &AppState, asked: Asked) -> Result<Bytes, Refused> {
                         },
                     },
                 };
-                run(&source, lookup).map(|v| Bytes::from(v.to_string()))
+                run(&source).map(|v| Bytes::from(v.to_string()))
             })
         })
     });
@@ -583,7 +561,6 @@ const DESCRIBED: &str = r#"{
     "chainid": "Number of the chain the address is on, such as 1 or 56. Default 1.",
     "depth": "How many calls away from the address other contracts are followed, 0 to 3. Default 2.",
     "no_follow_proxy": "true to leave a proxy without its implementation. Default false.",
-    "lookup": "true to look up unknown selectors online. Default false.",
     "full": "true for every detail the decompiler has, with the disassembly. Default false."
   },
   "answer": {

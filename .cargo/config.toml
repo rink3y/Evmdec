@@ -1,0 +1,6 @@
+# ----------------------------------------------------------------------------
+# The names a test run knows. The program carries none of its own, and an index
+# installed on this machine would name more than the tests expect.
+# ----------------------------------------------------------------------------
+[env]
+EVMDEC_SIGS = { value = "testdata/signatures.txt", relative = true, force = true }

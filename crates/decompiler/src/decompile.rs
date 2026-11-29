@@ -19,7 +19,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub struct Options {
     pub embedded: bool,
     pub no_sigs: bool,
-    pub extra_sigs: HashMap<u32, String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -286,12 +285,27 @@ pub struct StorageCollision {
 
 impl Contract {
     #[must_use]
-    pub fn unknown_selectors(&self) -> Vec<u32> {
-        let unnamed = self.functions.iter().filter(|f| f.signature.is_none());
-        let selectors = unnamed.filter_map(|f| f.selector.as_ref());
-        selectors
-            .filter_map(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
-            .collect()
+    // The selectors and topics no name was found for: of the functions, of what the code
+    // calls and fails with, and of what it logs.
+    pub fn unnamed(&self) -> (Vec<u32>, Vec<[u8; 32]>) {
+        let selector = |text: &str| u32::from_str_radix(text.get(2..10)?, 16).ok();
+        let own = self.functions.iter().filter(|f| f.signature.is_none());
+        let own = own.filter_map(|f| selector(f.selector.as_deref()?));
+        let lone = |text: &&String| text.len() == 10 || text.contains("(unknown custom error)");
+        let outside = self
+            .selectors_called
+            .iter()
+            .chain(&self.errors)
+            .filter(lone);
+        let topic = |event: &String| -> Option<[u8; 32]> {
+            let (_, hash) = event.split_once("// topic0 ")?;
+            crate::hex::decode(hash.trim()).ok()?.try_into().ok()
+        };
+        let logged = self.events.iter().filter_map(topic).collect();
+        (
+            own.chain(outside.filter_map(|t| selector(t))).collect(),
+            logged,
+        )
     }
 }
 
@@ -910,12 +924,7 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
         let signature = if opts.no_sigs {
             None
         } else {
-            selector.and_then(|sel| {
-                opts.extra_sigs
-                    .get(&sel)
-                    .cloned()
-                    .or_else(|| sigs::function(sel).map(|s| s.into_owned()))
-            })
+            selector.and_then(|sel| sigs::function(sel).map(|s| s.into_owned()))
         };
         let name = match (&signature, name_hint, selector) {
             (Some(s), _, _) => sigs::name_of(s).to_string(),

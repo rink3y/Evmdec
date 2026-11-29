@@ -6,6 +6,10 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    # The program carries no names of its own. The checks below are run with the
+    # list the tests use.
+    env:
+      EVMDEC_SIGS: ${{ github.workspace }}/testdata/signatures.txt
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain || rustup toolchain install

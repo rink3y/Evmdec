@@ -3964,6 +3964,8 @@ v2 = _word(returned_1, 0) != 0;";
     #[test]
     fn a_named_error_is_declared_and_an_unnamed_one_is_not() {
         let text = "revert Unauthorized();\n_fail(abi.encodeWithSelector(bytes4(0x12345678)));";
+        assert_eq!(errors_declared(text), "", "a name the printer never gave");
+        crate::sigs::failure_printed("Unauthorized()");
         assert_eq!(errors_declared(text), "    error Unauthorized();\n\n");
     }
 

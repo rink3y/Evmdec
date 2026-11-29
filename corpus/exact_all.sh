@@ -1,5 +1,8 @@
 #!/bin/sh
 BIN=${BIN:-target/release/evmdec}
+# The program carries no names of its own. The numbers of a run are those of the
+# list the tests use, unless another index is named.
+export EVMDEC_SIGS="${EVMDEC_SIGS:-$(dirname "$0")/../testdata/signatures.txt}"
 DIR=${DIR:-testdata/mainnet}
 failed=0; total=0; named=0; plain=0
 for f in "$DIR"/*.hex; do

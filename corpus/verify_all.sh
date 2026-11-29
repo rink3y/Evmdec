@@ -1,5 +1,8 @@
 #!/bin/sh
 BIN=${BIN:-target/release/evmdec}
+# The program carries no names of its own. The numbers of a run are those of the
+# list the tests use, unless another index is named.
+export EVMDEC_SIGS="${EVMDEC_SIGS:-$(dirname "$0")/../testdata/signatures.txt}"
 DIR=${DIR:-testdata/mainnet}
 RUNS=${RUNS:-8}
 printf "%-22s %7s %7s %6s %6s %6s %9s %9s %8s\n" contract blocks runs agree mism incon blk_ver instr_ver pct

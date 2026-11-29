@@ -3264,10 +3264,9 @@ pub fn fmt_payload(words: &[ExprId], len: Option<U256>, n: &Names, kind: Payload
                 .map(|l| l.saturating_sub(4) / 32)
                 .unwrap_or(words.len().saturating_sub(1));
             let word = |i: usize| shifted_word_len(words, i, lenu);
-            let known = sigs::error(sel).filter(|sig| {
-                sigs::error_named(sigs::name_of(sig), nargs).is_some_and(|s| s == *sig)
-            });
+            let known = sigs::error(sel).filter(|sig| sigs::params_of(sig).len() == nargs);
             if let Some(sig) = known {
+                sigs::failure_printed(&sig);
                 let types = sigs::params_of(&sig);
                 let typed = |i: usize| match types.get(i) {
                     Some(ty) => as_type(ty, word(i), n),

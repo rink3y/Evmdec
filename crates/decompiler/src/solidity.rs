@@ -703,6 +703,11 @@ fn checksummed(text: &str) -> String {
                 });
             }
         } else {
+            // A number one digit off that length is refused as a miswritten address, and
+            // read as a number with two zeros before it.
+            if matches!(end, 39 | 41) && !joined {
+                out.push_str("00");
+            }
             out.push_str(&digits[..end]);
         }
         rest = &digits[end..];
@@ -4339,6 +4344,15 @@ mod tests {
         let text = "        success_2 = identity.staticcall(_range(0x80, 32));";
         let want = "        (success_2, ) = address(4).staticcall(_range(0x80, 32));";
         assert_eq!(copies_called(text), want);
+    }
+
+    #[test]
+    fn a_number_one_digit_off_an_address_is_written_as_a_number() {
+        let long = "x * 0x29d9dc38563c32e5c2f6dc192ee70ef65f9978af3";
+        assert_eq!(
+            checksummed(long),
+            "x * 0x0029d9dc38563c32e5c2f6dc192ee70ef65f9978af3"
+        );
     }
 
     #[test]

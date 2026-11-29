@@ -702,8 +702,23 @@ fn built_in(failure: &[u8]) -> bool {
     failure.is_empty() || (failure.len() == 36 && failure[..4] == [0x4e, 0x48, 0x7b, 0x71])
 }
 
+/* The text a failure gives as its reason. Old code copies the text a word at a time and
+leaves whatever memory held after its last letter, inside the last word. Those bytes are
+no part of the reason, and no reader of it sees them. */
+fn reason(failure: &[u8]) -> Option<&[u8]> {
+    let word = |at: usize| failure.get(at..at + 32).map(U256::from_be_bytes);
+    let stated = failure.get(..4) == Some(&[0x08, 0xc3, 0x79, 0xa0][..]);
+    let length = word(36).filter(|_| stated && word(4) == Some(U256::from_u64(32)))?;
+    let length = length
+        .as_usize()
+        .filter(|l| failure.len() == 68 + l.div_ceil(32) * 32)?;
+    failure.get(68..68 + length)
+}
+
 fn same(a: &Effect, b: &Effect, loose: bool) -> bool {
-    a == b || (loose && !a.ok && !b.ok && built_in(&a.data) && built_in(&b.data))
+    let fails = loose && !a.ok && !b.ok;
+    let worded = reason(&a.data).is_some() && reason(&a.data) == reason(&b.data);
+    a == b || (fails && (worded || (built_in(&a.data) && built_in(&b.data))))
 }
 
 // An argument set to the far side of a comparison can stop fitting its type.
@@ -968,6 +983,25 @@ mod tests {
         let report = compare(&guarded, &guarded, &raw(), 8);
         assert!(report.functions[0].returned > 0);
         assert!(!compare(&guarded, &open, &raw(), 8).equal());
+    }
+
+    #[test]
+    fn a_reason_is_its_text_and_not_what_memory_held_after_it() {
+        let stated = |text: &[u8], after: u8| {
+            let mut data = vec![0x08, 0xc3, 0x79, 0xa0];
+            data.extend(word(U256::from_u64(32)));
+            data.extend(word(U256::from_u64(text.len() as u64)));
+            data.extend(text);
+            data.resize(68 + text.len().div_ceil(32) * 32, after);
+            data
+        };
+        assert_eq!(reason(&stated(b"short", 0x41)), Some(&b"short"[..]));
+        assert_eq!(
+            reason(&stated(b"short", 0)),
+            reason(&stated(b"short", 0x41))
+        );
+        assert_ne!(reason(&stated(b"short", 0)), reason(&stated(b"shirt", 0)));
+        assert_eq!(reason(&[0x08, 0xc3, 0x79, 0xa0, 1, 2]), None);
     }
 
     #[test]

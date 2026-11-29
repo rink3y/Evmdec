@@ -535,9 +535,21 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
         let counted = long_enough.and_then(|rest| rest.strip_suffix(");"));
         let sized = counted.is_some_and(|n| n.parse::<usize>().is_ok());
         let made = external && (sized || decoder_test(code));
-        (payable || code != "require(msg.value == 0);") && !made
+        // Framed code tests each address it is given, as the compiler does for a header.
+        let high = code.strip_prefix("require(");
+        let high = high.and_then(|rest| rest.strip_suffix(" >> 160 == 0);"));
+        let address = |name: &str| f.params.iter().any(|p| p.name == name && p.ty == "address");
+        let tested = external && f.framed.is_some() && high.is_some_and(address);
+        (payable || code != "require(msg.value == 0);") && !made && !tested
     };
-    let lines: Vec<String> = f.code.lines().filter(own).map(one_value).collect();
+    let framed = f.framed.as_ref().filter(|_| !plain.drafted);
+    let code = framed.map_or(f.code.as_str(), |(text, _)| text.as_str());
+    let mut lines: Vec<String> = code.lines().filter(own).map(one_value).collect();
+    // The memory of the code is the file's own before the compiler puts anything in it.
+    let taken = frame_end(c).filter(|_| framed.is_some() && f.kind != FnKind::Internal);
+    if let Some(end) = taken {
+        lines.insert(0, format!("        _take({end:#x});"));
+    }
     // Data written only for a failure goes first. What is left is what the checks on a
     // block's taking have to account for.
     let lines = without_writes_before_failure(answers_kept(held_strings(lines)));
@@ -559,7 +571,7 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
     let text = through_items(&text, &lists_without_length(c, &plain.layout.renamed));
     let text = match plain.drafted {
         true => text,
-        false => through_slots(&text),
+        false => through_slots(&copies_called(&text)),
     };
     let head = crate::decompile::fmt_function_header(f);
     let named = c.functions.iter().map(|f| f.name.as_str());
@@ -1889,6 +1901,107 @@ fn converting(
         }
     }
     Some(better)
+}
+
+/* The draft names the contract every chain has for copying memory, and shows the copy
+on the line after the call. A file calls it at its address. */
+fn copies_called(text: &str) -> String {
+    let lines = text.lines().map(|line| {
+        let called = line.split_once(" = identity.").and_then(|(answer, call)| {
+            let name = answer.trim_start();
+            let pad = &answer[..answer.len() - name.len()];
+            let one = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            one.then(|| format!("{pad}({name}, ) = address(4).{call}"))
+        });
+        called.unwrap_or_else(|| line.to_string())
+    });
+    lines.collect::<Vec<String>>().join("\n")
+}
+
+// shortcut: a place worked out as the code runs is taken to lie within this much of the
+// highest fixed place, give the frame its true end if code is found to reach past it
+const FRAME_SLACK: u64 = 0x1_0000;
+
+fn frame_end(c: &Contract) -> Option<u64> {
+    let reached = c
+        .functions
+        .iter()
+        .filter_map(|f| Some(f.framed.as_ref()?.1));
+    reached
+        .max()
+        .map(|reach| crate::emit::FRAME + reach + FRAME_SLACK)
+}
+
+/* The bytes of the original that the text reads at places it works out as it runs, kept
+in the file, with the two functions that read them. A place below the first one a call
+names cannot be answered and stops the call, which the check then reports. */
+fn own_code(out: &str, runtime: &[u8]) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let fixed = |name: &'static str, place: usize| {
+        let calls = out.match_indices(name);
+        let calls = calls.filter(move |(at, _)| !out[..*at].ends_with(word));
+        calls.map(move |(at, _)| {
+            let inside = &out[at + name.len()..];
+            let mut rest = &inside[..close_of(inside).unwrap_or(0)];
+            for _ in 0..place {
+                rest = split_top(rest, ", ").map_or("", |(_, after)| after);
+            }
+            let stated = split_top(rest, ", ").map_or(rest, |(first, _)| first);
+            stated.parse::<usize>().unwrap_or(0)
+        })
+    };
+    let Some(start) = fixed("_code(", 2).chain(fixed("_coded(", 1)).min() else {
+        return String::new();
+    };
+    let kept = runtime.get(start..).unwrap_or(&[]);
+    format!(
+        "    bytes private constant _CODE = hex\"{}\";
+
+    function _code(uint256 to, uint256 from, uint256 fixed_, uint256 size) private pure {{
+        bytes memory code = _CODE;
+        assembly {{
+            from := add(from, fixed_)
+            if lt(from, {start}) {{
+                invalid()
+            }}
+            from := sub(from, {start})
+            calldatacopy(to, calldatasize(), size)
+            let held := mload(code)
+            if lt(from, held) {{
+                let length := sub(held, from)
+                if gt(length, size) {{
+                    length := size
+                }}
+                let source := add(add(code, 32), from)
+                for {{ let i := 0 }} lt(i, length) {{ i := add(i, 1) }} {{
+                    mstore8(add(to, i), byte(0, mload(add(source, i))))
+                }}
+            }}
+        }}
+    }}
+
+    function _coded(uint256 from, uint256 fixed_) private pure returns (uint256 word) {{
+        bytes memory code = _CODE;
+        assembly {{
+            from := add(from, fixed_)
+            if lt(from, {start}) {{
+                invalid()
+            }}
+            from := sub(from, {start})
+            let held := mload(code)
+            if lt(from, held) {{
+                word := mload(add(add(code, 32), from))
+                let left := sub(held, from)
+                if lt(left, 32) {{
+                    word := and(word, not(shr(mul(8, left), not(0))))
+                }}
+            }}
+        }}
+    }}
+
+",
+        crate::hex::encode_plain(kept)
+    )
 }
 
 fn closing(text: &str, open: char, close: char) -> Option<usize> {
@@ -3563,7 +3676,7 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
             out.push_str(helper);
         }
     }
-    let kept = accessors(&out, &hashed_variables(c));
+    let kept = accessors(&out, &hashed_variables(c)) + &own_code(&out, &c.info.runtime);
     out.push_str(&kept);
     let modifiers = with_modifiers(&mut out, &mut spans) + &with_locks(&mut out, &mut spans);
     wrappers_filled(&mut out, &mut spans);
@@ -4207,6 +4320,25 @@ mod tests {
         // Outside every function nothing is changed.
         let outside = [(2, 3, said.to_string())];
         assert!(converting(&better, &outside, &mut mends).is_none());
+    }
+
+    #[test]
+    fn the_code_a_text_reads_is_kept_from_the_first_place_it_reads() {
+        let out = "        _code(0x80, v1 << 5, 3, 32);\n        v2 = _coded(v1, 2);";
+        let kept = own_code(out, &[0xaa, 0xbb, 0xcc, 0xdd]);
+        assert!(
+            kept.contains("bytes private constant _CODE = hex\"ccdd\";"),
+            "{kept}"
+        );
+        assert!(kept.contains("if lt(from, 2) {"));
+        assert_eq!(own_code("        v2 = _decoded(v1, 2);", &[1, 2, 3]), "");
+    }
+
+    #[test]
+    fn a_copy_through_the_copying_contract_is_a_call_to_its_address() {
+        let text = "        success_2 = identity.staticcall(_range(0x80, 32));";
+        let want = "        (success_2, ) = address(4).staticcall(_range(0x80, 32));";
+        assert_eq!(copies_called(text), want);
     }
 
     #[test]

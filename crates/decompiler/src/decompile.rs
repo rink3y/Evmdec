@@ -34,6 +34,10 @@ pub struct Function {
     pub returns: Vec<String>,
     pub pc: usize,
     pub code: String,
+    // The text with memory as raw memory, for a file that is built, and the highest
+    // fixed place it reaches. Only code with a fixed layout of memory has one.
+    #[serde(skip)]
+    pub framed: Option<(String, u64)>,
     pub nodes: usize,
     pub effects: function::Effects,
     #[serde(skip)]
@@ -983,6 +987,7 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
             returns,
             pc,
             code: String::new(),
+            framed: None,
             nodes: l.nodes.len(),
             effects: eff,
             lifted: Some(l),
@@ -1247,7 +1252,16 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
     for (f, (names, l)) in functions.iter_mut().zip(ready) {
         crate::clock::check();
         let t1 = std::time::Instant::now();
+        let raw = (layout == MappingLayout::Vyper).then(|| {
+            let mut raw = names.clone();
+            raw.framed = true;
+            raw
+        });
         let body = crate::structure::fmt_structured(&l, &names, "        ");
+        f.framed = raw.map(|raw| {
+            let text = crate::structure::fmt_structured(&l, &raw, "        ");
+            (text, raw.reach.get())
+        });
         if timing && t1.elapsed().as_millis() > 200 {
             eprintln!(
                 "[timing] slow render {} nodes={} {:?}",

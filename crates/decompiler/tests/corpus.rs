@@ -967,6 +967,34 @@ fn every_step_of_a_real_run_is_a_step_of_the_graph() {
     }
 }
 
+/* Vyper from 0.3 keeps a value at 0x40, where Solidity keeps the start of free memory.
+A write there is a write to that value. For a file that is built the same function is
+kept with its memory as raw memory, moved up past the words a compiler keeps. */
+#[test]
+fn vyper_memory_is_shown_as_values_and_kept_as_memory() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/source/StableSwapNG.hex");
+    let code = evmdec::hex::decode(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+    let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let approve = c.functions.iter().find(|f| f.name == "approve").unwrap();
+    assert!(
+        approve.code.contains("loc_40 = account;"),
+        "{}",
+        approve.code
+    );
+    let (raw, reach) = approve.framed.as_ref().unwrap();
+    assert!(
+        raw.contains("_store(0xc0, uint256(uint160(account)));"),
+        "{raw}"
+    );
+    assert!(!raw.contains("loc_") && *reach >= 0x60, "{raw}");
+    let hashed = "stor[uint256(keccak256(abi.encode(";
+    assert!(
+        raw.contains(hashed) && !approve.code.contains(hashed),
+        "{raw}"
+    );
+}
+
 /* The walk holds what the text is printed from against real runs. A check that never
 fails says nothing, so the read is broken here on purpose, one way at a time, and each
 break has to be found. */

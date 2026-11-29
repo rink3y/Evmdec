@@ -424,10 +424,11 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&all)?);
             } else {
                 println!(
-                    "graph walked beside {} runs: {} steps and {} calls, {} runs left unsure, {} off the graph",
+                    "graph walked beside {} runs: {} steps, {} calls and {} values, {} runs left unsure, {} off the graph",
                     walked.runs,
                     walked.steps,
                     walked.calls,
+                    walked.values,
                     walked.unsure,
                     walked.off.len()
                 );

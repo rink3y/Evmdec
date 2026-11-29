@@ -242,8 +242,16 @@ read off a graph: which block follows which, where one function calls another, a
 the call leaves on the stack. The same script walks that graph beside whole runs of the
 code. Every step a run takes has to be a step the graph has, and after every internal call
 the stack has to hold as many values as the graph says, with the values it says where it
-names them. No compiler is asked, so this covers Vyper, functions no signature is known
-for, and functions a compiler would refuse.
+names them.
+
+The walk also holds each function, as the text of it is read, against the run. As a run
+enters a block, every value the text says is on the stack is worked out from the run's own
+call data, memory and storage, and has to be the value the run has there. As the run makes
+a store, a write to memory, a call or a log, the slot, the place, the address, the topics
+and the values the text states for it have to be the ones the run uses. A test has to send
+the run the way the text says it goes, and a function has to give back the values the text
+says it gives back. No compiler is asked, so this covers Vyper, functions no signature is
+known for, and functions a compiler would refuse.
 
 | | |
 |---|---|
@@ -251,10 +259,18 @@ for, and functions a compiler would refuse.
 | runs | 16,368 |
 | steps of a run checked against the graph | 683,310 |
 | internal calls whose result was checked | 34,534 |
-| steps or calls off the graph | 0 |
+| values and statements checked against a run | 2,175,458 |
+| steps, calls or values off | 0 |
 
-It checks the graph and the calls, not each statement. A statement is checked by the block
-oracle on its own, and in its function only where the function is compiled and compared.
+A value is checked only where the run shows it: the gas left, the size of memory and what
+another contract answered are taken from the run, not worked out. A statement is matched to
+the instruction that makes it by its place in the block, which holds only where the block
+keeps one statement for each such instruction, so a block that ends in a call, or whose
+stores were folded into a hash or a call, has its values checked and its statements left
+out. A run that takes a way through a function the text does not have is followed no
+further in that function. What is checked is what the text is printed from, one step
+before it is laid out as `if` and `while`. The layout is checked where a function is
+compiled and compared.
 
 ### Source check
 

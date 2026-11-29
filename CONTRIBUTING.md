@@ -11,9 +11,14 @@ RUNS=8 ./corpus/verify_all.sh
 ./corpus/exact_all.sh
 ```
 
-Clippy is kept at zero warnings. `bench.py` measures interface recovery on the audited corpus
-and `verify_all.sh` runs the block oracle, where every block must agree with the interpreter.
+Clippy is kept at zero warnings. `bench.py` measures interface recovery on the audited corpus.
+`verify_all.sh` runs the block oracle, where every block must agree with the interpreter, and
+walks the graph beside whole runs, where no step, call, value or statement may be off.
 The numbers those print are the ones in the README. A change that moves them has to say so.
+
+A report from the walk names a function and a place in the code. It is either a wrong read
+by the decompiler or a wrong assumption in the walk, and it is not silenced before it is
+known which.
 
 The program carries no list of signatures. A test run and the three scripts name things by
 `testdata/signatures.txt`, which `.cargo/config.toml` and the scripts point `EVMDEC_SIGS`

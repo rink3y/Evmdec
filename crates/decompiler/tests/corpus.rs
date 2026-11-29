@@ -967,6 +967,58 @@ fn every_step_of_a_real_run_is_a_step_of_the_graph() {
     }
 }
 
+/* The walk holds what the text is printed from against real runs. A check that never
+fails says nothing, so the read is broken here on purpose, one way at a time, and each
+break has to be found. */
+#[test]
+fn a_statement_read_wrong_is_found_by_a_run() {
+    use evmdec::lift::{Stmt, Term};
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/mainnet/weth9.hex");
+    let code = evmdec::hex::decode(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+    let whole = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let right = evmdec::walk::walk(&whole, 4);
+    assert!(right.off.is_empty() && right.values > 10_000, "{right:?}");
+    let one = evmdec::U256::from_u64(1);
+    let broken = |change: &dyn Fn(&mut evmdec::lift::LNode)| {
+        let mut c = whole.clone();
+        let lifted = c.functions.iter_mut().filter_map(|f| f.lifted.as_mut());
+        lifted.flat_map(|l| l.nodes.iter_mut()).for_each(change);
+        evmdec::walk::walk(&c, 4).off.join("\n")
+    };
+    let stored = broken(&|nd| {
+        for s in nd.stmts.iter_mut() {
+            if let Stmt::SStore { val, .. } = s {
+                *val = evmdec::expr::add_const(*val, one);
+            }
+        }
+    });
+    assert!(
+        stored.contains("the value of a store is read as"),
+        "{stored}"
+    );
+    let tested = broken(&|nd| {
+        if let Term::Branch {
+            t: Some(yes),
+            f: no,
+            ..
+        } = &mut nd.term
+        {
+            std::mem::swap(yes, no);
+        }
+    });
+    assert!(
+        tested.contains("the test before goes the other way"),
+        "{tested}"
+    );
+    let carried = broken(&|nd| {
+        let sums = nd.entry_stack.iter_mut();
+        for e in sums.filter(|e| matches!(evmdec::expr::node(**e), evmdec::expr::Node::Op(..))) {
+            *e = evmdec::expr::add_const(*e, one);
+        }
+    });
+    assert!(carried.contains("on the stack is read as"), "{carried}");
+}
+
 #[test]
 fn stores_nothing_reads_are_left_out() {
     let source = |path: &str| {

@@ -1880,8 +1880,10 @@ fn typed_call(
         call.target,
         call.given
     );
-    // A current compiler makes the test for code only where no answer is read, so beside
-    // a call that reads one the test stays as a line of its own.
+    /* A current compiler makes the test for code only where no answer is read, so beside
+    a call that reads one the test stays as a line of its own. It is not idle there: the
+    contracts a chain provides hold no code and answer all the same, and only the test
+    stops a call to one of them. */
     let kept = at - usize::from(holds_code && words.is_none());
     let mut out = lines[..kept].to_vec();
     out.push(made);

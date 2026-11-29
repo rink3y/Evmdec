@@ -585,11 +585,15 @@ pub fn align(l: &mut Lifted, frames: &HashMap<usize, Frame>, own: Option<&Frame>
         .chain([(ret, own.slots.len() as u32)])
         .collect();
     let memo = std::cell::RefCell::new(HashMap::new());
+    /* A slot nothing reads still lies on the stack the nodes record. It keeps a number
+    past every one given out here, or it would pass for a slot that was moved onto its
+    old number. */
+    let past = own.slots.len() as u32 + 1;
     let renumber = |e: ExprId| -> ExprId {
         expr::substitute(
             e,
             &|n| match n {
-                Node::Arg(i) => moved.get(i).map(|new| expr::arg(*new)),
+                Node::Arg(i) => Some(expr::arg(moved.get(i).copied().unwrap_or(past + *i))),
                 _ => None,
             },
             &mut memo.borrow_mut(),

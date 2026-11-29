@@ -542,9 +542,25 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
         let tested = external && f.framed.is_some() && high.is_some_and(address);
         (payable || code != "require(msg.value == 0);") && !made && !tested
     };
+    /* A function that takes no ether is not let read the value sent, and the compiler
+    has already refused a call that sent any. Where framed code tests the value together
+    with something else, the value in that test is the nothing it has to be. */
+    let unpaid = |l: String| {
+        let code = l.trim_start();
+        let joined = code.starts_with("require(msg.value | ") && code.ends_with(" == 0);");
+        match !payable && !plain.drafted && f.framed.is_some() && joined {
+            true => l.replace("msg.value", "0"),
+            false => l,
+        }
+    };
     let framed = f.framed.as_ref().filter(|_| !plain.drafted);
     let code = framed.map_or(f.code.as_str(), |(text, _)| text.as_str());
-    let mut lines: Vec<String> = code.lines().filter(own).map(one_value).collect();
+    let mut lines: Vec<String> = code
+        .lines()
+        .filter(own)
+        .map(one_value)
+        .map(unpaid)
+        .collect();
     // The memory of the code is the file's own before the compiler puts anything in it.
     let taken = frame_end(c).filter(|_| framed.is_some() && f.kind != FnKind::Internal);
     if let Some(end) = taken {
@@ -1785,7 +1801,10 @@ fn hashed_variables(c: &Contract) -> Vec<(&str, &str, &str)> {
             .functions
             .iter()
             .any(|f| f.name.trim_start_matches('_') == v.name);
-        v.slot.len() > 18 && whole && named && !taken && v.fields.is_empty() && v.members.is_empty()
+        // A slot too far from the others to count up to is reached the same way.
+        let far = u64::from_str_radix(v.slot.trim_start_matches("0x"), 16);
+        let apart = v.slot.len() > 18 || far.is_ok_and(|at| at > WIDEST_GAP);
+        apart && whole && named && !taken && v.fields.is_empty() && v.members.is_empty()
     };
     let all = c.storage.iter().filter(hashed);
     all.map(|v| (v.name.as_str(), v.slot.as_str(), v.ty.as_str()))
@@ -2121,6 +2140,40 @@ fn converting(
         }
     }
     Some(better)
+}
+
+/* Framed code keeps every variable in a slot of its own and reads, writes and returns
+the whole word. A file that declares such a variable an address or a flag would cut the
+word to the type on the way in and out, which the code does not do. So each is declared
+a word, and so is each value a function gives back. Where a line needs the address or
+the flag in it, the compiler says so and the conversion is stated there. */
+fn in_whole_words(c: &Contract) -> Contract {
+    fn word(ty: &str) -> String {
+        if let Some((key, value)) = ty
+            .strip_prefix("mapping(")
+            .and_then(|m| m.split_once(" => "))
+        {
+            let value = value.strip_suffix(')').unwrap_or(value);
+            return format!("mapping({key} => {})", word(value));
+        }
+        if let Some((element, count)) = ty.rsplit_once('[') {
+            return format!("{}[{count}", word(element));
+        }
+        match (elementary(ty), ty.starts_with("bytes")) {
+            (true, true) => "bytes32".to_string(),
+            (true, false) => "uint256".to_string(),
+            (false, _) => ty.to_string(),
+        }
+    }
+    let mut whole = c.clone();
+    let alone = |v: &&mut crate::decompile::StorageVar| v.fields.is_empty() && v.members.is_empty();
+    for v in whole.storage.iter_mut().filter(alone) {
+        v.ty = word(&v.ty);
+    }
+    for f in whole.functions.iter_mut() {
+        f.returns = f.returns.iter().map(|ty| word(ty)).collect();
+    }
+    whole
 }
 
 /* The draft names the contract every chain has for copying memory, and shows the copy
@@ -3019,7 +3072,98 @@ fn helpers(c: &Contract, plain: &BTreeSet<usize>, mut work: Vec<usize>) -> BTree
 /* What plain Solidity has no word for, written once and called by name: a string taken
 as the place it lies at and back, a word of the data a call gave back, and how much it
 gave. */
-const HELPERS: [(&str, &str); 27] = [
+const HELPERS: [(&str, &str); 36] = [
+    (
+        "_log0(",
+        "    function _log0(uint256 at, uint256 size) private {
+        assembly {
+            log0(at, size)
+        }
+    }
+
+",
+    ),
+    (
+        "_log1(",
+        "    function _log1(uint256 at, uint256 size, uint256 t0) private {
+        assembly {
+            log1(at, size, t0)
+        }
+    }
+
+",
+    ),
+    (
+        "_log2(",
+        "    function _log2(uint256 at, uint256 size, uint256 t0, uint256 t1) private {
+        assembly {
+            log2(at, size, t0, t1)
+        }
+    }
+
+",
+    ),
+    (
+        "_log3(",
+        "    function _log3(uint256 at, uint256 size, uint256 t0, uint256 t1, uint256 t2) private {
+        assembly {
+            log3(at, size, t0, t1, t2)
+        }
+    }
+
+",
+    ),
+    (
+        "_log4(",
+        "    function _log4(uint256 at, uint256 size, uint256 t0, uint256 t1, uint256 t2, uint256 t3) private {
+        assembly {
+            log4(at, size, t0, t1, t2, t3)
+        }
+    }
+
+",
+    ),
+
+    (
+        "_div(",
+        "    function _div(uint256 a, uint256 b) private pure returns (uint256 c) {
+        assembly {
+            c := div(a, b)
+        }
+    }
+
+",
+    ),
+    (
+        "_mod(",
+        "    function _mod(uint256 a, uint256 b) private pure returns (uint256 c) {
+        assembly {
+            c := mod(a, b)
+        }
+    }
+
+",
+    ),
+    (
+        "_sdiv(",
+        "    function _sdiv(uint256 a, uint256 b) private pure returns (uint256 c) {
+        assembly {
+            c := sdiv(a, b)
+        }
+    }
+
+",
+    ),
+    (
+        "_smod(",
+        "    function _smod(uint256 a, uint256 b) private pure returns (uint256 c) {
+        assembly {
+            c := smod(a, b)
+        }
+    }
+
+",
+    ),
     (
         "_sload(",
         "    function _sload(uint256 slot) private view returns (uint256 word) {
@@ -4273,6 +4417,9 @@ the function still does what the bytecode does. Whatever fails either test goes 
 to the exact translation, and so does everything that calls it. */
 #[cfg(feature = "rpc")]
 pub fn raised_file(c: &Contract, runs: usize) -> Result<Output, String> {
+    let framed = c.functions.iter().any(|f| f.framed.is_some());
+    let whole = framed.then(|| in_whole_words(c));
+    let c = whole.as_ref().unwrap_or(c);
     let floor = exact_file(c, runs)?;
     /* The exact file may have had to drop the names of the events to be built at all.
     A plain function logs by name, so the events are declared for it where the file

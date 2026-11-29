@@ -1518,6 +1518,9 @@ fn logical(v: &[ExprId], n: &Names) -> bool {
 }
 
 fn bool_element(e: ExprId, n: &Names) -> bool {
+    if n.framed {
+        return false;
+    }
     let load = element_typed_load(e, n).unwrap_or(e);
     match expr::node(load) {
         Node::SLoad(key, false, _) => element_root(key)
@@ -1531,6 +1534,10 @@ fn bool_element(e: ExprId, n: &Names) -> bool {
 number: it is compared with `address(0)`, and a number becomes one through a cast. */
 fn is_address(e: ExprId, n: &Names) -> bool {
     let typed = |ty: Option<&String>| ty.is_some_and(|t| t == "address");
+    // Framed code reads a slot as the whole word, which a file there declares it as.
+    if n.framed && matches!(expr::node(e), Node::SLoad(..)) {
+        return false;
+    }
     match expr::node(e) {
         Node::Op(op::AND, v) => expr::as_const(v[1]) == Some(expr::mask_bits(160)),
         Node::Env(o, _) => matches!(o, op::CALLER | op::ORIGIN | op::ADDRESS | op::COINBASE),
@@ -2639,15 +2646,14 @@ fn member_field(key: ExprId, bit_offset: u32, bits: u32, n: &Names) -> Option<St
 
 pub fn fmt_slot(e: ExprId, n: &Names, space: SlotSpace) -> String {
     /* Framed code hashes a key after its slot, where a mapping a file declares hashes it
-    before. Such a slot is shown as the hash the code takes, which a file can state. */
-    fn hashed(e: ExprId) -> bool {
-        match expr::node(e) {
-            Node::Keccak(..) | Node::KeccakMem(..) => true,
-            Node::Op(op::ADD, v) => v.iter().any(|x| hashed(*x)),
-            _ => false,
-        }
-    }
-    if n.framed && hashed(e) {
+    before, and it tests the place in a list itself, where a file would test it against
+    a length the code never states. So a slot that is worked out, or that lies inside a
+    list, is shown as the slot the code goes to, which a file can state. */
+    let worked_out = match expr::as_const(e) {
+        Some(c) => array_element(c).is_some(),
+        None => true,
+    };
+    if n.framed && worked_out {
         let prefix = match space {
             SlotSpace::Persistent => "stor",
             SlotSpace::Transient => "tstor",
@@ -3002,6 +3008,24 @@ fn fmt_bare(e: ExprId, outer: u8, n: &Names) -> String {
 }
 
 fn fmt_op(o: u8, v: &[ExprId], n: &Names) -> (String, u8) {
+    /* Framed code divides as the machine does, where a division by nothing gives
+    nothing. A file's own division fails there, so the machine's is asked for by name
+    unless the divisor is a number that is not zero. */
+    let by_number = v
+        .get(1)
+        .and_then(|d| expr::as_const(*d))
+        .is_some_and(|c| !c.is_zero());
+    let machine = match o {
+        op::DIV => Some("_div"),
+        op::MOD => Some("_mod"),
+        op::SDIV => Some("_sdiv"),
+        op::SMOD => Some("_smod"),
+        _ => None,
+    };
+    if let Some(name) = machine.filter(|_| n.framed && v.len() == 2 && !by_number) {
+        let divided = format!("{name}({}, {})", as_word(v[0], n), as_word(v[1], n));
+        return (divided, P_PRIMARY);
+    }
     match (o, v.len()) {
         (op::ISZERO, 1) => {
             let a = v[0];
@@ -4127,6 +4151,14 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
             topics,
             data,
         } => {
+            /* Framed code that logs a stretch of memory whose values the text could not
+            read off logs just that: the stretch, under its topics. */
+            let raw = data.is_none() && expr::as_const(*len) != Some(U256::ZERO);
+            if n.framed && raw {
+                let mut given = vec![fmt_mem_off(*off, n), fmt_expr(*len, n)];
+                given.extend(topics.iter().map(|t| as_word(*t, n)));
+                return format!("_log{}({});", topics.len(), given.join(", "));
+            }
             let first = topics.first().and_then(|t| expr::as_const(*t));
             let unnamed = first.is_some_and(|t0| sigs::event(&t0.to_be_bytes()).is_none());
             let types = known_event_types(topics);
@@ -4670,6 +4702,10 @@ pub fn error_string(stmts: &[Stmt], off: ExprId, n: &Names) -> Option<String> {
 fn flag_or(j: usize, v: ExprId, n: &Names) -> String {
     if let Some(word) = handed_word(v, n) {
         return word;
+    }
+    // Framed code gives back the word it holds, whatever type the value has.
+    if n.framed {
+        return as_word(v, n);
     }
     if let Some(ty) = n.return_types.get(j) {
         return as_declared(ty, v, n);

@@ -18,7 +18,13 @@ pub struct SigDb {
     entries: u64,
     pool: u64,
     len: u64,
+    // A plain list of signatures, one to a line, read whole. A project's own list and
+    // the tests use this form, which no tool has to build.
+    listed: Vec<(u64, String)>,
 }
+
+// A list is read into memory, so it is kept to what a person writes.
+const MAX_LIST: u64 = 4 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Match {
@@ -58,12 +64,9 @@ impl SigDb {
     pub fn open(path: &Path) -> io::Result<SigDb> {
         let file = File::open(path)?;
         let mut header = [0u8; HEADER_LEN as usize];
-        read_at(&file, 0, &mut header)?;
-        if &header[0..8] != MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "not an EVMSIG1 signature index",
-            ));
+        let read = read_at(&file, 0, &mut header);
+        if read.is_err() || &header[0..8] != MAGIC {
+            return SigDb::listed(file, path);
         }
         let entries =
             u64::from_le_bytes(header[8..16].try_into().expect("header[8..16] is 8 bytes"));
@@ -87,6 +90,43 @@ impl SigDb {
             entries,
             pool,
             len,
+            listed: Vec::new(),
+        })
+    }
+
+    fn listed(file: File, path: &Path) -> io::Result<SigDb> {
+        let refused = |why: &str| io::Error::new(io::ErrorKind::InvalidData, why.to_string());
+        if file.metadata()?.len() > MAX_LIST {
+            return Err(refused(
+                "neither an EVMSIG1 index nor a short list of signatures",
+            ));
+        }
+        let text = std::fs::read_to_string(path)?;
+        let lines = text.lines().map(str::trim);
+        let named = lines.filter(|l| !l.is_empty() && !l.starts_with('#'));
+        let mut listed: Vec<(u64, String)> = Vec::new();
+        for signature in named {
+            let shaped = signature.ends_with(')') && signature.find('(').is_some_and(|at| at > 0);
+            if !shaped || signature.len() > MAX_SIG {
+                return Err(refused("a line of the list is not a signature"));
+            }
+            let hash = keccak::keccak256(signature.as_bytes());
+            let prefix = u64::from_be_bytes(hash[0..8].try_into().expect("hash[0..8] is 8 bytes"));
+            listed.push((prefix, signature.to_string()));
+        }
+        // An empty file is what a build leaves when it was told to fetch no index.
+        if listed.is_empty() {
+            return Err(refused("the list holds no signature"));
+        }
+        listed.sort();
+        listed.dedup();
+        let entries = listed.len() as u64;
+        Ok(SigDb {
+            file,
+            entries,
+            pool: 0,
+            len: 0,
+            listed,
         })
     }
 
@@ -102,6 +142,9 @@ impl SigDb {
     }
 
     fn entry(&self, i: u64) -> io::Result<(u64, u32)> {
+        if let Some((prefix, _)) = self.listed.get(i as usize) {
+            return Ok((*prefix, i as u32));
+        }
         let mut buf = [0u8; ENTRY_LEN as usize];
         read_at(&self.file, HEADER_LEN + i * ENTRY_LEN, &mut buf)?;
         Ok((
@@ -124,6 +167,9 @@ impl SigDb {
     }
 
     fn string_at(&self, off: u32) -> io::Result<String> {
+        if let Some((_, signature)) = self.listed.get(off as usize) {
+            return Ok(signature.clone());
+        }
         let mut out: Vec<u8> = Vec::new();
         let mut pos = self.pool + off as u64;
         let end = self.len;
@@ -340,6 +386,22 @@ mod tests {
         bytes[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
         assert!(SigDb::open(&path).is_err());
+    }
+
+    #[test]
+    fn a_plain_list_of_signatures_is_an_index_too() {
+        let dir = TempDir::new("sigdb-list");
+        let path = dir.0.join("signatures.txt");
+        let list = "# the functions of a token\ntransfer(address,uint256)\n\nTransfer(address,address,uint256)\n";
+        std::fs::write(&path, list).unwrap();
+        let db = SigDb::open(&path).unwrap();
+        assert_eq!(db.len(), 2);
+        assert_eq!(db.selector(0xa9059cbb), ["transfer(address,uint256)"]);
+        assert_eq!(
+            db.topic(&h("Transfer(address,address,uint256)")).as_deref(),
+            Some("Transfer(address,address,uint256)")
+        );
+        assert!(db.selector(0x70a08231).is_empty());
     }
 
     #[test]

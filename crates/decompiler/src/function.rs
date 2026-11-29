@@ -268,6 +268,7 @@ pub fn slice(l: &Lifted, entry: usize) -> Lifted {
         node_map: HashMap::new(),
         entry_loads: l.entry_loads.clone(),
         mem_writes: l.mem_writes.clone(),
+        frame: l.frame.clone(),
     }
 }
 

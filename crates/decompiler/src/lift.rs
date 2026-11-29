@@ -180,6 +180,11 @@ pub struct Lifted {
     pub node_map: HashMap<usize, usize>,
     pub entry_loads: MemoryReads,
     pub mem_writes: MemoryWrites,
+    /* Where the code keeps what a helper is given: for each argument by its number, how
+    far down the stack it lies as the helper starts, and how far down the address to go
+    back to lies. The arguments are numbered anew for the text, and this is what they
+    were. */
+    pub frame: Option<(Vec<u32>, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2552,6 +2557,7 @@ impl<'a> Lifter<'a> {
             node_map: map,
             entry_loads,
             mem_writes,
+            frame: None,
         }
     }
 

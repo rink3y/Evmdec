@@ -304,6 +304,13 @@ fn decompiled(asked: Asked, shown: &Shown) -> Result<()> {
             if out.plain.is_empty() { "" } else { ": " },
             out.plain.join(", ")
         );
+        if !out.kept.is_empty() {
+            eprintln!(
+                "{} helpers they call are kept as their code: {}",
+                out.kept.len(),
+                out.kept.join(", ")
+            );
+        }
         let equal = out.report.functions.iter().filter(|f| f.differs.is_none());
         eprintln!(
             "{} of {} equal, branch outcomes reached in the original: {} of {}",

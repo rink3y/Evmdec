@@ -314,6 +314,100 @@ const COPY: &str = "            function cc(d, o, n) {
             }
 ";
 
+/* Every block code can get to from one place, by where it starts. A jump goes to a
+number the code pushed, so each pushed number that is a place to land counts as a way
+on, and so does running on into the next block. That may take in a block the code never
+goes to. It leaves out none it does, short of a place worked out by arithmetic, and a
+jump to a block left out stops the run. */
+#[must_use]
+pub fn reached(code: &[u8], end: usize, from: usize) -> Vec<usize> {
+    let end = end.min(code.len());
+    let lands: std::collections::BTreeSet<usize> = destinations(code, end).into_iter().collect();
+    let mut found = std::collections::BTreeSet::new();
+    let mut work = vec![from];
+    while let Some(start) = work.pop() {
+        if !lands.contains(&start) || !found.insert(start) {
+            continue;
+        }
+        let mut pc = start + 1;
+        while pc < end {
+            let o = code[pc];
+            pc += 1;
+            match o {
+                op::JUMPDEST => {
+                    work.push(pc - 1);
+                    break;
+                }
+                op::PUSH1..=op::PUSH32 => {
+                    let n = usize::from(o - op::PUSH1) + 1;
+                    let pushed = word_at(code, pc) >> (8 * (32 - n as u32));
+                    work.extend(pushed.as_usize().filter(|to| *to != 0));
+                    pc += n;
+                }
+                op::JUMP | op::STOP | op::RETURN | op::REVERT | op::INVALID | op::SELFDESTRUCT => {
+                    break
+                }
+                _ => {}
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+// The address a helper run on its own is given to go back to. No code is that long.
+pub const BACK: u64 = 0xffff_fffe;
+
+/* The same translation for the blocks one helper can reach, to be entered at any of them
+with a stack already laid out, and left when the code jumps to `BACK`. The machine's
+stack lies wherever `top` says and the program's memory is the file's own, moved up by
+`shift`. Code that asks how much memory is in use cannot be run this way, as the file
+uses memory of its own. */
+#[must_use]
+pub fn machine(
+    code: &[u8],
+    end: usize,
+    prevrandao: bool,
+    starts: &[usize],
+    shift: u64,
+) -> Option<String> {
+    let mut t = Translation {
+        code,
+        end: end.min(code.len()),
+        prevrandao,
+        reads_code: false,
+        reads_size: false,
+    };
+    let blocks: BTreeMap<usize, Vec<String>> = starts.iter().map(|s| (*s, t.block(*s))).collect();
+    if t.reads_size {
+        return None;
+    }
+    let starts: Vec<usize> = blocks.keys().copied().collect();
+    let body = |start: usize| blocks[&start].clone();
+    let named = |text: &str| {
+        text.replace("SHIFT", &format!("{shift:#x}"))
+            .replace("FAR", FAR)
+    };
+    let mut out = named(PLACES);
+    if t.reads_code {
+        let words: Vec<usize> = (0..code.len().div_ceil(32)).collect();
+        let word = |i: usize| vec![format!("w := {}", word_at(code, 32 * i).to_hex())];
+        out.push_str("            function cw(i) -> w {\n");
+        out.push_str(&tree("i", &words, &word, ("leave", "leave"), 4));
+        out.push_str("            }\n");
+        out.push_str(COPY);
+    }
+    out.push_str(
+        "            let sp := top\n            let ip := from\n            for {} 1 {} {\n",
+    );
+    out.push_str(&format!(
+        "                if eq(ip, {BACK:#x}) {{ break }}\n"
+    ));
+    out.push_str(&tree("ip", &starts, &body, ("continue", "invalid()"), 4));
+    out.push_str("                invalid()\n");
+    out.push_str("            }\n            left := sp\n");
+    Some(out)
+}
+
 // `prevrandao` is false for a compiler that only knows the instruction by its old name.
 #[must_use]
 pub fn translate(code: &[u8], end: usize, prevrandao: bool) -> String {
@@ -349,4 +443,32 @@ pub fn translate(code: &[u8], end: usize, prevrandao: bool) -> String {
     out.push_str("                invalid()\n");
     out.push_str("            }\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Lands at 0, jumps to 6, where it jumps to whatever it was handed. Nothing goes to 4.
+    const CODE: [u8; 11] = [
+        0x5b, 0x60, 0x06, 0x56, 0x5b, 0x00, 0x5b, 0x60, 0x01, 0x50, 0x56,
+    ];
+
+    #[test]
+    fn the_blocks_a_helper_can_get_to_are_those_its_code_names() {
+        assert_eq!(reached(&CODE, CODE.len(), 0), vec![0, 6]);
+        assert_eq!(reached(&CODE, CODE.len(), 4), vec![4]);
+        assert_eq!(reached(&CODE, CODE.len(), 1), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_helper_run_on_its_own_is_left_where_it_goes_back() {
+        let run = machine(&CODE, CODE.len(), true, &[0, 6], 0x80).unwrap();
+        assert!(run.contains("let sp := top") && run.contains("let ip := from"));
+        assert!(run.contains(&format!("if eq(ip, {BACK:#x}) {{ break }}")));
+        assert!(run.contains("y := add(x, 0x80)") && run.ends_with("left := sp\n"));
+        // The size of memory in use is not the original's once the file has its own.
+        let sized = [0x5b, 0x59, 0x50, 0x00];
+        assert!(machine(&sized, sized.len(), true, &[0], 0).is_none());
+    }
 }

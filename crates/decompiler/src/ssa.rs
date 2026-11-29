@@ -620,6 +620,7 @@ pub fn align(l: &mut Lifted, frames: &HashMap<usize, Frame>, own: Option<&Frame>
     }
     l.n_args = own.slots.len();
     l.ret_slot = Some(own.slots.len() as u32);
+    l.frame = Some((own.slots.clone(), ret));
 }
 
 pub fn returns(l: &Lifted) -> Vec<&[ExprId]> {

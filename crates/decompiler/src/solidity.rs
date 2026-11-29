@@ -468,6 +468,155 @@ pub struct Plain<'a> {
     // Functions the compiler found to hold more values at once than it can reach.
     packed: &'a BTreeSet<usize>,
     called: &'a Called,
+    // Helpers kept as the code they are, for the functions written out to call.
+    bridged: &'a BTreeMap<usize, Bridge>,
+}
+
+/* A helper whose text the compiler refuses is still the code it was. That code is kept,
+block by block as the exact form keeps it, behind a function with the header the text
+would have had. The function lays out the machine's stack as a call to the helper finds
+it, runs the code until it goes back, and hands on what the code left. So the functions
+that call the helper stay text, where they used to go back to the exact form with it. */
+#[derive(Clone, Debug)]
+pub struct Bridge {
+    entry: usize,
+    starts: Vec<usize>,
+    // How many values the helper takes off the stack, the address to go back to among
+    // them, and how many it leaves.
+    taken: usize,
+    left: usize,
+    back: usize,
+    // How far down the stack each argument of the header lies, and where among the
+    // values left each result lies.
+    given: Vec<usize>,
+    results: Vec<usize>,
+}
+
+/* The machine's stack lies at a fixed place far above anything the code can reach: to
+use memory up to there costs more gas than a block holds. It is not taken from free
+memory, as what a helper leaves behind in memory has to lie where the original left it.
+Code that reads past a short text it has just written gives back those leftovers. */
+const STACK: u64 = 0x100_0000;
+
+fn bridge(c: &Contract, i: usize) -> Option<Bridge> {
+    use crate::cfg::AVal;
+    let f = &c.functions[i];
+    let (slots, back) = f.lifted.as_ref()?.frame.clone()?;
+    let (prog, graph) = c.graph.as_deref()?;
+    let block = *prog.block_at_pc.get(&f.pc)?;
+    let unit = graph.functions.get(&block)?;
+    let exit = unit.exits.first()?;
+    let passed =
+        |e: &crate::cfg::Exit| -> Vec<bool> { e.pushed.iter().map(AVal::passes_through).collect() };
+    let same = |e: &crate::cfg::Exit| {
+        e.consumed == exit.consumed && e.via == exit.via && passed(e) == passed(exit)
+    };
+    let words = |ty: &String| elementary(ty);
+    let typed = f.params.iter().all(|p| words(&p.ty)) && f.returns.iter().all(words);
+    let shown = f.kind == FnKind::Internal && !f.inlined && f.n_args == slots.len();
+    let returns = f.returns.len() == f.n_rets || f.returns.is_empty();
+    if !shown
+        || !typed
+        || !returns
+        || !unit.exits.iter().all(same)
+        || exit.via != AVal::Slot(back as u16)
+    {
+        return None;
+    }
+    let taken = usize::from(exit.consumed);
+    let given: Vec<usize> = (0..f.n_args)
+        .map(|idx| slots[slots.len() - 1 - idx] as usize)
+        .collect();
+    let results: Vec<usize> = (0..exit.pushed.len())
+        .filter(|p| !passed(exit)[*p])
+        .collect();
+    let within = given.iter().all(|slot| *slot < taken) && (back as usize) < taken;
+    if !within || results.len() != f.n_rets {
+        return None;
+    }
+    let code = &c.info.runtime;
+    let end = c.info.metadata.as_ref().map_or(code.len(), |m| m.offset);
+    // Code that asks how much memory is in use cannot be kept this way.
+    let starts = exact::reached(code, end, f.pc);
+    exact::machine(code, end, true, &starts, 0)?;
+    Some(Bridge {
+        entry: f.pc,
+        starts,
+        taken,
+        left: exit.pushed.len(),
+        back: back as usize,
+        given,
+        results,
+    })
+}
+
+// The function that stands for a helper kept as code.
+fn bridged(f: &Function, b: &Bridge) -> String {
+    let place = |slot: usize| 32 * (b.taken - 1 - slot);
+    let params: Vec<String> = (0..f.n_args)
+        .map(|i| {
+            format!(
+                "{} a{i}",
+                f.params.get(i).map_or("uint256", |p| p.ty.as_str())
+            )
+        })
+        .collect();
+    let returns: Vec<String> = (0..f.n_rets)
+        .map(|j| {
+            format!(
+                "{} r{j}",
+                f.returns.get(j).map_or("uint256", String::as_str)
+            )
+        })
+        .collect();
+    let returns = match returns.is_empty() {
+        true => String::new(),
+        false => format!(" returns ({})", returns.join(", ")),
+    };
+    let mut laid = format!(
+        "            mstore(add(base, {:#x}), {:#x})\n",
+        place(b.back),
+        exact::BACK
+    );
+    for slot in (0..b.taken).filter(|slot| *slot != b.back) {
+        let value = match b.given.iter().position(|given| *given == slot) {
+            Some(i) => format!("a{i}"),
+            None => "0".to_string(),
+        };
+        laid.push_str(&format!(
+            "            mstore(add(base, {:#x}), {value})\n",
+            place(slot)
+        ));
+    }
+    let handed: String = b
+        .results
+        .iter()
+        .enumerate()
+        .map(|(j, at)| {
+            format!(
+                "            r{j} := mload(sub(top, {:#x}))\n",
+                32 * (b.left - at)
+            )
+        })
+        .collect();
+    format!(
+        "    function {}({}) private{returns} {{
+        uint256 top;
+        assembly {{
+            let base := {STACK:#x}
+{laid}            top := add(base, {:#x})
+        }}
+        top = _machine({:#x}, top);
+        assembly {{
+{handed}        }}
+    }}
+
+",
+        f.name,
+        params.join(", "),
+        32 * b.taken,
+        b.entry
+    )
 }
 
 // The functions of other contracts the text calls by name: for each interface and
@@ -4100,6 +4249,40 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
             spans.push((start, out.len(), i));
         }
     }
+    if let Some(plain) = plain.filter(|p| !p.bridged.is_empty()) {
+        let printed = spans.iter().map(|(_, _, i)| *i);
+        let called = |i: usize| {
+            let at = |pc: &usize| c.functions.iter().position(|f| f.pc == *pc);
+            c.functions[i].calls.iter().filter_map(at)
+        };
+        let wanted: BTreeSet<usize> = printed.flat_map(called).collect();
+        let kept: Vec<(usize, &Bridge)> = plain.bridged.iter().map(|(i, b)| (*i, b)).collect();
+        let kept: Vec<(usize, &Bridge)> = kept
+            .into_iter()
+            .filter(|(i, _)| wanted.contains(i))
+            .collect();
+        let starts: BTreeSet<usize> = kept
+            .iter()
+            .flat_map(|(_, b)| b.starts.iter().copied())
+            .collect();
+        let starts: Vec<usize> = starts.into_iter().collect();
+        let code = &c.info.runtime;
+        let end = c.info.metadata.as_ref().map_or(code.len(), |m| m.offset);
+        let framed = c.functions.iter().any(|f| f.framed.is_some());
+        let shift = if framed { crate::emit::FRAME } else { 0 };
+        let renamed = own.is_none_or(|v| v >= RENAMED);
+        if let Some(run) =
+            exact::machine(code, end, renamed, &starts, shift).filter(|_| !kept.is_empty())
+        {
+            for (i, b) in kept {
+                out.push_str(&bridged(&c.functions[i], b));
+            }
+            out.push_str(&format!(
+                "    function _machine(uint256 from, uint256 top) private returns (uint256 left) {{\n        \
+                 assembly {{\n{run}        }}\n    }}\n\n"
+            ));
+        }
+    }
     for (used, helper) in HELPERS {
         if out.contains(used) {
             out.push_str(helper);
@@ -4151,6 +4334,8 @@ pub struct Output {
     pub headers: usize,
     pub refused: Vec<String>,
     pub plain: Vec<String>,
+    // Helpers the plain functions call that are kept as the code they are, not as text.
+    pub kept: Vec<String>,
     pub shape: Shape,
 }
 
@@ -4185,6 +4370,7 @@ fn attempt(c: &Contract, mut shape: Shape, runs: usize) -> Result<Output, String
                 headers: built.signatures.len(),
                 refused: Vec::new(),
                 plain: Vec::new(),
+                kept: Vec::new(),
                 shape,
             });
         }
@@ -4302,6 +4488,7 @@ pub fn draft(c: &Contract, name: &str) -> String {
         drafted: true,
         packed: &BTreeSet::new(),
         called: &Called::default(),
+        bridged: &BTreeMap::new(),
     };
     compose(c, name, &shape, Some(&plain)).text
 }
@@ -4460,6 +4647,8 @@ fn raised_as(
     let mut relaxed: BTreeMap<usize, Reach> = BTreeMap::new();
     let mut packed: BTreeSet<usize> = BTreeSet::new();
     let mut mends = Mends::new();
+    let mut bridges: BTreeMap<usize, Bridge> = BTreeMap::new();
+    let mut tried: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for _ in 0..48 {
         crate::clock::check();
         let read: BTreeSet<usize> = public.iter().map(|(i, _)| *i).collect();
@@ -4481,6 +4670,7 @@ fn raised_as(
             drafted: false,
             packed: &packed,
             called: &Called::default(),
+            bridged: &bridges,
         };
         let mut draft = mended(compose(c, NAME, &shape, Some(&written)), &mends);
         if draft.spans.is_empty() && read.is_empty() {
@@ -4531,6 +4721,51 @@ fn raised_as(
                 if let Some((reach, i)) = asked.filter(|(r, i)| relaxed.get(i) < Some(r)) {
                     relaxed.insert(i, reach);
                     continue;
+                }
+                /* The compiler gives no place for an error it meets in code it writes
+                itself, as for a call with more values than it can reach. The function
+                that makes it write that code is found by leaving out half of them at a
+                time. A function left out takes its callers with it, so the one found
+                may be a callee of the one at fault, and the search then runs again. */
+                if failed.is_empty() && refusal.places.is_empty() {
+                    let mut suspects: Vec<usize> = draft.spans.iter().map(|(_, _, i)| *i).collect();
+                    suspects.sort_unstable();
+                    suspects.dedup();
+                    while suspects.len() > 1 {
+                        let (first, rest) = suspects.split_at(suspects.len() / 2);
+                        let (mut without, mut gone) = (plain.clone(), first.to_vec());
+                        while let Some(i) = gone.pop() {
+                            if without.remove(&i) {
+                                gone.extend(callers(i));
+                            }
+                        }
+                        let trial = Plain {
+                            functions: &without,
+                            layout: &layout,
+                            public: &read,
+                            clean: false,
+                            relaxed: &relaxed,
+                            drafted: false,
+                            packed: &packed,
+                            called: &Called::default(),
+                            bridged: &bridges,
+                        };
+                        let text = mended(compose(c, NAME, &shape, Some(&trial)), &mends).text;
+                        let unplaced = |r: &crate::solc::Refusal| r.places.is_empty();
+                        let still =
+                            crate::solc::compile_with(&text, false).is_err_and(|r| unplaced(&r));
+                        suspects = match still {
+                            true => rest.to_vec(),
+                            false => first.to_vec(),
+                        };
+                    }
+                    if let Some(found) = suspects.first().filter(|_| trace) {
+                        eprintln!(
+                            "an error with no place is laid to {}",
+                            c.functions[*found].name
+                        );
+                    }
+                    failed.extend(suspects);
                 }
                 // An error outside every function is in what they all share. The public
                 // variables are the part of that which can be taken back.
@@ -4598,7 +4833,38 @@ fn raised_as(
                         eprintln!("{}", &draft.text[*from..*to]);
                     }
                     match index.filter(|i| plain.contains(i)) {
-                        Some(i) => failed.push(i),
+                        /* A function that does not do what the code does may be right
+                        itself and call a helper whose text is not. Its helpers are kept
+                        as code once, and it is tried again before it is given up. */
+                        Some(i) => {
+                            let texts = helpers(c, &plain, vec![i]);
+                            let coded: Vec<(usize, Bridge)> = texts
+                                .iter()
+                                .filter_map(|h| Some((*h, bridge(c, *h)?)))
+                                .collect();
+                            match !tried.contains_key(&i) && !coded.is_empty() {
+                                true => {
+                                    tried.insert(i, coded.iter().map(|(h, _)| *h).collect());
+                                    for (h, kept) in coded {
+                                        plain.remove(&h);
+                                        bridges.insert(h, kept);
+                                    }
+                                    failed.push(usize::MAX);
+                                }
+                                // Helpers kept as code for nothing are text again, unless
+                                // another function was tried with them.
+                                false => {
+                                    let lent = tried.insert(i, Vec::new()).unwrap_or_default();
+                                    let others: BTreeSet<usize> =
+                                        tried.values().flatten().copied().collect();
+                                    for h in lent.into_iter().filter(|h| !others.contains(h)) {
+                                        bridges.remove(&h);
+                                        plain.insert(h);
+                                    }
+                                    failed.push(i);
+                                }
+                            }
+                        }
                         None if built.signatures.contains_key(&s) => {
                             shape.outside.insert(s);
                             failed.push(usize::MAX);
@@ -4632,6 +4898,7 @@ fn raised_as(
                         drafted: false,
                         packed: &packed,
                         called: &Called::default(),
+                        bridged: &bridges,
                     };
                     let clean =
                         every.then(|| mended(compose(c, NAME, &shape, Some(&whole)), &mends));
@@ -4643,6 +4910,10 @@ fn raised_as(
                         report.equal().then_some((draft, built, report))
                     });
                     let (draft, built, report) = tried.unwrap_or((draft, built, report));
+                    let coded = bridges.keys().map(|i| c.functions[*i].name.clone());
+                    let stands =
+                        |name: &String| draft.text.contains(&format!("    function {name}("));
+                    let kept: Vec<String> = coded.filter(stands).collect();
                     return Ok(Some(Output {
                         source: draft.text,
                         compiler: built.compiler,
@@ -4650,13 +4921,32 @@ fn raised_as(
                         headers: built.signatures.len(),
                         refused: floor.refused.clone(),
                         plain: names,
+                        kept,
                         shape,
                     }));
                 }
             }
         }
         while let Some(i) = failed.pop() {
+            // A helper that cannot stay text stays as its code, and takes no caller with it.
+            let kept = (i != usize::MAX && plain.contains(&i) && !bridges.contains_key(&i))
+                .then(|| bridge(c, i))
+                .flatten();
+            if let Some(kept) = kept {
+                plain.remove(&i);
+                bridges.insert(i, kept);
+                if trace {
+                    eprintln!("{} is kept as its code", c.functions[i].name);
+                }
+                continue;
+            }
             if i != usize::MAX && plain.remove(&i) {
+                if trace {
+                    for caller in callers(i).filter(|caller| plain.contains(caller)) {
+                        let (fell, with) = (&c.functions[caller].name, &c.functions[i].name);
+                        eprintln!("{fell} falls with {with}");
+                    }
+                }
                 failed.extend(callers(i));
             }
         }

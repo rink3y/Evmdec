@@ -195,6 +195,15 @@ pub const CHAINS: &[Chain] = &[
         ],
     },
     Chain {
+        name: "robinhood",
+        id: 4663,
+        endpoints: &[
+            "https://robinhood-rpc.publicnode.com",
+            "https://rpc.mainnet.chain.robinhood.com",
+            "https://robinhood.drpc.org",
+        ],
+    },
+    Chain {
         name: "classic",
         id: 61,
         endpoints: &[

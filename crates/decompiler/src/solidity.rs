@@ -557,6 +557,10 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
     let text = saved_as_stored(c, &plain.layout.renamed, &text);
     let text = through_accessors(&text, &hashed_variables(c));
     let text = through_items(&text, &lists_without_length(c, &plain.layout.renamed));
+    let text = match plain.drafted {
+        true => text,
+        false => through_slots(&text),
+    };
     let head = crate::decompile::fmt_function_header(f);
     let named = c.functions.iter().map(|f| f.name.as_str());
     let stored = plain.layout.renamed.iter().map(|(_, to)| to.as_str());
@@ -1558,6 +1562,86 @@ fn accessors(out: &str, hashed: &[(&str, &str, &str)]) -> String {
     text
 }
 
+fn closing(text: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 1i32;
+    text.char_indices().find_map(|(i, c)| {
+        depth += i32::from(c == open) - i32::from(c == close);
+        (depth == 0).then_some(i)
+    })
+}
+
+/* A slot the code works out as it runs has no name a file can declare, and the draft
+shows it as the slot in brackets. A file that is built reads and writes it as the code
+does. A slot that is then indexed is left as it is: the text does not say whether the
+index is a key or a place in a list. */
+fn through_slots(text: &str) -> String {
+    fn word(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '_'
+    }
+    fn read(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find("stor") {
+            let transient = rest[..at].ends_with('t');
+            let start = at - usize::from(transient);
+            let after = &rest[at + 4..];
+            let whole = |end: usize| !after[end..].starts_with(['[', '.']);
+            let place = match after.strip_prefix('[') {
+                Some(inner) => closing(inner, '[', ']')
+                    .filter(|end| whole(end + 2))
+                    .map(|end| (read(&inner[..end]), end + 2)),
+                None => after
+                    .strip_prefix('_')
+                    .filter(|_| transient)
+                    .and_then(|name| {
+                        let end = name.find(|c: char| !word(c)).unwrap_or(name.len());
+                        let number = name.starts_with(|c: char| c.is_ascii_digit());
+                        (number && whole(end + 1)).then(|| (name[..end].to_string(), end + 1))
+                    }),
+            };
+            match place.filter(|_| !rest[..start].ends_with(word)) {
+                Some((slot, used)) => {
+                    let reader = if transient { "_tload" } else { "_sload" };
+                    out.push_str(&format!("{}{reader}({slot})", &rest[..start]));
+                    rest = &after[used..];
+                }
+                None => {
+                    out.push_str(&rest[..at + 4]);
+                    rest = after;
+                }
+            }
+        }
+        out + rest
+    }
+    let written = |code: &str| -> Option<String> {
+        let code = code.strip_suffix(';')?;
+        let worked_out = [("stor[", "_sstore"), ("tstor[", "_tstore")];
+        let worked_out = worked_out.into_iter().find_map(|(open, writer)| {
+            let inner = code.strip_prefix(open)?;
+            let end = closing(inner, '[', ']')?;
+            let value = inner[end + 1..].strip_prefix(" = ")?;
+            Some((writer, &inner[..end], value))
+        });
+        let fixed = || {
+            let (name, value) = code.strip_prefix("tstor_")?.split_once(" = ")?;
+            let number = name.starts_with(|c: char| c.is_ascii_digit()) && name.chars().all(word);
+            number.then_some(("_tstore", name, value))
+        };
+        let (writer, slot, value) = worked_out.or_else(fixed)?;
+        let one = !value.contains(';');
+        one.then(|| format!("{writer}({}, {});", read(slot), read(value)))
+    };
+    let lines = text.lines().map(|line| {
+        let code = line.trim_start();
+        let pad = &line[..line.len() - code.len()];
+        match written(code) {
+            Some(write) => format!("{pad}{write}"),
+            None => read(line),
+        }
+    });
+    lines.collect::<Vec<String>>().join("\n")
+}
+
 /* An array the code never asks the length of is not one a file can index. Old Vyper
 keeps a list where Solidity keeps the elements of an array, at the hash of its slot, and
 keeps no length beside it. Solidity tests every index against the length, finds nothing
@@ -2208,7 +2292,47 @@ fn helpers(c: &Contract, plain: &BTreeSet<usize>, mut work: Vec<usize>) -> BTree
 /* What plain Solidity has no word for, written once and called by name: a string taken
 as the place it lies at and back, a word of the data a call gave back, and how much it
 gave. */
-const HELPERS: [(&str, &str); 23] = [
+const HELPERS: [(&str, &str); 27] = [
+    (
+        "_sload(",
+        "    function _sload(uint256 slot) private view returns (uint256 word) {
+        assembly {
+            word := sload(slot)
+        }
+    }
+
+",
+    ),
+    (
+        "_sstore(",
+        "    function _sstore(uint256 slot, uint256 word) private {
+        assembly {
+            sstore(slot, word)
+        }
+    }
+
+",
+    ),
+    (
+        "_tload(",
+        "    function _tload(uint256 slot) private view returns (uint256 word) {
+        assembly {
+            word := tload(slot)
+        }
+    }
+
+",
+    ),
+    (
+        "_tstore(",
+        "    function _tstore(uint256 slot, uint256 word) private {
+        assembly {
+            tstore(slot, word)
+        }
+    }
+
+",
+    ),
     (
         "_item(",
         "    function _item(uint256[] storage list, uint256 at) private view returns (uint256 value) {
@@ -3635,6 +3759,15 @@ pub fn raised_file(c: &Contract, runs: usize) -> Result<Output, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slot_worked_out_as_the_code_runs_is_read_and_written_as_the_code_does() {
+        let text = "        stor[arg0 + 1] = stor[arg0] - 1;\n        tstor_0 = 1;\n        \
+                    require(tstor_0 != prev_tstor_0);\n        v1 = stor[arg0][v2];";
+        let want = "        _sstore(arg0 + 1, _sload(arg0) - 1);\n        _tstore(0, 1);\n        \
+                    require(_tload(0) != prev_tstor_0);\n        v1 = stor[arg0][v2];";
+        assert_eq!(through_slots(text), want);
+    }
 
     #[test]
     fn a_call_with_every_test_a_compiler_writes_is_made_by_name() {

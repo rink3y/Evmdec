@@ -105,7 +105,9 @@ The decompiler is `crates/decompiler`, the command-line tool `crates/cli` and th
   the leading arguments when only the head is known. Precompiles are called by name.
   Vyper has no free pointer and keeps every variable at a fixed address, so there a word at
   one prints as a local (`loc_280`) and a word-scaled index from one as an element of the
-  list that starts there (`loc_240[loc_280]`). A store to a fixed address is printed only
+  list that starts there (`loc_240[loc_280]`). Vyper from 0.3 keeps a value at `0x40`, where
+  Solidity keeps the start of free memory, and a store there is printed as the store of a
+  value like any other. A store to a fixed address is printed only
   when something that runs afterwards can read it: a later load, a byte range handed to a
   call, a hash or a return, or an internal function that loads the address before writing it
   itself (the lifter records, load by load, whether the function had already written those
@@ -387,6 +389,38 @@ by is the argument's own. The file is checked for all this: a block named on som
 does not pass its taking, or data laid out with anything in between, is put back in a
 notation no compiler reads, so the function fails to build and stays exact.
 
+Where the code tests that a new block fits before it takes it, or writes a block before it
+takes it, the file takes the block first and makes the test and the writes after. That is
+done only where the lines between do nothing else and the end of the block is known as they
+start.
+
+A slot the code works out as it runs, with no variable a file could declare for it, is read
+and written through two small functions that go to the slot as the code does. A slot in
+transient storage is as well.
+
+Vyper keeps every value at a fixed place in memory, and keeps nothing where Solidity keeps
+the start of free memory. The file `decompile` prints shows those places as values,
+`loc_140`. The checked file keeps the memory as it is. Every place is moved up by 128
+bytes, past the words a Solidity compiler keeps for itself. A function that is called from
+outside first moves the start of free memory past all of it, so what the compiler puts in
+memory lands behind. A mapping in Vyper hashes the key after the slot, where a mapping a
+Solidity file declares hashes it before, so a Vyper mapping is read and written at the
+hash the code takes. The end of the memory the code uses is taken to be the highest fixed
+place the text names plus 64 kB. Code that reached past that through a place it works out
+as it runs would be written over by the compiler's data, and the comparison shows that
+only on a call that does it.
+
+Code reads itself for the values it was deployed with. What it reads is the bytes the file
+was made from. A read at a fixed place is written as the number that stands there, and a
+read at a place worked out as the code runs goes to a copy of those bytes kept in the file.
+
+Where the compiler refuses a value because it has another type than the place it is put
+in, the file states the conversion the compiler names and asks again, up to six times for
+one draft. Each conversion is the same word read another way, such as an address as a
+number, or the cut to fewer bytes that a store to a narrower variable makes. A signed
+number against an unsigned one is left alone, as stating it another way would make it
+another test. A function the compiler still refuses goes back to the exact form.
+
 A function that only returns one variable is not written at all: the variable is declared
 `public` under the function's name, as an author would have, and the compiler writes the
 function. When every function of a contract is plain, its fallback is written out too and
@@ -412,14 +446,15 @@ compare equal on every function, solc 0.4 to 0.8 and Vyper, and so do the 17 reg
 vulnerable and 5 source fixtures in `testdata`: 74 of 74. Those contracts answer 1,972
 functions between them. With the short list of names the tests use
 (`testdata/signatures.txt`, about 1,300 signatures) and no index installed,
-the files declare 907 of them by name, and 629 of the 907 are plain Solidity: all 11 of
+the files declare 916 of them by name, and 723 of the 916 are plain Solidity: all 11 of
 WETH, 29 of 29 in USDT, 25 of 25 in the Uniswap V2 pair, 21 of 21 in the Uniswap V2
-router, 5 of 5 in the USDC proxy, 35 of 39 in USDC, 38 of 43 in Compound cETH. Another
-430 functions that no signature of that list names are plain Solidity under the name of
-their selector. That is 1,059 of the 1,972 written out and compared equal. The rest answer
+router, 5 of 5 in the USDC proxy, 37 of 39 in USDC, 38 of 43 in Compound cETH. Another
+498 functions that no signature of that list names are plain Solidity under the name of
+their selector. That is 1,221 of the 1,972 written out and compared equal. The seven Vyper
+contracts among them have 193 of their 375 functions written out that way. The rest answer
 in their exact form: some take a struct, some are decoded differently by a current
-compiler than by the original, and most use memory in a way the file does not yet write.
-Over all 74 contracts the comparison reaches 20,445 of 33,748 branch outcomes, 60.6%.
+compiler than by the original, and many use memory in a way the file does not yet write.
+Over all 74 contracts the comparison reaches 20,419 of 33,748 branch outcomes, 60.5%.
 
 With the full signature index installed (see below) a run declared 1,617 of the 1,972 by
 name and 1,030 of those were plain Solidity. That run was made before calls by name,
@@ -427,15 +462,17 @@ modifiers and the other rules of the list above were added, and has not been rep
 them. USDT, the BEC token and the BOB pool then come out with no exact block at all, as
 WETH does without it.
 
-What holds a named function back now is mostly not memory. A few functions keep a jump
-the printer could not turn into a loop or a branch, two return more values than a compiler
-can reach at once, and one helper in its exact form holds back every function that calls
-it. In memory three things are still printed in a notation no compiler reads: memory an
-older contract takes at a place it works out from the length of an argument copied before
-it, which happens with a second `bytes` or array argument, memory cleared by copying from
-past the end of the code, and the hand-written logging of older MakerDAO code. Vyper keeps
-its values at fixed places in memory and not in blocks it takes, so a Vyper function that
-copies through memory is not plain yet either.
+A function goes back to the exact form for the first thing the compiler or the comparison
+finds wrong with it, and everything that calls it goes with it. Counted by that first
+thing over the 74 contracts: 123 times a function was built and did not do what the
+bytecode does on some call, 49 times data is copied into memory the file does not own,
+which is printed in a notation no compiler reads, 42 times a function needs more values
+at once than a compiler can reach even with its values in a struct, 30 times it keeps a
+jump the printer could not turn into a loop or a branch, 27 times it names something the
+file does not declare, such as the size of memory, and 19 times arithmetic that must not
+be tested for overflow stands inside a larger line, where a file has no way to say so.
+The compiler stops at the first line it cannot read, so a function counted under one of
+these may fail for another once that one is solved.
 
 On the WETH file, 52 of 55 single changes to an operator, a check or an event are caught, and
 the other three change a value nothing reads. On the plain part of the USDT file, 66 of 80

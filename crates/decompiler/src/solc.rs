@@ -204,6 +204,8 @@ pub fn compile(source: &str) -> Result<Vec<Built>, String> {
 pub struct Refusal {
     pub message: String,
     pub places: Vec<usize>,
+    // Every error with the bytes of the source it is about.
+    pub errors: Vec<(usize, usize, String)>,
 }
 
 impl From<String> for Refusal {
@@ -211,8 +213,19 @@ impl From<String> for Refusal {
         Refusal {
             message,
             places: Vec::new(),
+            errors: Vec::new(),
         }
     }
+}
+
+fn located(error: &Value) -> Option<(usize, usize, String)> {
+    let place = &error["sourceLocation"];
+    let (start, end) = (place["start"].as_u64()?, place["end"].as_u64()?);
+    Some((
+        start as usize,
+        end as usize,
+        error["message"].as_str()?.to_string(),
+    ))
 }
 
 pub fn compile_with(source: &str, optimize: bool) -> Result<Vec<Built>, Refusal> {
@@ -248,6 +261,7 @@ pub fn compile_with(source: &str, optimize: bool) -> Result<Vec<Built>, Refusal>
                 .trim()
                 .to_string(),
             places: starts.map(|at| at as usize).collect(),
+            errors: errors.iter().filter_map(|e| located(e)).collect(),
         });
     }
     let mut found = Vec::new();

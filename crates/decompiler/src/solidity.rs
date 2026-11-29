@@ -1674,6 +1674,223 @@ fn accessors(out: &str, hashed: &[(&str, &str, &str)]) -> String {
     text
 }
 
+/* A value the compiler reads as one type, stated as another. Each is the same word read
+another way, or the cut to fewer bytes that a store to a variable of that type makes. */
+fn converted(from: &str, to: &str, value: &str) -> Option<String> {
+    let width = |ty: &str, kind: &str| ty.strip_prefix(kind).and_then(|n| n.parse::<u32>().ok());
+    let plain = |ty: &'static str| move |t: &str| t.strip_suffix(" payable").unwrap_or(t) == ty;
+    let from = match from.strip_prefix("int_const ") {
+        Some(number) if number.starts_with('-') => return None,
+        Some(_) => "uint256",
+        None => from,
+    };
+    let (unsigned, signed, bytes) = (
+        width(from, "uint"),
+        width(from, "int"),
+        width(from, "bytes"),
+    );
+    let (address, flag) = (plain("address")(from), from == "bool");
+    let held = match value.contains(' ') {
+        true => format!("({value})"),
+        false => value.to_string(),
+    };
+    let to = to.strip_suffix(" payable").unwrap_or(to);
+    let stated = match (to, width(to, "uint"), width(to, "int"), width(to, "bytes")) {
+        ("address", ..) if unsigned.is_some() => format!("address(uint160({value}))"),
+        ("address", ..) if bytes == Some(32) => format!("address(uint160(uint256({value})))"),
+        ("bool", ..) if unsigned.is_some() => format!("({held} != 0)"),
+        ("bool", ..) if address => format!("({held} != address(0))"),
+        (_, Some(256), ..) if address => format!("uint256(uint160({value}))"),
+        (_, Some(_), ..) if flag => format!("({held} ? 1 : 0)"),
+        (_, Some(256), ..) if bytes == Some(32) => format!("uint256({value})"),
+        (_, Some(256), ..) if bytes.is_some() => format!("uint256(bytes32({value}))"),
+        (_, Some(n), ..) if signed == Some(n) => format!("uint{n}({value})"),
+        (_, Some(256), ..) if signed.is_some() => format!("uint256(int256({value}))"),
+        (_, Some(n), ..) if unsigned.is_some_and(|m| m > n) => format!("uint{n}({value})"),
+        (_, _, Some(n), _) if unsigned == Some(n) => format!("int{n}({value})"),
+        (_, _, Some(n), _) if unsigned == Some(256) => format!("int{n}(int256({value}))"),
+        (_, _, _, Some(32)) if unsigned == Some(256) => format!("bytes32({value})"),
+        (_, _, _, Some(n)) if unsigned == Some(256) => format!("bytes{n}(bytes32({value}))"),
+        (_, _, _, Some(n)) if bytes.is_some_and(|m| m > n) => format!("bytes{n}({value})"),
+        (_, _, _, Some(32)) if address => format!("bytes32(uint256(uint160({value})))"),
+        _ => return None,
+    };
+    Some(stated)
+}
+
+/* What an error of the compiler asks for, where it asks for a value of another type: the
+text the error is about, with that type stated. An operator given two kinds of value
+has the one that is no number stated as the number it is. */
+fn asked(message: &str, value: &str) -> Option<String> {
+    let first = |text: &'_ str| {
+        text.split(". ")
+            .next()
+            .unwrap_or(text)
+            .trim_end_matches('.')
+            .to_string()
+    };
+    let wanted = [
+        ("Type ", " is not implicitly convertible to expected type "),
+        (
+            "Return argument type ",
+            " is not implicitly convertible to expected type (type of first return variable) ",
+        ),
+        (
+            "Invalid type for argument in function call. Invalid implicit conversion from ",
+            " to ",
+        ),
+    ];
+    for (opens, between) in wanted {
+        let found = message
+            .strip_prefix(opens)
+            .and_then(|rest| rest.split_once(between));
+        if let Some((from, to)) = found {
+            let to = first(to);
+            // The error for a value declared with its first value is about the whole line.
+            let (kept, given) = match split_top(value, " = ") {
+                Some((declared, given)) => (&value[..declared.len() + 3], given),
+                None => ("", value),
+            };
+            let stated = converted(from, to.strip_suffix(" requested").unwrap_or(&to), given);
+            return stated.map(|given| format!("{kept}{given}"));
+        }
+    }
+    let member = message.strip_prefix("Member \"").and_then(|rest| {
+        let (name, rest) =
+            rest.split_once("\" not found or not visible after argument-dependent lookup in ")?;
+        let holder = value.strip_suffix(name)?.strip_suffix('.')?;
+        let known = ["code", "balance", "call", "staticcall", "delegatecall"].contains(&name);
+        let as_address = converted(&first(rest), "address", holder).filter(|_| known)?;
+        Some(format!("{as_address}.{name}"))
+    });
+    if member.is_some() {
+        return member;
+    }
+    let told = [
+        ("Built-in binary operator ", " cannot be applied to types "),
+        ("Operator ", " not compatible with types "),
+    ];
+    let (sign, kinds) = told
+        .iter()
+        .find_map(|(opens, between)| message.strip_prefix(opens)?.split_once(between))?;
+    let kinds = first(kinds);
+    let (left, right) = kinds.split_once(" and ")?;
+    let spaced = format!(" {sign} ");
+    let at = (0..value.len()).rev().find(|at| {
+        let before = value.get(..*at).unwrap_or("");
+        let depth = before.chars().fold(0i32, |depth, c| {
+            depth + i32::from(matches!(c, '(' | '[')) - i32::from(matches!(c, ')' | ']'))
+        });
+        depth == 0
+            && value
+                .get(*at..)
+                .is_some_and(|rest| rest.starts_with(&spaced))
+    })?;
+    let (one, other) = (&value[..at], &value[at + spaced.len()..]);
+    let unsigned = |kind: &str| kind.starts_with("uint") || kind.starts_with("int_const");
+    // A signed number against an unsigned one is another test, not another spelling.
+    let signed = |kind: &str| kind.starts_with("int") && !unsigned(kind);
+    let number = |kind: &str, side: &str| match unsigned(kind) {
+        true => None,
+        false => converted(kind, "uint256", side),
+    };
+    let (new_one, new_other) = (number(left, one), number(right, other));
+    let stated = !signed(left) && !signed(right) && (new_one.is_some() || new_other.is_some());
+    stated.then(|| {
+        let one = new_one.unwrap_or_else(|| one.to_string());
+        format!(
+            "{one}{spaced}{}",
+            new_other.unwrap_or_else(|| other.to_string())
+        )
+    })
+}
+
+/* Changes to the text of a draft, each inside one function, made from the last to the
+first so that the places of the others hold. One that lies around another is left for
+the next time the compiler is asked. */
+fn edited(draft: &Draft, mut edits: Vec<(usize, usize, String)>) -> Option<Draft> {
+    edits.sort_by_key(|(start, ..)| std::cmp::Reverse(*start));
+    let (mut text, mut spans) = (draft.text.clone(), draft.spans.clone());
+    let mut low = usize::MAX;
+    for (start, end, new) in edits {
+        let inside = spans
+            .iter()
+            .any(|(from, to, _)| *from <= start && end <= *to);
+        if end > low || !inside || text.get(start..end).is_none() {
+            continue;
+        }
+        text.replace_range(start..end, &new);
+        let moved = |at: &mut usize| {
+            if *at > start {
+                *at = *at + new.len() - (end - start);
+            }
+        };
+        spans.iter_mut().for_each(|(from, to, _)| {
+            moved(from);
+            moved(to);
+        });
+        low = start;
+    }
+    (low != usize::MAX).then_some(Draft { text, spans })
+}
+
+// The lines of a draft, each with where it starts and the function it is in.
+fn lines_of(draft: &Draft) -> impl Iterator<Item = (usize, Option<usize>, &str)> {
+    let mut at = 0;
+    draft.text.split('\n').map(move |line| {
+        let start = at;
+        at += line.len() + 1;
+        let within = draft
+            .spans
+            .iter()
+            .find(|(from, to, _)| *from <= start && start < *to);
+        (start, within.map(|(_, _, i)| *i), line)
+    })
+}
+
+type Mends = BTreeMap<(usize, String), String>;
+
+// How often the compiler is asked again about one draft after its conversions are stated.
+const CONVERSIONS: usize = 6;
+
+/* A line the compiler was satisfied by once is written that way each time the file is
+made again, so the compiler is asked about it once. */
+fn mended(draft: Draft, mends: &Mends) -> Draft {
+    let known = lines_of(&draft).filter_map(|(start, within, line)| {
+        let mut new = mends.get(&(within?, line.to_string()))?;
+        for _ in 0..8 {
+            match mends.get(&(within?, new.clone())) {
+                Some(next) => new = next,
+                None => break,
+            }
+        }
+        Some((start, start + line.len(), new.clone()))
+    });
+    let known: Vec<(usize, usize, String)> = known.collect();
+    edited(&draft, known).unwrap_or(draft)
+}
+
+/* The draft with every conversion the compiler asked for stated, and those conversions
+remembered by the line they were made on. */
+fn converting(
+    draft: &Draft,
+    errors: &[(usize, usize, String)],
+    mends: &mut Mends,
+) -> Option<Draft> {
+    let stated = errors.iter().filter_map(|(start, end, message)| {
+        let value = draft.text.get(*start..*end)?;
+        Some((*start, *end, asked(message, value)?))
+    });
+    let better = edited(draft, stated.collect())?;
+    let before = lines_of(draft).zip(better.text.split('\n'));
+    for ((_, within, old), new) in before.filter(|((_, _, old), new)| old != new) {
+        if let Some(function) = within {
+            mends.insert((function, old.to_string()), new.to_string());
+        }
+    }
+    Some(better)
+}
+
 fn closing(text: &str, open: char, close: char) -> Option<usize> {
     let mut depth = 1i32;
     text.char_indices().find_map(|(i, c)| {
@@ -3677,6 +3894,7 @@ pub fn raised_file(c: &Contract, runs: usize) -> Result<Output, String> {
     let mut depth = runs;
     let mut relaxed: BTreeMap<usize, Reach> = BTreeMap::new();
     let mut packed: BTreeSet<usize> = BTreeSet::new();
+    let mut mends = Mends::new();
     for _ in 0..48 {
         crate::clock::check();
         let read: BTreeSet<usize> = public.iter().map(|(i, _)| *i).collect();
@@ -3699,12 +3917,24 @@ pub fn raised_file(c: &Contract, runs: usize) -> Result<Output, String> {
             packed: &packed,
             called: &Called::default(),
         };
-        let draft = compose(c, NAME, &shape, Some(&written));
+        let mut draft = mended(compose(c, NAME, &shape, Some(&written)), &mends);
         if draft.spans.is_empty() && read.is_empty() {
             break;
         }
         let mut failed: Vec<usize> = Vec::new();
-        match crate::solc::compile_with(&draft.text, false) {
+        let mut asked = 0;
+        let compiled = loop {
+            let refusal = match crate::solc::compile_with(&draft.text, false) {
+                Err(refusal) if asked < CONVERSIONS => refusal,
+                done => break done,
+            };
+            match converting(&draft, &refusal.errors, &mut mends) {
+                Some(better) => draft = better,
+                None => break Err(refusal),
+            }
+            asked += 1;
+        };
+        match compiled {
             Err(refusal) => {
                 let within = |at: &usize| {
                     let span = draft
@@ -3838,7 +4068,8 @@ pub fn raised_file(c: &Contract, runs: usize) -> Result<Output, String> {
                         packed: &packed,
                         called: &Called::default(),
                     };
-                    let clean = every.then(|| compose(c, NAME, &shape, Some(&whole)));
+                    let clean =
+                        every.then(|| mended(compose(c, NAME, &shape, Some(&whole)), &mends));
                     let tried = clean.and_then(|draft| {
                         let built = crate::solc::compile_with(&draft.text, false).ok()?;
                         let built = built.into_iter().next()?;
@@ -3917,6 +4148,65 @@ mod tests {
             raw_write("mem[ptr1:+64] = address(this).code[5:+64];"),
             None
         );
+    }
+
+    #[test]
+    fn a_conversion_the_compiler_asks_for_is_stated() {
+        let wanted = "Type uint256 is not implicitly convertible to expected type address.";
+        assert_eq!(
+            asked(wanted, "_memory(0xc0)").as_deref(),
+            Some("address(uint160(_memory(0xc0)))")
+        );
+        let declared = asked(wanted, "address to = v1 + 1");
+        assert_eq!(
+            declared.as_deref(),
+            Some("address to = address(uint160(v1 + 1))")
+        );
+        let given = "Invalid type for argument in function call. Invalid implicit conversion \
+                     from bool to uint256 requested.";
+        assert_eq!(asked(given, "a < b").as_deref(), Some("((a < b) ? 1 : 0)"));
+        let shifted = "Built-in binary operator >> cannot be applied to types address and \
+                       int_const 160. Arithmetic operations on addresses are not supported.";
+        assert_eq!(
+            asked(shifted, "to >> 160").as_deref(),
+            Some("uint256(uint160(to)) >> 160")
+        );
+        let member =
+            "Member \"code\" not found or not visible after argument-dependent lookup in uint256.";
+        assert_eq!(
+            asked(member, "v1.code").as_deref(),
+            Some("address(uint160(v1)).code")
+        );
+        let signed = "Built-in binary operator < cannot be applied to types int256 and uint256.";
+        assert_eq!(asked(signed, "a < b"), None);
+        assert_eq!(asked("Undeclared identifier.", "v1"), None);
+    }
+
+    #[test]
+    fn a_conversion_is_made_in_its_function_and_kept_for_the_next_draft() {
+        let text = "contract C {\n    function f() {\n        a = b;\n    }\n}\n".to_string();
+        let (from, to) = (
+            text.find("    function").unwrap(),
+            text.rfind("}\n").unwrap(),
+        );
+        let draft = Draft {
+            text,
+            spans: vec![(from, to, 7)],
+        };
+        let at = draft.text.find("b;").unwrap();
+        let said = "Type uint256 is not implicitly convertible to expected type address.";
+        let mut mends = Mends::new();
+        let errors = [(at, at + 1, said.to_string())];
+        let better = converting(&draft, &errors, &mut mends).unwrap();
+        assert!(better.text.contains("        a = address(uint160(b));\n"));
+        assert_eq!(
+            better.spans,
+            vec![(from, to + "address(uint160())".len(), 7)]
+        );
+        assert_eq!(mended(draft, &mends).text, better.text);
+        // Outside every function nothing is changed.
+        let outside = [(2, 3, said.to_string())];
+        assert!(converting(&better, &outside, &mut mends).is_none());
     }
 
     #[test]

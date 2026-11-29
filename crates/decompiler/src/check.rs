@@ -34,6 +34,9 @@ pub struct Entry {
     Neither can be written away, so such a function is compared on well-formed calls
     and any two built-in failures count as the same failure. */
     pub loose: bool,
+    // The selector the source answers this function under, where no signature is known
+    // for it and the source gave it a name of its own.
+    pub under: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -730,7 +733,11 @@ pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize
                 checked.unsettled += 1;
                 continue;
             };
-            let b = run(candidate, &input, budget, None);
+            let mut asked = input.clone();
+            if let (Some(under), Some(called)) = (entry.under, asked.calldata.get_mut(..4)) {
+                called.copy_from_slice(&under.to_be_bytes());
+            }
+            let b = run(candidate, &asked, budget, None);
             let Some(b) = b.effect else {
                 // A source still running at many times the steps the original took to end
                 // does not do what the original does.
@@ -777,21 +784,32 @@ pub fn entries(original: &Contract, named: &[(u32, String)]) -> Vec<Entry> {
         let types: Vec<&str> = f.params.iter().map(|p| p.ty.as_str()).collect();
         let own = || format!("{}({})", f.name, types.join(","));
         let given = named.iter().find(|(s, _)| *s == selector);
-        let signature = given.map_or_else(own, |(_, signature)| signature.clone());
+        // A function with no signature is built under its own name, which nothing else
+        // in the source has.
+        let stood_in = |(_, signature): &&(u32, String)| {
+            f.signature.is_none() && crate::sigs::name_of(signature) == f.name
+        };
+        let stand_in = named.iter().find(stood_in).filter(|_| given.is_none());
+        let signature = given
+            .or(stand_in)
+            .map_or_else(own, |(_, signature)| signature.clone());
         if found.iter().all(|e| e.selector != Some(selector)) {
             found.push(Entry {
                 selector: Some(selector),
                 signature,
                 loose: false,
+                under: stand_in.map(|(under, _)| *under),
             });
         }
     }
     for (selector, signature) in named {
-        if found.iter().all(|e| e.selector != Some(*selector)) {
+        let stands_in = found.iter().any(|e| e.under == Some(*selector));
+        if !stands_in && found.iter().all(|e| e.selector != Some(*selector)) {
             found.push(Entry {
                 selector: Some(*selector),
                 signature: signature.clone(),
                 loose: false,
+                under: None,
             });
         }
     }
@@ -799,6 +817,7 @@ pub fn entries(original: &Contract, named: &[(u32, String)]) -> Vec<Entry> {
         selector: None,
         signature: "no selector".to_string(),
         loose: false,
+        under: None,
     });
     found
 }
@@ -840,6 +859,7 @@ mod tests {
             selector: None,
             signature: String::new(),
             loose: false,
+            under: None,
         }]
     }
 
@@ -865,6 +885,21 @@ mod tests {
         let other = called(&format!("{:0>64}", "dead"));
         assert!(compare(&dirty, &clean, &raw(), 16).equal());
         assert!(!compare(&dirty, &other, &raw(), 16).equal());
+    }
+
+    #[test]
+    fn a_function_without_a_name_is_called_under_the_selector_the_source_gave_it() {
+        let original = crate::hex::decode("600160005500").unwrap();
+        let source = "60003560e01c63aabbccdd146015576002600055005b600160005500";
+        let source = crate::hex::decode(source).unwrap();
+        let entry = |under| Entry {
+            selector: Some(0x1122_3344),
+            signature: "func_11223344()".to_string(),
+            loose: false,
+            under,
+        };
+        assert!(compare(&original, &source, &[entry(Some(0xaabb_ccdd))], 16).equal());
+        assert!(!compare(&original, &source, &[entry(None)], 16).equal());
     }
 
     #[test]

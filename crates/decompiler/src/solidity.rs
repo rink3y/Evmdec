@@ -87,14 +87,24 @@ fn selector(f: &Function) -> Option<u32> {
     u32::from_str_radix(text.trim_start_matches("0x"), 16).ok()
 }
 
-// A header is only written when its signature hashes to the selector the code answers.
+/* A header is written when its signature hashes to the selector the code answers. A
+function no signature is known for has no such header. Written out whole it still gets
+one, under the name its selector gives it and with the types its code shows, so that it
+is a function a compiler builds and the check can call. It then answers a selector of
+its own, which the check knows to use in place of the original's. */
 fn header(f: &Function, shape: &Shape, whole: bool) -> Option<String> {
     let names = shape.names || whole;
-    let signature = f.signature.as_deref()?;
+    let hashes = |s: &&str| Some(keccak::selector_u32(s)) == selector(f);
+    let types: Vec<&str> = f.params.iter().map(|p| p.ty.as_str()).collect();
+    let stand_in = format!("{}({})", f.name, types.join(","));
+    let signature = match f.signature.as_deref().filter(hashes) {
+        Some(known) => known,
+        None if whole && f.signature.is_none() && f.name.starts_with("func_") => &stand_in,
+        None => return None,
+    };
     let (name, rest) = signature.split_once('(')?;
     let types = abi::split_top(rest.strip_suffix(')')?);
-    let hashed = Some(keccak::selector_u32(signature)) == selector(f);
-    if f.kind != FnKind::External || !hashed || !identifier(name) || name == "_original" {
+    if f.kind != FnKind::External || !identifier(name) || name == "_original" {
         return None;
     }
     let mut seen = BTreeSet::new();
@@ -2924,7 +2934,11 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
         if plain.is_some_and(|p| p.public.contains(&i)) {
             continue;
         }
+        // The file no compiler sees writes a function without a signature its own way,
+        // further down.
+        let own_way = |p: &&Plain<'_>| p.drafted && f.signature.is_none();
         let whole = plain.filter(|p| p.functions.contains(&i) && f.kind == FnKind::External);
+        let whole = whole.filter(|p| !own_way(p));
         if let Some((plain, head)) = whole.and_then(|p| Some((p, header(f, shape, true)?))) {
             let head = widened(head, plain.relaxed.get(&i));
             if written.insert(head.clone()) {
@@ -3257,7 +3271,7 @@ fn struct_getter<'a>(c: &'a Contract, f: &Function, line: &str) -> Option<&'a st
 fn getter<'a>(c: &'a Contract, f: &Function) -> Option<&'a str> {
     // The compiler names the function it writes after the variable, so only a function
     // whose own name gives its selector can be handed over.
-    let named = header(f, &Shape::default(), true).is_some();
+    let named = f.signature.is_some() && header(f, &Shape::default(), true).is_some();
     if !named || f.inlined || f.mutability != Mutability::View {
         return None;
     }

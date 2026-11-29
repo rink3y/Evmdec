@@ -292,11 +292,15 @@ fn decompiled(asked: Asked, shown: &Shown) -> Result<()> {
             let first = why.lines().take(3).collect::<Vec<_>>().join(" ");
             eprintln!("a fuller form was refused: {first}");
         }
+        // A function no signature is known for is written under the name its selector
+        // gives it. It is checked like the others and counted apart from them.
+        let unnamed = out.plain.iter().filter(|n| n.starts_with("func_")).count();
         eprintln!(
-            "built with solc {}, {} functions by name, {} as plain Solidity{}{}",
+            "built with solc {}, {} functions by name, {} as plain Solidity, and {} more under their selector{}{}",
             out.compiler,
-            out.headers,
-            out.plain.len(),
+            out.headers - unnamed,
+            out.plain.len() - unnamed,
+            unnamed,
             if out.plain.is_empty() { "" } else { ": " },
             out.plain.join(", ")
         );

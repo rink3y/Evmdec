@@ -942,7 +942,14 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
         };
         if let Some(sig) = &signature {
             let tys = sigs::params_of(sig);
-            if tys.len() >= params.len() {
+            // A fixed list takes a word of the call data for each of its elements.
+            let words = |ty: &String| {
+                let fixed = ty.strip_suffix(']').and_then(|t| t.rsplit_once('['));
+                fixed
+                    .and_then(|(_, count)| count.parse::<usize>().ok())
+                    .unwrap_or(1)
+            };
+            if tys.iter().map(words).sum::<usize>() >= params.len() {
                 params = tys
                     .iter()
                     .enumerate()
@@ -2070,9 +2077,30 @@ pub fn make_names(
         ..Default::default()
     };
     if f.kind != FnKind::Internal {
+        /* A fixed list of words lies in the call data one word after another, so each
+        argument after it lies that much further on, and each word of it is an element. */
+        let mut past = 0;
         for p in &f.params {
-            n.params.insert(p.index, p.name.clone());
-            n.param_types.insert(p.index, p.ty.clone());
+            let fixed = p.ty.strip_suffix(']').and_then(|ty| ty.rsplit_once('['));
+            let fixed = fixed.and_then(|(element, count)| {
+                let whole = !element.contains(['[', '(']) && element != "bytes";
+                Some((element, count.parse::<u32>().ok().filter(|_| whole)?))
+            });
+            match fixed {
+                Some((element, count)) => {
+                    for j in 0..count {
+                        n.params
+                            .insert(p.index + past + j, format!("{}[{j}]", p.name));
+                        n.param_types
+                            .insert(p.index + past + j, element.to_string());
+                    }
+                    past += count.saturating_sub(1);
+                }
+                None => {
+                    n.params.insert(p.index + past, p.name.clone());
+                    n.param_types.insert(p.index + past, p.ty.clone());
+                }
+            }
         }
     }
     // A parameter declared narrower than a word packs to fewer bytes than the word it is.

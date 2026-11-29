@@ -1224,6 +1224,36 @@ fn as_declared(ty: &str, e: ExprId, n: &Names) -> String {
     }
 }
 
+/* An event declared with a fixed list of numbers logs the numbers one after another.
+They are given as the list, where the words fit the types exactly. */
+fn listed(types: &[String], words: Vec<String>) -> Vec<String> {
+    fn count(ty: &str) -> Option<(&str, usize)> {
+        let (element, length) = ty.strip_suffix(']')?.rsplit_once('[')?;
+        let plain = element.starts_with("uint") && !element.contains('[');
+        Some((element, length.parse::<usize>().ok().filter(|_| plain)?))
+    }
+    let needed: usize = types.iter().map(|ty| count(ty).map_or(1, |(_, k)| k)).sum();
+    if needed != words.len() || !types.iter().any(|ty| count(ty).is_some()) {
+        return words;
+    }
+    let mut rest = words.into_iter();
+    let mut given = Vec::new();
+    for ty in types {
+        match count(ty) {
+            Some((element, k)) => {
+                let items: Vec<String> = rest.by_ref().take(k).collect();
+                let first = items
+                    .first()
+                    .map_or(String::new(), |a| format!("{element}({a})"));
+                let more = items.iter().skip(1).map(|a| format!(", {a}"));
+                given.push(format!("[{first}{}]", more.collect::<String>()));
+            }
+            None => given.extend(rest.next()),
+        }
+    }
+    given
+}
+
 pub fn fmt_log_parts(topics: &[ExprId], data_args: Vec<String>, n: &Names) -> String {
     let mut args: Vec<String> = Vec::new();
     let mut name = None;
@@ -1240,7 +1270,10 @@ pub fn fmt_log_parts(topics: &[ExprId], data_args: Vec<String>, n: &Names) -> St
             None => fmt_expr(*t, n),
         });
     }
-    args.extend(data_args);
+    args.extend(listed(
+        types.get(topics.len() - start..).unwrap_or(&[]),
+        data_args,
+    ));
     match name {
         Some(nm) => format!("emit {}({});", nm, args.join(", ")),
         None => match topics.first().and_then(|t| expr::as_const(*t)) {

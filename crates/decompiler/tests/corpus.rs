@@ -995,6 +995,24 @@ fn vyper_memory_is_shown_as_values_and_kept_as_memory() {
     );
 }
 
+/* An argument that is a fixed list takes a word of the call data for each element, so
+the argument after it lies further on, and an event declared with such a list logs its
+elements one after another. Both are read as the lists they are. */
+#[test]
+fn a_fixed_list_is_read_as_a_list_in_arguments_and_events() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vuln/curve_peth_impl.hex");
+    let code = evmdec::hex::decode(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+    let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let two = |f: &&evmdec::decompile::Function| f.name == "add_liquidity" && f.params.len() == 2;
+    let text = &c.functions.iter().find(two).unwrap().code;
+    assert!(text.contains("arg0[1]") && !text.contains("arg2"), "{text}");
+    assert!(
+        text.contains("emit AddLiquidity(msg.sender, [uint256("),
+        "{text}"
+    );
+}
+
 /* The walk holds what the text is printed from against real runs. A check that never
 fails says nothing, so the read is broken here on purpose, one way at a time, and each
 break has to be found. */

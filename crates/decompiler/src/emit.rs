@@ -3835,7 +3835,8 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
             off, val, width, ..
         } => {
             n.answers.borrow_mut().remove(off);
-            if is_free_pointer(*off) {
+            // Only code that keeps the start of free memory there takes a block by this.
+            if is_free_pointer(*off) && n.blocks.is_some() {
                 return fmt_taken(*val, n).unwrap_or_default();
             }
             if let Some((number, index)) = held_argument(*off, *val, n) {

@@ -235,6 +235,27 @@ storage, logs, calls and the control decision are compared.
 A mismatch is a decompiler bug by definition. An inconclusive run is one the reference cannot
 execute from the drawn state, or one that makes two differently based memory accesses alias.
 
+### Graph walk
+
+The block oracle says nothing about how blocks are joined. What the decompiler prints is
+read off a graph: which block follows which, where one function calls another, and what
+the call leaves on the stack. The same script walks that graph beside whole runs of the
+code. Every step a run takes has to be a step the graph has, and after every internal call
+the stack has to hold as many values as the graph says, with the values it says where it
+names them. No compiler is asked, so this covers Vyper, functions no signature is known
+for, and functions a compiler would refuse.
+
+| | |
+|---|---|
+| contracts | 74 |
+| runs | 16,368 |
+| steps of a run checked against the graph | 683,310 |
+| internal calls whose result was checked | 34,534 |
+| steps or calls off the graph | 0 |
+
+It checks the graph and the calls, not each statement. A statement is checked by the block
+oracle on its own, and in its function only where the function is compiled and compared.
+
 ### Source check
 
 `evmdec check original.hex source.sol` compiles a Solidity file with the compiler its pragma
@@ -242,13 +263,17 @@ asks for and runs the result beside the original bytecode. Both get the same cal
 state: every function with arguments drawn for its types, as several callers, with and
 without ether, on drawn storage and on storage nobody has used. Drawn storage is a mix of
 empty words, small numbers and random words, and a quarter of the other accounts hold no
-code, as on a chain. Each run must agree on what
+code, as on a chain. An account without code answers a call with nothing and never fails,
+except the few a chain provides itself. Each run must agree on what
 another account can see: whether it returned, the data, every storage slot written, events,
-outside calls in order, and contracts created. Gas and the layout of memory are left out,
+outside calls in order, and contracts created. A call is compared by the low twenty bytes of
+its address, which is all a chain uses of it. Gas and the layout of memory are left out,
 since two builds of one source differ in both.
 
 Where a run compared two values, the call is made again with the two made equal, so the edge
-between `<` and `<=` is tried and a function open to one account is run as that account. On
+between `<` and `<=` is tried and a function open to one account is run as that account.
+A value another contract answered is made equal the same way, so code that goes on only
+when a balance is high enough is reached. On
 the four source fixtures every one of 20 single changes to an operator or a check is caught.
 The WETH contract on mainnet, built with solc 0.4.19, compares equal to its published source
 built with 0.4.26 on all 12 functions with every branch reached.
@@ -291,6 +316,13 @@ the slots and bytes the code uses, and the file is built and checked again. A fu
 text the compiler refuses, or that does not do what the bytecode does, goes back to the
 exact form, and so does everything that calls it. What is printed is the file that
 survives, after one longer comparison.
+
+A function no signature is known for is written out and compared as well. It has no header
+that would hash to its selector, so the checked file gives it one under the name its
+selector has, `func_6a627842(address)`, with the types its code shows. Built that way it
+answers a selector of its own, and the comparison calls the original under the real
+selector and the file under that one. A function that reads its own selector or the whole
+call data then differs, and goes back to the exact form.
 
 What Solidity has a word for is written with it. A failure reason longer than a word is
 one string, whether the code copies it out of itself or stores it a word at a time. A
@@ -364,12 +396,14 @@ compare equal on every function, solc 0.4 to 0.8 and Vyper, and so do the 17 reg
 vulnerable and 5 source fixtures in `testdata`: 74 of 74. Those contracts answer 1,972
 functions between them. With the short list of names the tests use
 (`testdata/signatures.txt`, about 1,300 signatures) and no index installed,
-the files declare 900 of them by name, and 618 of the 900 are plain Solidity: all 11 of
+the files declare 907 of them by name, and 629 of the 907 are plain Solidity: all 11 of
 WETH, 29 of 29 in USDT, 25 of 25 in the Uniswap V2 pair, 21 of 21 in the Uniswap V2
-router, 35 of 39 in USDC, 38 of 43 in Compound cETH. The other 1,072 answer through
-`fallback` in their exact form: 932 have a
-selector no signature of that list hashes to, so no header can be written for them, 28 take a
-struct, and the rest are decoded differently by a current compiler than by the original.
+router, 5 of 5 in the USDC proxy, 35 of 39 in USDC, 38 of 43 in Compound cETH. Another
+430 functions that no signature of that list names are plain Solidity under the name of
+their selector. That is 1,059 of the 1,972 written out and compared equal. The rest answer
+in their exact form: some take a struct, some are decoded differently by a current
+compiler than by the original, and most use memory in a way the file does not yet write.
+Over all 74 contracts the comparison reaches 20,445 of 33,748 branch outcomes, 60.6%.
 
 With the full signature index installed (see below) a run declared 1,617 of the 1,972 by
 name and 1,030 of those were plain Solidity. That run was made before calls by name,

@@ -191,29 +191,8 @@ pub fn params_of(sig: &str) -> Vec<String> {
         (Some(a), Some(b)) if b > a => &sig[a + 1..b],
         _ => return vec![],
     };
-    let mut out = Vec::new();
-    let mut depth = 0;
-    let mut cur = String::new();
-    for c in inner.chars() {
-        match c {
-            '(' => {
-                depth += 1;
-                cur.push(c);
-            }
-            ')' => {
-                depth -= 1;
-                cur.push(c);
-            }
-            ',' if depth == 0 => {
-                out.push(std::mem::take(&mut cur));
-            }
-            _ => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
+    let parts = crate::abi::split_top(inner).into_iter();
+    parts.map(str::to_string).collect()
 }
 
 #[cfg(all(test, feature = "rpc"))]

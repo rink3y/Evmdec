@@ -667,7 +667,7 @@ pub fn verify(code: &[u8], opts: &VerifyOptions) -> VerifyStats {
                             out_off: oo,
                             out_len: olv,
                         });
-                        let (ok, data) = if a == U256::from_u64(4) {
+                        let (ok, data) = if a == U256::from_u64(crate::interp::IDENTITY) {
                             (true, input_bytes)
                         } else {
                             host.call_result(idx)

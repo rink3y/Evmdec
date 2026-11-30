@@ -3256,7 +3256,8 @@ impl<'a> Lifter<'a> {
                     let il = expr::as_const(in_len)
                         .and_then(|v| v.as_usize())
                         .map(|v| v as u64);
-                    let identity = expr::as_const(addr) == Some(U256::from_u64(4))
+                    let identity = expr::as_const(addr)
+                        == Some(U256::from_u64(crate::interp::IDENTITY))
                         && (o == op::STATICCALL || o == op::CALL);
                     let fits = matches!((ol, il), (Some(o), Some(i)) if 0 < o && o <= i);
                     let copies = identity && (fits || (ol.is_none() && out_len == in_len));
@@ -3847,7 +3848,7 @@ fn term_succs(t: &Term) -> Vec<usize> {
     }
 }
 
-fn remap_term(t: &Term, map: &HashMap<usize, usize>) -> Term {
+pub(crate) fn remap_term(t: &Term, map: &HashMap<usize, usize>) -> Term {
     let m = |x: &usize| map.get(x).copied().unwrap_or(*x);
     match t {
         Term::Jump(n) => Term::Jump(m(n)),

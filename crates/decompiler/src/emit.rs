@@ -4221,7 +4221,7 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
                 _ => "call",
             };
             // The built-in that copies memory reads as the copy printed after it.
-            let copy = expr::as_const(*addr) == Some(U256::from_u64(4));
+            let copy = expr::as_const(*addr) == Some(U256::from_u64(crate::interp::IDENTITY));
             let known = !copy && (input.is_some() || layout.is_some());
             let partial = !copy && !known && !n.payload_overrides.borrow().contains_key(in_off);
             let tail = expr::as_const(*in_len).map_or(0, |l| (l.low_u64() % 32) as u8);

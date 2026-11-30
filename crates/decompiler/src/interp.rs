@@ -262,6 +262,8 @@ fn code_size(seed: u64, a: U256) -> U256 {
 }
 
 const LAST_PRECOMPILE: u64 = 0x11;
+// Code before MCOPY copies memory by calling this built-in.
+pub(crate) const IDENTITY: u64 = 4;
 
 // The built-in contracts keep no state and run no code of anyone's. A call to one is
 // arithmetic, whatever opcode makes it.
@@ -854,7 +856,7 @@ impl<'a> Machine<'a> {
                 if self.host.intercept_calls {
                     return Ok(Some(Outcome::Call(idx)));
                 }
-                let (success, data) = if addr == U256::from_u64(4) {
+                let (success, data) = if addr == U256::from_u64(IDENTITY) {
                     (true, input)
                 } else {
                     self.host.call_result(idx)

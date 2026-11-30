@@ -1,7 +1,7 @@
 use crate::decompile::Contract;
 use crate::interp::{CreateRecord, Host, LogRecord, Machine, Outcome, Rng};
 use crate::opcode as op;
-use crate::{keccak, U256};
+use crate::{expr, keccak, U256};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 
@@ -15,9 +15,6 @@ const GAS_AT_START: u64 = 30_000_000;
 const GAS_STEP: u64 = 1_000;
 const THIS: u64 = 0xc0de_c0de;
 const ACTORS: [u64; 3] = [0xa11ce, 0xb0b0, 0xca401];
-const IDENTITY: u64 = 4;
-// The contracts the chain itself provides sit at the addresses up to this one.
-const LAST_BUILT_IN: u64 = 0x11;
 const ORIGIN: u64 = 0x0419;
 const SHOWN_CALLDATA: usize = 1024;
 const NOTED: usize = 64;
@@ -181,14 +178,8 @@ struct Ran {
 
 pub(crate) fn jump_targets(code: &[u8]) -> Vec<bool> {
     let mut targets = vec![false; code.len()];
-    let mut pc = 0;
-    while pc < code.len() {
-        let o = code[pc];
+    for (pc, o) in op::each(code) {
         targets[pc] = o == op::JUMPDEST;
-        pc += 1;
-        if (op::PUSH1..=op::PUSH32).contains(&o) {
-            pc += usize::from(o - op::PUSH1) + 1;
-        }
     }
     targets
 }
@@ -196,17 +187,8 @@ pub(crate) fn jump_targets(code: &[u8]) -> Vec<bool> {
 fn branches(code: &[u8]) -> usize {
     let info = crate::metadata::analyze(code);
     let end = info.metadata.map_or(code.len(), |m| m.offset);
-    let mut pc = 0;
-    let mut found = 0;
-    while pc < end.min(code.len()) {
-        let o = code[pc];
-        found += usize::from(o == op::JUMPI);
-        pc += 1;
-        if (op::PUSH1..=op::PUSH32).contains(&o) {
-            pc += usize::from(o - op::PUSH1) + 1;
-        }
-    }
-    2 * found
+    let code = &code[..end.min(code.len())];
+    2 * op::each(code).filter(|(_, o)| *o == op::JUMPI).count()
 }
 
 fn word(v: U256) -> Vec<u8> {
@@ -363,13 +345,13 @@ fn run(
                     // use one instruction. The copy is not something another account sees.
                     // A call goes to the low twenty bytes of the word it is given, whatever
                     // the code left above them.
-                    let to = call.addr & low_bits(160);
-                    let (success, data) = if to == U256::from_u64(IDENTITY) {
+                    let to = call.addr & expr::mask_bits(160);
+                    let (success, data) = if to == U256::from_u64(crate::interp::IDENTITY) {
                         (true, call.input)
                     } else {
                         // An account that holds no code answers nothing and never fails.
                         // The first few addresses hold none and answer all the same.
-                        let built_in = to <= U256::from_u64(LAST_BUILT_IN) && !to.is_zero();
+                        let built_in = crate::interp::built_in(to);
                         let asked = input.answers.get(&calls.len());
                         let said = match (host.extcodesize(to).is_zero() && !built_in, asked) {
                             (true, _) => (true, Vec::new()),
@@ -437,16 +419,8 @@ fn pick<T: Copy>(rng: &mut Rng, from: &[T]) -> T {
     from[below(rng, from.len() as u64) as usize]
 }
 
-fn low_bits(bits: u32) -> U256 {
-    if bits >= 256 {
-        U256::MAX
-    } else {
-        (U256::ONE << bits).wrapping_sub(U256::ONE)
-    }
-}
-
 fn number(rng: &mut Rng, bits: u32, signed: bool) -> U256 {
-    let mask = low_bits(bits);
+    let mask = expr::mask_bits(bits);
     let ether = U256::from_u64(1_000_000_000_000_000_000);
     let unsigned = match below(rng, 8) {
         0 => U256::ZERO,
@@ -460,7 +434,7 @@ fn number(rng: &mut Rng, bits: u32, signed: bool) -> U256 {
     if !signed {
         return unsigned;
     }
-    let positive = unsigned & low_bits(bits - 1);
+    let positive = unsigned & expr::mask_bits(bits - 1);
     match below(rng, 3) {
         0 => positive,
         1 => U256::ZERO.wrapping_sub(positive),
@@ -499,7 +473,7 @@ fn fits(ty: &str, v: U256) -> Option<bool> {
         return Some(U256::signextend(U256::from(bits / 8 - 1), v) == v);
     }
     let n = width(ty, "bytes").filter(|n| *n <= 32)?;
-    Some((v & low_bits(256 - 8 * n)).is_zero())
+    Some((v & expr::mask_bits(256 - 8 * n)).is_zero())
 }
 
 fn single(ty: &str, rng: &mut Rng, well_formed: &mut bool) -> U256 {
@@ -523,7 +497,7 @@ fn single(ty: &str, rng: &mut Rng, well_formed: &mut bool) -> U256 {
         return number(rng, bits, true);
     }
     match width(ty, "bytes").filter(|n| *n <= 32) {
-        Some(n) => rng.word() & !low_bits(256 - 8 * n),
+        Some(n) => rng.word() & !expr::mask_bits(256 - 8 * n),
         None => rng.value(),
     }
 }

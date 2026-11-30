@@ -248,7 +248,7 @@ pub fn slice(l: &Lifted, entry: usize) -> Lifted {
             .iter()
             .filter_map(|p| map.get(p).copied())
             .collect();
-        nd.term = remap(&nd.term, &map);
+        nd.term = crate::lift::remap_term(&nd.term, &map);
         nodes.push(nd);
     }
     let mut edge_assigns = HashMap::new();
@@ -269,23 +269,6 @@ pub fn slice(l: &Lifted, entry: usize) -> Lifted {
         entry_loads: l.entry_loads.clone(),
         mem_writes: l.mem_writes.clone(),
         frame: l.frame.clone(),
-    }
-}
-
-fn remap(t: &Term, map: &HashMap<usize, usize>) -> Term {
-    let m = |x: &usize| map[x];
-    match t {
-        Term::Jump(n) => Term::Jump(m(n)),
-        Term::Branch { cond, t, f } => Term::Branch {
-            cond: *cond,
-            t: t.as_ref().map(m),
-            f: m(f),
-        },
-        Term::Switch { target, cases } => Term::Switch {
-            target: *target,
-            cases: cases.iter().map(m).collect(),
-        },
-        other => other.clone(),
     }
 }
 

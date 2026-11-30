@@ -602,18 +602,9 @@ pub fn minimal_proxy_target(code: &[u8]) -> Option<String> {
         }
     }
     if code.len() < 120 {
-        let mut i = 0;
-        while i < code.len() {
-            let op = code[i];
-            if op == 0x73 && i + 21 <= code.len() && code[i + 21..].contains(&0xf4) {
-                return Some(hex::encode(&code[i + 1..i + 21]));
-            }
-            i += 1 + if (0x60..=0x7f).contains(&op) {
-                (op - 0x5f) as usize
-            } else {
-                0
-            };
-        }
+        let pushed = crate::opcode::each(code)
+            .find(|(i, op)| *op == 0x73 && i + 21 <= code.len() && code[i + 21..].contains(&0xf4));
+        return pushed.map(|(i, _)| hex::encode(&code[i + 1..i + 21]));
     }
     None
 }

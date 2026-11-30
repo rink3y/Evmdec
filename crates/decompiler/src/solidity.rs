@@ -2961,11 +2961,7 @@ fn placed(text: &str, declared: &str) -> String {
 }
 
 pub fn close_of(text: &str) -> Option<usize> {
-    let mut depth = 1i32;
-    text.char_indices().find_map(|(i, c)| {
-        depth += i32::from(c == '(') - i32::from(c == ')');
-        (depth == 0).then_some(i)
-    })
+    closing(text, '(', ')')
 }
 
 // A sum on an address in memory is the compiler's own, which it never tests.

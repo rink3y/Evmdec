@@ -1,7 +1,7 @@
 use crate::decompile::DiamondLookup;
 use crate::hex;
 use crate::u256::U256;
-use crate::{expr, keccak};
+use crate::{expr, forward, keccak};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -546,6 +546,14 @@ impl Client {
         hex::decode(&s)
     }
 
+    // Some contracts answer by who asks, so the question carries the account it is asked for.
+    pub fn eth_call_from(&self, from: &str, to: &str, data: &str) -> Result<Vec<u8>, String> {
+        let params = |block: &str| json!([{"from": from, "to": to, "data": data}, block]);
+        let key = format!("call {data} from {from}");
+        let s = self.state("eth_call", to, &key, params, |_| true)?;
+        hex::decode(&s)
+    }
+
     pub fn chain_id(&self) -> Result<u64, String> {
         let v = self.call("eth_chainId", json!([]))?;
         let s = v.as_str().ok_or("eth_chainId: result is not a string")?;
@@ -614,6 +622,45 @@ pub fn minimal_proxy_target(code: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+struct Live<'a> {
+    client: &'a Client,
+    address: &'a str,
+}
+
+impl forward::State for Live<'_> {
+    fn stored(&mut self, slot: U256) -> Option<U256> {
+        let read = self
+            .client
+            .get_storage(self.address, &slot.to_hex_padded(32));
+        read.ok()
+    }
+
+    fn code(&mut self, account: U256) -> Option<Vec<u8>> {
+        self.client.get_code(&addr_to_string(account)).ok()
+    }
+
+    fn answer(&mut self, to: U256, input: &[u8]) -> Option<Vec<u8>> {
+        let (to, input) = (addr_to_string(to), hex::encode(input));
+        self.client.eth_call_from(self.address, &to, &input).ok()
+    }
+}
+
+pub fn forwarded(client: &Client, address: &str, code: &[u8]) -> Option<ProxyInfo> {
+    let this = U256::from_hex_str(address)?;
+    let chain = chain_by_name(&client.chain).map(|c| c.id);
+    let chain = chain.or_else(|| client.chain_id().ok())?;
+    let found = forward::target(code, this, chain, &mut Live { client, address })?;
+    let kind = match found.named_by {
+        Some(by) => format!("proxy (implementation named by {})", addr_to_string(by)),
+        None => "proxy (implementation its fallback hands calls to)".into(),
+    };
+    Some(ProxyInfo {
+        kind,
+        implementation: addr_to_string(found.to),
+        admin: None,
+    })
 }
 
 pub fn resolve_proxy(

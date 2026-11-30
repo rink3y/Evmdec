@@ -1,4 +1,4 @@
-use crate::cfg::{AState, Program, UNode, Unit};
+use crate::cfg::{Program, Unit};
 use crate::expr::{self, ExprId, Node};
 use crate::interp::{Host, Machine, Outcome, Rng};
 use crate::keccak;
@@ -440,24 +440,7 @@ pub fn verify(code: &[u8], opts: &VerifyOptions) -> VerifyStats {
         stats.blocks += 1;
         let n_ins = b.last - b.first + 1;
         stats.instructions_total += n_ins;
-        let unit = Unit {
-            entry_block: b.id,
-            nodes: vec![UNode {
-                id: 0,
-                block: b.id,
-                entry: AState::new(),
-                succs: vec![],
-                preds: vec![],
-                call: None,
-                returns_via: None,
-                unresolved: true,
-                infeasible: false,
-                computed_cut: false,
-            }],
-            entry: 0,
-            budget_exhausted: false,
-            exits: Vec::new(),
-        };
+        let unit = Unit::of_block(b.id);
         let lifted = lifter.lift(&unit, None);
         let ln = &lifted.nodes[0];
         let need = required_depth(&prog, b.id).max(lifted.n_args);

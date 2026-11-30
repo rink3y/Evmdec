@@ -595,7 +595,6 @@ pub fn decompile(code: &[u8], opts: &Options) -> Contract {
             kind: CodeKind::Runtime,
             runtime: info.constructor.clone(),
             constructor: vec![],
-            constructor_args: vec![],
             runtime_offset: 0,
             runtime_len: info.constructor.len(),
             constructor_args_len: 0,

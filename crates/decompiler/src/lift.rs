@@ -2130,11 +2130,6 @@ fn site_seq(pc: usize, copy: u32) -> u32 {
     (pc as u32) << COPY_BITS | copy.min((1 << COPY_BITS) - 1)
 }
 
-// The same call seen in two copies of its block is still one place in the code.
-pub fn call_site(seq: u32) -> u32 {
-    seq >> COPY_BITS
-}
-
 fn copy_ordinals(unit: &Unit) -> Vec<u32> {
     let mut seen: HashMap<usize, u32> = HashMap::new();
     unit.nodes
@@ -4928,26 +4923,6 @@ pub fn jump_candidates(e: ExprId, jumpdests: &HashSet<usize>, code_len: usize) -
     v
 }
 
-// Kept as a loop. One call per node ran out of stack on a long chain of blocks.
-pub fn reverse_postorder(l: &Lifted) -> Vec<usize> {
-    let mut order = Vec::new();
-    let mut seen = HashSet::from([l.entry]);
-    let mut stack: Vec<(usize, usize)> = vec![(l.entry, 0)];
-    while let Some((x, next)) = stack.last().copied() {
-        let Some(s) = l.nodes[x].succs.get(next).copied() else {
-            order.push(x);
-            stack.pop();
-            continue;
-        };
-        stack.last_mut().expect("just read").1 += 1;
-        if seen.insert(s) {
-            stack.push((s, 0));
-        }
-    }
-    order.reverse();
-    order
-}
-
 pub fn reachable(l: &Lifted) -> HashSet<usize> {
     let mut seen = HashSet::new();
     let mut stack = vec![l.entry];
@@ -5022,7 +4997,7 @@ mod tests {
         let sites: Vec<u32> = stmts
             .iter()
             .filter_map(|s| match s {
-                Stmt::Call { seq, .. } => Some(call_site(*seq)),
+                Stmt::Call { seq, .. } => Some(*seq >> COPY_BITS),
                 _ => None,
             })
             .collect();

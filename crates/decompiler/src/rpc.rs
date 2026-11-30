@@ -533,12 +533,6 @@ impl Client {
         U256::from_hex_str(&s).ok_or_else(|| format!("bad storage value {}", s))
     }
 
-    pub fn get_balance(&self, address: &str) -> Result<U256, String> {
-        let params = |block: &str| json!([address, block]);
-        let s = self.state("eth_getBalance", address, "balance", params, |_| true)?;
-        U256::from_hex_str(&s).ok_or_else(|| format!("bad balance {}", s))
-    }
-
     pub fn eth_call(&self, to: &str, data: &str) -> Result<Vec<u8>, String> {
         let params = |block: &str| json!([{"to": to, "data": data}, block]);
         let key = format!("call {data}");

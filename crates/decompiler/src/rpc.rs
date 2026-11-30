@@ -250,6 +250,9 @@ pub struct Client {
     // and asking the others first costs a refusal from each on every read.
     first: Cell<usize>,
     kept: Option<Kept>,
+    // What the newest block was asked, and what was said. A contract is read a second
+    // time once its names are learned, and that reading asks the same things.
+    asked: RefCell<HashMap<String, Result<String, String>>>,
 }
 
 /* What was read at a fixed block, one file for each account, one line for each answer.
@@ -338,6 +341,7 @@ impl Client {
             block: None,
             first: Cell::new(0),
             kept: None,
+            asked: RefCell::default(),
         };
         // Which chain these nodes serve was checked by the run that filled the cache.
         let checked = cache_dir().map(|dir| Kept {
@@ -414,10 +418,18 @@ impl Client {
             let s = v.as_str().map(str::to_string);
             s.ok_or_else(|| format!("{method}: result is not a string"))
         };
-        let Some(block) = self.block else {
-            return text(self.call_where(method, params("latest"), conclusive)?);
-        };
         let account = account.to_ascii_lowercase();
+        let Some(block) = self.block else {
+            let at = format!("{method} {account} {key}");
+            if let Some(known) = self.asked.borrow().get(&at) {
+                self.spend_a_call()?;
+                return known.clone();
+            }
+            let read = self.call_where(method, params("latest"), conclusive);
+            let read = read.and_then(text);
+            self.asked.borrow_mut().insert(at, read.clone());
+            return read;
+        };
         let kept = self.kept.as_ref();
         if let Some(known) = kept.and_then(|k| k.recall(&account, key)) {
             self.spend_a_call()?;

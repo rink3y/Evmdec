@@ -151,6 +151,16 @@ fn interpreter_matches_known_semantics() {
 }
 
 #[test]
+fn an_account_that_names_a_contract_to_run_is_linked_to_it() {
+    let code = evmdec::hex::decode("ef01000000fb7702036ff9f76044a501ac1aa74cbab16b").unwrap();
+    assert_eq!(
+        evmdec::rpc::delegation_target(&code).as_deref(),
+        Some("0x0000fb7702036ff9f76044a501ac1aa74cbab16b")
+    );
+    assert_eq!(evmdec::rpc::delegation_target(&code[..22]), None);
+}
+
+#[test]
 fn creation_code_is_split_and_minimal_proxy_detected() {
     let hex = "363d3d373d3d3d363d73bebebebebebebebebebebebebebebebebebebebe5af43d82803e903d91602b57fd5bf3";
     let code = evmdec::hex::decode(hex).unwrap();

@@ -578,6 +578,15 @@ pub struct ProxyInfo {
     pub admin: Option<String>,
 }
 
+// An account with a key can name a contract to run in its place. Its code is then this
+// mark and the address, and no instruction at all.
+pub fn delegation_target(code: &[u8]) -> Option<String> {
+    match code {
+        [0xef, 0x01, 0x00, account @ ..] if account.len() == 20 => Some(hex::encode(account)),
+        _ => None,
+    }
+}
+
 pub fn minimal_proxy_target(code: &[u8]) -> Option<String> {
     let pats: [&[u8]; 2] = [
         &[0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73],
@@ -614,6 +623,13 @@ pub fn resolve_proxy(
     delegatecall_slots: &[U256],
     const_targets: &[U256],
 ) -> Result<Option<ProxyInfo>, String> {
+    if let Some(account) = delegation_target(code) {
+        return Ok(Some(ProxyInfo {
+            kind: "EIP-7702 delegation".into(),
+            implementation: account,
+            admin: None,
+        }));
+    }
     if let Some(t) = minimal_proxy_target(code) {
         return Ok(Some(ProxyInfo {
             kind: "EIP-1167 minimal proxy".into(),

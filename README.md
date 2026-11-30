@@ -159,7 +159,7 @@ target is fetched once however many contracts call it, the same code at two addr
 decompiled once, and every contract says how it was reached (which contract calls it, through
 a fixed address, a library call or which storage slot, and how many calls away it is).
 
-How far it goes: 2 call edges from the contract asked for by default (`--depth`, at most 3;
+How far it goes: 5 call edges from the contract asked for by default (`--depth`, at most 5;
 `depth` in the server's request), at most 8 targets fetched from one contract, at most 40 code
 units per request across parts and dependencies, 20 seconds to decompile one dependency and
 120 seconds for the whole walk. Whatever was seen and not fetched is listed with its reason
@@ -588,7 +588,7 @@ cargo build --release
 ./target/release/evmdec decompile 0xdAC17F958D2ee523a2206206994597C13D831ec7
 ./target/release/evmdec decompile 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48 --chain mainnet
 ./target/release/evmdec decompile 0x... --chain arbitrum --rpc https://my.node/
-./target/release/evmdec decompile 0x... --depth 3
+./target/release/evmdec decompile 0x... --depth 1
 
 solc --bin MyContract.sol | tail -1 > my.hex
 ./target/release/evmdec decompile my.hex
@@ -662,7 +662,7 @@ written. The command line prints the same text.
 
 ```
 POST /v1/decompile       {"address": "0x...", "chainid": 1}  or  {"bytecode": "0x..."}
-                         optional: "depth": 0..3, "no_follow_proxy": true, "full": true
+                         optional: "depth": 0..5, "no_follow_proxy": true, "full": true
 GET  /v1/address/{chainid}/{address}
 GET  /v1/chains          every chain with its name and id
 GET  /v1                 the API described as JSON, for a program to read
@@ -716,7 +716,7 @@ can be called from outside. `not_fetched` lists what was seen and not fetched, w
 reason. `checked` is always `false`: the source is not compiled or run before it is sent.
 For USDC this answer is 77 kB. `"full": true` gives everything the decompiler has instead,
 with the disassembly and every function's details, which is 636 kB for the same contract.
-`depth` is the number of call edges to follow (default 2, at most 3, 0 for none).
+`depth` is the number of call edges to follow (default 5, at most 5, 0 for none).
 
 Everyone who calls `/v1/decompile` or `/v1/address` draws on one shared pool of 5,000
 requests a day, which is full again at 00:00 UTC. Every answer says where the pool stands

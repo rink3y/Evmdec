@@ -18,13 +18,15 @@ pub struct Policy {
     pub walk_time: Duration,
 }
 
+pub const MAX_DEPTH: usize = 5;
+
 impl Default for Policy {
     fn default() -> Self {
         Policy {
             follow: true,
             max_linked: 8,
             max_total: 40,
-            depth: 2,
+            depth: MAX_DEPTH,
             root_time: Duration::from_secs(120),
             contract_time: Duration::from_secs(20),
             walk_time: Duration::from_secs(120),

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use evmdec::decompile::{Contract, Options};
-use evmdec::fetch::{CodeCache, Policy};
+use evmdec::fetch::{CodeCache, Policy, MAX_DEPTH};
 use evmdec::rpc::Client;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -34,8 +34,8 @@ struct Asked {
     no_follow_proxy: bool,
     #[arg(
         long,
-        default_value_t = 2,
-        help = "Call edges to follow from the contract: 1 fetches what it calls, 2 also what those contracts call. At most 3; 0 fetches no dependency"
+        default_value_t = MAX_DEPTH,
+        help = "Call edges to follow from the contract: 1 fetches what it calls, 2 also what those contracts call. At most 5; 0 fetches no dependency"
     )]
     depth: usize,
     #[arg(
@@ -264,7 +264,7 @@ fn decompiled(asked: Asked, shown: &Shown) -> Result<()> {
             &chain,
             Policy {
                 follow: !no_follow_proxy,
-                depth: depth.min(3),
+                depth: depth.min(MAX_DEPTH),
                 ..Policy::default()
             },
             &mut opts,

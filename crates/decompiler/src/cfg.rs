@@ -650,23 +650,10 @@ pub fn exec_block(prog: &Program, b: &Block, state: &AState, counted: bool) -> B
                     }
                 }
             }
-            op::CALLDATACOPY | op::RETURNDATACOPY | op::MCOPY => {
-                let dest = st.pop();
-                let _src = st.pop();
-                let len = st.pop();
-                match (to_usize(dest), to_usize(len)) {
-                    (Some(d), Some(l)) => {
-                        st.mem.clear(d, l);
-                        mem_written.push((d - d % 32) as u32);
-                    }
-                    _ => {
-                        st.mem.overwritten(&prog.jumpdests);
-                        mem_clobbered = true;
-                    }
+            op::CALLDATACOPY | op::RETURNDATACOPY | op::MCOPY | op::EXTCODECOPY => {
+                if o == op::EXTCODECOPY {
+                    st.pop();
                 }
-            }
-            op::EXTCODECOPY => {
-                let _addr = st.pop();
                 let dest = st.pop();
                 let _src = st.pop();
                 let len = st.pop();
@@ -1321,6 +1308,30 @@ pub struct Unit {
     pub entry: usize,
     pub budget_exhausted: bool,
     pub exits: Vec<Exit>,
+}
+
+impl Unit {
+    // One block alone, with nothing known of where it goes.
+    pub fn of_block(block: usize) -> Unit {
+        Unit {
+            entry_block: block,
+            nodes: vec![UNode {
+                id: 0,
+                block,
+                entry: AState::new(),
+                succs: vec![],
+                preds: vec![],
+                call: None,
+                returns_via: None,
+                unresolved: true,
+                infeasible: false,
+                computed_cut: false,
+            }],
+            entry: 0,
+            budget_exhausted: false,
+            exits: Vec::new(),
+        }
+    }
 }
 
 impl<'a> Analysis<'a> {

@@ -595,7 +595,6 @@ pub fn decompile(code: &[u8], opts: &Options) -> Contract {
             kind: CodeKind::Runtime,
             runtime: info.constructor.clone(),
             constructor: vec![],
-            constructor_args: vec![],
             runtime_offset: 0,
             runtime_len: info.constructor.len(),
             constructor_args_len: 0,
@@ -691,24 +690,7 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
             if computed.contains_key(&b.id) {
                 continue;
             }
-            let unit = cfg::Unit {
-                entry_block: b.id,
-                nodes: vec![cfg::UNode {
-                    id: 0,
-                    block: b.id,
-                    entry: cfg::AState::new(),
-                    succs: vec![],
-                    preds: vec![],
-                    call: None,
-                    returns_via: None,
-                    unresolved: true,
-                    infeasible: false,
-                    computed_cut: false,
-                }],
-                entry: 0,
-                budget_exhausted: false,
-                exits: Vec::new(),
-            };
+            let unit = cfg::Unit::of_block(b.id);
             let l = oracle.lift(&unit, None);
             let target = match &l.nodes[0].term {
                 Term::Unresolved(t) => *t,

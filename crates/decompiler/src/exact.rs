@@ -273,19 +273,8 @@ fn tree(
 }
 
 fn destinations(code: &[u8], end: usize) -> Vec<usize> {
-    let mut found = vec![0];
-    let mut pc = 0;
-    while pc < end {
-        let o = code[pc];
-        if o == op::JUMPDEST && pc != 0 {
-            found.push(pc);
-        }
-        pc += 1;
-        if (op::PUSH1..=op::PUSH32).contains(&o) {
-            pc += usize::from(o - op::PUSH1) + 1;
-        }
-    }
-    found
+    let marks = op::each(&code[..end]).filter(|(pc, o)| *o == op::JUMPDEST && *pc != 0);
+    std::iter::once(0).chain(marks.map(|(pc, _)| pc)).collect()
 }
 
 const PLACES: &str = "            function m(x) -> y {

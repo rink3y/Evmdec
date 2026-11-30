@@ -242,6 +242,19 @@ const LOG_NAMES: [&str; 5] = ["LOG0", "LOG1", "LOG2", "LOG3", "LOG4"];
 pub fn is_push(op: u8) -> bool {
     (0x5f..=0x7f).contains(&op)
 }
+
+// Each instruction with its place. The bytes a push carries are data and are stepped over.
+pub fn each(code: &[u8]) -> impl Iterator<Item = (usize, u8)> + '_ {
+    let mut next = 0;
+    std::iter::from_fn(move || {
+        let (at, op) = (next, *code.get(next)?);
+        next += 1 + match is_push(op) {
+            true => usize::from(op - PUSH0),
+            false => 0,
+        };
+        Some((at, op))
+    })
+}
 pub fn is_dup(op: u8) -> bool {
     (0x80..=0x8f).contains(&op)
 }

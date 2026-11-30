@@ -1959,18 +1959,6 @@ pub fn summarize(l: &Lifted) -> Option<CalleeSummary> {
             }
             Term::InternalReturn(vals) => {
                 sum.returns = vals.clone();
-                let simple = |e: &ExprId| {
-                    expr::size(*e) <= 64
-                        && !expr::contains(*e, &|x| {
-                            matches!(
-                                x,
-                                Node::Var(_)
-                                    | Node::IntRet(..)
-                                    | Node::CallResult(_)
-                                    | Node::Unknown(_)
-                            )
-                        })
-                };
                 let ok = sum
                     .returns
                     .iter()
@@ -2028,18 +2016,6 @@ pub fn summarize(l: &Lifted) -> Option<CalleeSummary> {
                                 sum.maybe_mstores.extend(ot);
                                 sum.maybe_mstores.extend(of);
                                 sum.returns = vals;
-                                let simple = |e: &ExprId| {
-                                    expr::size(*e) <= 64
-                                        && !expr::contains(*e, &|x| {
-                                            matches!(
-                                                x,
-                                                Node::Var(_)
-                                                    | Node::IntRet(..)
-                                                    | Node::CallResult(_)
-                                                    | Node::Unknown(_)
-                                            )
-                                        })
-                                };
                                 let ok = sum
                                     .returns
                                     .iter()
@@ -2130,9 +2106,15 @@ fn site_seq(pc: usize, copy: u32) -> u32 {
     (pc as u32) << COPY_BITS | copy.min((1 << COPY_BITS) - 1)
 }
 
-// The same call seen in two copies of its block is still one place in the code.
-pub fn call_site(seq: u32) -> u32 {
-    seq >> COPY_BITS
+// A value a caller can be handed as it is: small, and made of nothing only this run knows.
+fn simple(e: &ExprId) -> bool {
+    let local = |x: &Node| {
+        matches!(
+            x,
+            Node::Var(_) | Node::IntRet(..) | Node::CallResult(_) | Node::Unknown(_)
+        )
+    };
+    expr::size(*e) <= 64 && !expr::contains(*e, &local)
 }
 
 fn copy_ordinals(unit: &Unit) -> Vec<u32> {
@@ -2171,9 +2153,9 @@ struct Entry {
 }
 
 impl<'a> Lifter<'a> {
-    pub fn lift(&self, unit: &Unit, initial: Option<(Vec<ExprId>, bool)>) -> Lifted {
+    fn started(&self, initial: Option<(Vec<ExprId>, bool)>) -> State {
         let (init_stack, fresh) = initial.unwrap_or((Vec::new(), self.root));
-        let state = State {
+        State {
             stack: init_stack,
             args_used: 0,
             mem: Mem::new(fresh, self.free_pointer),
@@ -2182,22 +2164,15 @@ impl<'a> Lifter<'a> {
             sgen: 0,
             called: !fresh,
             returned: 0,
-        };
-        self.lift_from(unit, state)
+        }
+    }
+
+    pub fn lift(&self, unit: &Unit, initial: Option<(Vec<ExprId>, bool)>) -> Lifted {
+        self.lift_from(unit, self.started(initial))
     }
 
     pub fn lift_summarizing(&self, unit: &Unit, initial: Option<(Vec<ExprId>, bool)>) -> Lifted {
-        let l = self.lift(unit, initial.clone());
-        let loops = crate::idiom::copy_loops(&l);
-        if loops.is_empty() || self.oracle {
-            return l;
-        }
-        for cl in loops {
-            self.copy_loops
-                .borrow_mut()
-                .insert((unit.entry_block, cl.entry), cl);
-        }
-        self.lift(unit, initial)
+        self.lift_from_summarizing(unit, self.started(initial))
     }
 
     pub fn lift_from_summarizing(&self, unit: &Unit, init: State) -> Lifted {
@@ -3261,7 +3236,8 @@ impl<'a> Lifter<'a> {
                     let il = expr::as_const(in_len)
                         .and_then(|v| v.as_usize())
                         .map(|v| v as u64);
-                    let identity = expr::as_const(addr) == Some(U256::from_u64(4))
+                    let identity = expr::as_const(addr)
+                        == Some(U256::from_u64(crate::interp::IDENTITY))
                         && (o == op::STATICCALL || o == op::CALL);
                     let fits = matches!((ol, il), (Some(o), Some(i)) if 0 < o && o <= i);
                     let copies = identity && (fits || (ol.is_none() && out_len == in_len));
@@ -3852,7 +3828,7 @@ fn term_succs(t: &Term) -> Vec<usize> {
     }
 }
 
-fn remap_term(t: &Term, map: &HashMap<usize, usize>) -> Term {
+pub(crate) fn remap_term(t: &Term, map: &HashMap<usize, usize>) -> Term {
     let m = |x: &usize| map.get(x).copied().unwrap_or(*x);
     match t {
         Term::Jump(n) => Term::Jump(m(n)),
@@ -4928,26 +4904,6 @@ pub fn jump_candidates(e: ExprId, jumpdests: &HashSet<usize>, code_len: usize) -
     v
 }
 
-// Kept as a loop. One call per node ran out of stack on a long chain of blocks.
-pub fn reverse_postorder(l: &Lifted) -> Vec<usize> {
-    let mut order = Vec::new();
-    let mut seen = HashSet::from([l.entry]);
-    let mut stack: Vec<(usize, usize)> = vec![(l.entry, 0)];
-    while let Some((x, next)) = stack.last().copied() {
-        let Some(s) = l.nodes[x].succs.get(next).copied() else {
-            order.push(x);
-            stack.pop();
-            continue;
-        };
-        stack.last_mut().expect("just read").1 += 1;
-        if seen.insert(s) {
-            stack.push((s, 0));
-        }
-    }
-    order.reverse();
-    order
-}
-
 pub fn reachable(l: &Lifted) -> HashSet<usize> {
     let mut seen = HashSet::new();
     let mut stack = vec![l.entry];
@@ -5022,7 +4978,7 @@ mod tests {
         let sites: Vec<u32> = stmts
             .iter()
             .filter_map(|s| match s {
-                Stmt::Call { seq, .. } => Some(call_site(*seq)),
+                Stmt::Call { seq, .. } => Some(*seq >> COPY_BITS),
                 _ => None,
             })
             .collect();

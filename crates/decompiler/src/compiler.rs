@@ -79,14 +79,6 @@ impl Profile {
         }
     }
 
-    pub fn is_below(&self, v: Version) -> bool {
-        match (self.version, self.below) {
-            (Some(x), _) => x < v,
-            (None, Some(hi)) => hi <= v,
-            (None, None) => false,
-        }
-    }
-
     pub fn bounds(&self) -> Option<String> {
         if self.version.is_some() {
             return None;
@@ -429,7 +421,6 @@ mod tests {
         .expect("hex");
         let p = profile(&code, None);
         assert_eq!(p.kind, Kind::Solc);
-        assert!(p.is_below(Version::new(0, 4, 22)), "{:?}", p);
         assert!(!p.checked_arithmetic);
         assert_eq!(p.free_memory_pointer, Some(0x60));
         assert_eq!(p.bounds().as_deref(), Some("< 0.4.22"));

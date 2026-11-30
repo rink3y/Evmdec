@@ -155,6 +155,7 @@ fn error(status: StatusCode, msg: impl Into<String>) -> axum::response::Response
 enum Source<'a> {
     Bytecode(&'a [u8]),
     Address {
+        client: Box<Client>,
         address: &'a str,
         chain: &'a str,
         policy: Policy,
@@ -166,13 +167,11 @@ impl Source<'_> {
         match self {
             Source::Bytecode(code) => Ok(evmdec::decompile::decompile(code, opts)),
             Source::Address {
+                client,
                 address,
                 chain,
                 policy,
-            } => {
-                let client = Client::new(None, chain)?;
-                evmdec::fetch::fetch(&client, address, chain, opts, *policy, cache, &mut |_| {})
-            }
+            } => evmdec::fetch::fetch(client, address, chain, opts, *policy, cache, &mut |_| {}),
         }
     }
 }
@@ -315,6 +314,8 @@ async fn answer(st: &AppState, asked: Asked) -> Result<Bytes, Refused> {
                 let source = match &input {
                     Input::Code(code) => Source::Bytecode(code),
                     Input::Address(address) => Source::Address {
+                        // One client for both readings, so the second asks no node again.
+                        client: Box::new(Client::new(None, &chain)?),
                         address,
                         chain: &chain,
                         policy: Policy {

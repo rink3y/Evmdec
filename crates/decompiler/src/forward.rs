@@ -80,7 +80,7 @@ pub fn target(code: &[u8], address: U256, chain: u64, state: &mut dyn State) -> 
                 }
                 let said = match crate::interp::built_in(to) {
                     // The identity contract is how old code copies memory.
-                    true if to == U256::from_u64(4) => Some(call.input),
+                    true if to == U256::from_u64(crate::interp::IDENTITY) => Some(call.input),
                     true => return None,
                     false => {
                         asked += 1;
@@ -102,17 +102,7 @@ pub fn target(code: &[u8], address: U256, chain: u64, state: &mut dyn State) -> 
 
 // Code with no such instruction hands nothing on, and is not worth a question to a node.
 fn delegates(code: &[u8]) -> bool {
-    let mut at = 0;
-    while at < code.len() {
-        if code[at] == op::DELEGATECALL {
-            return true;
-        }
-        at += 1 + match op::is_push(code[at]) {
-            true => usize::from(code[at] - op::PUSH0),
-            false => 0,
-        };
-    }
-    false
+    op::each(code).any(|(_, o)| o == op::DELEGATECALL)
 }
 
 #[cfg(test)]

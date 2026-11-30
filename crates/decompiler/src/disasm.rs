@@ -67,20 +67,8 @@ pub fn decode_at(code: &[u8], pc: usize) -> Instruction {
 }
 
 pub fn jumpdests(code: &[u8]) -> Vec<usize> {
-    let mut v = Vec::new();
-    let mut pc = 0;
-    while pc < code.len() {
-        let op = code[pc];
-        if op == opcode::JUMPDEST {
-            v.push(pc);
-        }
-        pc += 1 + if opcode::is_push(op) {
-            (op - 0x5f) as usize
-        } else {
-            0
-        };
-    }
-    v
+    let marks = opcode::each(code).filter(|(_, op)| *op == opcode::JUMPDEST);
+    marks.map(|(pc, _)| pc).collect()
 }
 
 pub fn format_instruction(i: &Instruction) -> String {

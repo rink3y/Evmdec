@@ -2247,7 +2247,7 @@ fn available_at(
             .min();
         let passes_on = frontier
             .iter()
-            .any(|(u, _)| *u != x && from_d.contains(u) && reaches_within(l, x, *u, &from_d));
+            .any(|(u, _)| *u != x && from_d.contains(u) && reaches_within(l, x, *u, Some(&from_d)));
         let limit = match (use_pos, passes_on) {
             (Some(Pos::Stmt(i)), false) => i,
             _ => l.nodes[x].stmts.len(),
@@ -2263,28 +2263,18 @@ fn available_at(
 }
 
 fn reaches(l: &Lifted, a: usize, b: usize) -> bool {
-    let mut seen = HashSet::new();
-    let mut stack: Vec<usize> = l.nodes[a].succs.clone();
-    while let Some(x) = stack.pop() {
-        if x == b {
-            return true;
-        }
-        if !seen.insert(x) || seen.len() > 5000 {
-            continue;
-        }
-        stack.extend(l.nodes[x].succs.iter().copied());
-    }
-    false
+    reaches_within(l, a, b, None)
 }
 
-fn reaches_within(l: &Lifted, a: usize, b: usize, within: &HashSet<usize>) -> bool {
+fn reaches_within(l: &Lifted, a: usize, b: usize, within: Option<&HashSet<usize>>) -> bool {
     let mut seen = HashSet::new();
     let mut stack: Vec<usize> = l.nodes[a].succs.clone();
     while let Some(x) = stack.pop() {
         if x == b {
             return true;
         }
-        if !within.contains(&x) || !seen.insert(x) || seen.len() > 5000 {
+        let outside = within.is_some_and(|w| !w.contains(&x));
+        if outside || !seen.insert(x) || seen.len() > 5000 {
             continue;
         }
         stack.extend(l.nodes[x].succs.iter().copied());
@@ -3449,7 +3439,7 @@ impl<'a> Printer<'a> {
             return None;
         };
         let area = reach(*out_off, *out_len);
-        let copy = expr::as_const(*addr) == Some(U256::from_u64(4));
+        let copy = expr::as_const(*addr) == Some(U256::from_u64(crate::interp::IDENTITY));
         if copy || area.2 <= area.1 {
             return None;
         }

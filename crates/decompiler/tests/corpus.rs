@@ -1,5 +1,10 @@
 use std::path::PathBuf;
 
+fn fixture(path: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);
+    evmdec::hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap()
+}
+
 fn corpus() -> Vec<(String, Vec<u8>)> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/mainnet");
     let mut out = Vec::new();
@@ -239,8 +244,7 @@ fn short_circuit_and_is_not_inverted() {
 
 #[test]
 fn solc8_reverts_checked_arithmetic_and_loops_read_as_source() {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vuln/bob_pool.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(p).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/vuln/bob_pool.hex");
     let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
     let src = &c.source;
     for s in [
@@ -334,9 +338,7 @@ fn solc8_reverts_checked_arithmetic_and_loops_read_as_source() {
 
 #[test]
 fn old_multiowned_wallet_reads_as_source() {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../testdata/regress/parity_wallet_v1.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(p).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/regress/parity_wallet_v1.hex");
     let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
     let src = &c.source;
     for s in [
@@ -429,9 +431,7 @@ fn old_multiowned_wallet_reads_as_source() {
 
 #[test]
 fn balancer_bpool_reads_as_source() {
-    let p =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/regress/balancer_bpool.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(p).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/regress/balancer_bpool.hex");
     let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
     let src = &c.source;
     for s in [
@@ -462,8 +462,7 @@ fn balancer_bpool_reads_as_source() {
 
 #[test]
 fn tribe_reads_as_source() {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/regress/tribe.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(p).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/regress/tribe.hex");
     let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
     let src = &c.source;
     for s in [
@@ -486,8 +485,7 @@ fn tribe_reads_as_source() {
 
 #[test]
 fn lobby_calls_into_its_own_deployment() {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/regress/lobby.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(p).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/regress/lobby.hex");
     let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
     let src = &c.source;
     assert!(src.contains("deployed_2 = create("), "{src}");
@@ -756,9 +754,7 @@ fn defaults_give_way_to_names_the_code_implies() {
 
 #[test]
 fn allocations_in_inlined_helpers_are_separate_blocks() {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vuln/fence_usdc_pool.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/vuln/fence_usdc_pool.hex");
     let src = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
     for line in [
         "ptr1 = _free(); _take(ptr1 + 288);",
@@ -802,8 +798,7 @@ fn payloads_and_literals_read_as_values() {
 #[test]
 fn struct_elements_are_declared_and_read_by_member() {
     let source = |path: &str| {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);
-        let code = evmdec::hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+        let code = fixture(path);
         evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default())
     };
     let wallet = source("../../testdata/regress/parity_wallet_v1.hex");
@@ -870,9 +865,7 @@ fn struct_elements_are_declared_and_read_by_member() {
 
 #[test]
 fn vyper_fixed_addresses_read_as_locals() {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vuln/curve_peth_impl.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/vuln/curve_peth_impl.hex");
     let src = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
     for line in [
         "while (true) {\n                require(loc_280 < 2);",
@@ -934,8 +927,7 @@ fn types_join_evidence_across_keys_fields_and_layouts() {
 #[test]
 fn a_loop_that_pushes_by_count_ends_once() {
     let read = |path: &str| {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);
-        let code = evmdec::hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+        let code = fixture(path);
         evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default())
     };
     let pool = read("../../testdata/mainnet/curve_3pool_vyper.hex");
@@ -982,9 +974,7 @@ A write there is a write to that value. For a file that is built the same functi
 kept with its memory as raw memory, moved up past the words a compiler keeps. */
 #[test]
 fn vyper_memory_is_shown_as_values_and_kept_as_memory() {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/source/StableSwapNG.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/source/StableSwapNG.hex");
     let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
     let approve = c.functions.iter().find(|f| f.name == "approve").unwrap();
     assert!(
@@ -1010,9 +1000,7 @@ the argument after it lies further on, and an event declared with such a list lo
 elements one after another. Both are read as the lists they are. */
 #[test]
 fn a_fixed_list_is_read_as_a_list_in_arguments_and_events() {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vuln/curve_peth_impl.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/vuln/curve_peth_impl.hex");
     let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
     let two = |f: &&evmdec::decompile::Function| f.name == "add_liquidity" && f.params.len() == 2;
     let text = &c.functions.iter().find(two).unwrap().code;
@@ -1028,8 +1016,7 @@ own code runs. The copy of each one after the first is bound to the argument, as
 copy of the first is. */
 #[test]
 fn a_later_bytes_argument_is_the_copy_the_compiler_makes() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vuln/poly_eccm.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/vuln/poly_eccm.hex");
     let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
     let draft = evmdec::solidity::draft(&c, "Contract");
     assert!(draft.contains("assembly { ptr2 := arg1 }"), "{draft}");
@@ -1042,8 +1029,7 @@ break has to be found. */
 #[test]
 fn a_statement_read_wrong_is_found_by_a_run() {
     use evmdec::lift::{Stmt, Term};
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/mainnet/weth9.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/mainnet/weth9.hex");
     let whole = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
     let right = evmdec::walk::walk(&whole, 4);
     assert!(right.off.is_empty() && right.values > 10_000, "{right:?}");
@@ -1091,8 +1077,7 @@ fn a_statement_read_wrong_is_found_by_a_run() {
 #[test]
 fn stores_nothing_reads_are_left_out() {
     let source = |path: &str| {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);
-        let code = evmdec::hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+        let code = fixture(path);
         evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source
     };
     let pool = source("../../testdata/vuln/curve_peth_impl.hex");
@@ -1127,8 +1112,7 @@ fn stores_nothing_reads_are_left_out() {
 #[test]
 fn what_a_helper_writes_and_what_was_read_before_it_stay_in_the_text() {
     let source = |path: &str| {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);
-        let code = evmdec::hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+        let code = fixture(path);
         evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source
     };
     let proxy = source("../../testdata/regress/swap_proxy.hex");
@@ -1149,9 +1133,7 @@ fn what_a_helper_writes_and_what_was_read_before_it_stay_in_the_text() {
 
 #[test]
 fn a_field_read_before_its_slot_is_written_keeps_the_old_value() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../testdata/regress/umbrella_batch_helper.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/regress/umbrella_batch_helper.hex");
     let helper = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
     assert!(
         helper.contains(
@@ -1165,8 +1147,7 @@ fn a_field_read_before_its_slot_is_written_keeps_the_old_value() {
 #[test]
 fn a_merged_value_is_assigned_on_every_way_in() {
     let source = |path: &str| {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);
-        let code = evmdec::hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+        let code = fixture(path);
         evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source
     };
     let helper = source("../../testdata/regress/umbrella_batch_helper.hex");
@@ -1187,9 +1168,7 @@ fn a_merged_value_is_assigned_on_every_way_in() {
 
 #[test]
 fn a_test_settled_on_one_way_in_is_still_made_after_a_join() {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/regress/layerzero_dvn.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/regress/layerzero_dvn.hex");
     let dvn = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
     let start = dvn.find("function func_0x176e(").expect("the batch call");
     let body = &dvn[start..start + dvn[start..].find("\n    }").unwrap()];
@@ -1205,9 +1184,7 @@ fn a_test_settled_on_one_way_in_is_still_made_after_a_join() {
 
 #[test]
 fn both_ways_into_a_join_keep_their_own_call_after_it() {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/regress/oneinch_v6.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/regress/oneinch_v6.hex");
     let router = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
     let start = router
         .find("function func_0x216b(")
@@ -1224,9 +1201,7 @@ fn both_ways_into_a_join_keep_their_own_call_after_it() {
 
 #[test]
 fn a_selector_compared_in_place_is_read_from_the_high_bytes() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../testdata/regress/transparent_proxy.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/regress/transparent_proxy.hex");
     let proxy = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
     assert!(
         proxy.contains("if (msg.sig != 0x4f1ef286 /* upgradeToAndCall(address,bytes) */) revert"),
@@ -1237,9 +1212,7 @@ fn a_selector_compared_in_place_is_read_from_the_high_bytes() {
 
 #[test]
 fn a_call_data_word_read_in_a_helper_is_not_named_like_its_parameters() {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/regress/oneinch_v6.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/regress/oneinch_v6.hex");
     let router = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
     let start = router
         .find("function func_0x216b(int256 arg0, int256 arg1)")
@@ -1254,9 +1227,7 @@ fn a_call_data_word_read_in_a_helper_is_not_named_like_its_parameters() {
 
 #[test]
 fn an_argument_is_bound_to_the_parameter_that_receives_it() {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/regress/oneinch_v6.hex");
-    let code = evmdec::hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+    let code = fixture("../../testdata/regress/oneinch_v6.hex");
     let router = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
     let start = router
         .find("function func_0x4e5e(")
@@ -1269,9 +1240,7 @@ fn an_argument_is_bound_to_the_parameter_that_receives_it() {
 }
 
 fn regress(name: &str) -> evmdec::decompile::Contract {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/regress");
-    let text = std::fs::read_to_string(path.join(name)).unwrap();
-    let code = evmdec::hex::decode(text.trim()).unwrap();
+    let code = fixture(&format!("../../testdata/regress/{name}"));
     evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default())
 }
 

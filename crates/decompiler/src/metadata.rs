@@ -22,14 +22,6 @@ pub struct Metadata {
 }
 
 impl Metadata {
-    pub fn ipfs_cid(&self) -> Option<String> {
-        let bytes = hex::decode(self.ipfs.as_deref()?).ok()?;
-        if bytes.len() != 34 || bytes[0] != 0x12 || bytes[1] != 0x20 {
-            return None;
-        }
-        Some(base58(&bytes))
-    }
-
     // solc put its version in the metadata from 0.5.9 and moved to bzzr1 in 0.5.11.
     // A bzzr0-only trailer pins the compiler below 0.5.9.
     pub fn implies_pre_0_5_9(&self) -> bool {
@@ -234,8 +226,6 @@ pub struct BytecodeInfo {
     pub runtime: Vec<u8>,
     #[serde(skip)]
     pub constructor: Vec<u8>,
-    #[serde(skip)]
-    pub constructor_args: Vec<u8>,
     pub runtime_offset: usize,
     pub runtime_len: usize,
     pub constructor_args_len: usize,
@@ -365,7 +355,6 @@ pub fn analyze(code: &[u8]) -> BytecodeInfo {
             constructor_args_len: args.len(),
             runtime,
             constructor,
-            constructor_args: args,
             metadata,
             constructor_metadata,
         };
@@ -377,31 +366,9 @@ pub fn analyze(code: &[u8]) -> BytecodeInfo {
         constructor_args_len: 0,
         runtime: code.to_vec(),
         constructor: Vec::new(),
-        constructor_args: Vec::new(),
         metadata: parse_metadata(code),
         constructor_metadata: None,
     }
-}
-
-fn base58(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    let mut digits: Vec<u8> = vec![0];
-    for &b in bytes {
-        let mut carry = b as u32;
-        for d in digits.iter_mut() {
-            carry += (*d as u32) << 8;
-            *d = (carry % 58) as u8;
-            carry /= 58;
-        }
-        while carry > 0 {
-            digits.push((carry % 58) as u8);
-            carry /= 58;
-        }
-    }
-    let zeros = bytes.iter().take_while(|&&b| b == 0).count();
-    let mut out: String = std::iter::repeat_n('1', zeros).collect();
-    out.extend(digits.iter().rev().map(|&d| ALPHABET[d as usize] as char));
-    out
 }
 
 #[cfg(test)]
@@ -420,21 +387,6 @@ mod tests {
         let md = parse_metadata(&code).expect("found before the two words");
         assert_eq!((md.compiler.as_str(), md.offset), ("vyper", 1));
     }
-    #[test]
-    fn ipfs_cid_renders_the_multihash_as_base58() {
-        let md = Metadata {
-            ipfs: Some(
-                "1220ac2f73a8a42fb656e037faafe3f9cd5da4f8716016daabc5646a90ab4183ca44".into(),
-            ),
-            ..Default::default()
-        };
-        assert_eq!(
-            md.ipfs_cid().as_deref(),
-            Some("QmZvnoMz7Fa2K3yc1J3yBH4DvE7z96jKVVFyiTvQWCNnCT")
-        );
-        assert_eq!(Metadata::default().ipfs_cid(), None);
-    }
-
     fn wrap(runtime: &[u8]) -> Vec<u8> {
         let mut v = vec![0x60, runtime.len() as u8, 0x60, 0x0c, 0x60, 0x00, 0x39];
         v.extend_from_slice(&[0x60, runtime.len() as u8, 0x60, 0x00, 0xf3]);

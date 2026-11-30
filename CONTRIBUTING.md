@@ -25,6 +25,11 @@ The program carries no list of signatures. A test run and the three scripts name
 at, so the numbers are the same on every machine and nothing is asked online. A test that
 needs a new name adds its signature to that file.
 
+A wider sample than `testdata` is fetched with `python3 corpus/harvest.py --out sample --ids
+corpus/sample_ids_multichain.txt` (or `sample_ids.txt` for mainnet only).
+`./corpus/run_sample.sh` prints one line for each contract in it, and the other scripts read it
+with `DIR=sample ./corpus/verify_all.sh` and `python3 corpus/bench.py --dir sample`.
+
 ## Style
 
 Google's Rust style guide, `rustfmt.toml` as committed. Named-field structs over tuples of more

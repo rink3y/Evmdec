@@ -6,7 +6,7 @@ use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use evmdec::decompile::{Contract, Options};
-use evmdec::fetch::{CodeCache, Policy};
+use evmdec::fetch::{CodeCache, Policy, MAX_DEPTH};
 use evmdec::rpc::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -270,7 +270,7 @@ fn asked(request: Result<Json<DecompileReq>, JsonRejection>) -> Result<Asked, Re
         full: req.full,
         chain,
         follow: !req.no_follow_proxy,
-        depth: req.depth.unwrap_or(Policy::default().depth).min(3),
+        depth: req.depth.unwrap_or(MAX_DEPTH).min(MAX_DEPTH),
     })
 }
 
@@ -559,7 +559,7 @@ const DESCRIBED: &str = r#"{
     "bytecode": "Hex of the code, with or without 0x, at most 1 MiB. Give this or address.",
     "address": "A contract address, 0x and 40 hex digits. Give this or bytecode.",
     "chainid": "Number of the chain the address is on, such as 1 or 56. Default 1.",
-    "depth": "How many calls away from the address other contracts are followed, 0 to 3. Default 2.",
+    "depth": "How many calls away from the address other contracts are followed, 0 to 5. Default 5.",
     "no_follow_proxy": "true to leave a proxy without its implementation. Default false.",
     "full": "true for every detail the decompiler has, with the disassembly. Default false."
   },

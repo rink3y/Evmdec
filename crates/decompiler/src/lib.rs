@@ -20,6 +20,7 @@ pub mod exact;
 pub mod expr;
 #[cfg(feature = "rpc")]
 pub mod fetch;
+pub mod forward;
 pub mod function;
 pub mod interp;
 pub mod lift;

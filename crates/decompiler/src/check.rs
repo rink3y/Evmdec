@@ -179,7 +179,7 @@ struct Ran {
     steps: usize,
 }
 
-fn jump_targets(code: &[u8]) -> Vec<bool> {
+pub(crate) fn jump_targets(code: &[u8]) -> Vec<bool> {
     let mut targets = vec![false; code.len()];
     let mut pc = 0;
     while pc < code.len() {

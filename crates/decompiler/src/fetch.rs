@@ -18,13 +18,15 @@ pub struct Policy {
     pub walk_time: Duration,
 }
 
+pub const MAX_DEPTH: usize = 5;
+
 impl Default for Policy {
     fn default() -> Self {
         Policy {
             follow: true,
             max_linked: 8,
             max_total: 40,
-            depth: 2,
+            depth: MAX_DEPTH,
             root_time: Duration::from_secs(120),
             contract_time: Duration::from_secs(20),
             walk_time: Duration::from_secs(120),
@@ -385,10 +387,13 @@ impl Fetcher<'_> {
             .filter_map(|s| U256::from_hex_str(s))
             .collect();
         let is_proxy = !slots.is_empty() || !targets.is_empty() || code.len() < 100;
-        if !is_proxy {
-            return c;
-        }
-        match rpc::resolve_proxy(self.client, address, code, &slots, &targets) {
+        let stated = match is_proxy {
+            true => rpc::resolve_proxy(self.client, address, code, &slots, &targets),
+            false => Ok(None),
+        };
+        // A proxy of no known kind still hands its calls to some account.
+        let found = stated.map(|p| p.or_else(|| rpc::forwarded(self.client, address, code)));
+        match found {
             Ok(Some(p)) => self.compose_proxy(c, p),
             Ok(None) => c,
             Err(e) => {

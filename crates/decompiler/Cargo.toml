@@ -3,7 +3,7 @@ name = "evmdec"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "From-scratch EVM bytecode decompiler and security analyzer"
+description = "From-scratch EVM bytecode decompiler"
 
 [dependencies]
 serde.workspace = true

@@ -131,7 +131,7 @@ The decompiler is `crates/decompiler`, the command-line tool `crates/cli` and th
 ```mermaid
 flowchart TD
     A[address] --> B{what is it?}
-    B -->|EIP-1967, beacon, ZeppelinOS,<br/>EIP-1167, storage slot| C[proxy shell + implementation]
+    B -->|EIP-1967, beacon, ZeppelinOS, EIP-1167,<br/>EIP-7702, storage slot, or where its<br/>fallback hands a call| C[proxy shell + implementation]
     B -->|EIP-2535 loupe or<br/>reference storage layout| D[diamond + facets]
     B -->|plain| E[single contract]
     C --> F[compose: one function list,<br/>one storage layout]
@@ -165,6 +165,15 @@ units per request across parts and dependencies, 20 seconds to decompile one dep
 120 seconds for the whole walk. Whatever was seen and not fetched is listed with its reason
 (a limit, the depth, an empty slot, no code, too slow) in the server's answer (`unfollowed`)
 and on the page's call graph, so the edge of what was read is always stated.
+
+A proxy is found by its kind where the kind is known: the EIP-1967 slots, a beacon, the
+ZeppelinOS slot, the EIP-1167 bytes, an EIP-7702 delegation, a slot or a fixed address the
+code delegates to. A proxy of no known kind is found by what it does. A call with a selector
+no function has is run through the proxy's own code on the state the chain holds: storage it
+reads is read from the chain, a contract it asks is asked, and the account the calldata is
+then delegated to is the implementation. This finds a proxy that asks a kernel, a registry or
+a beacon of its own design, with no rule written for it. It does not find a proxy that picks
+its target by selector and has none for a selector it does not know.
 
 Contracts a contract creates are part of the walk too. Creation code a contract copies out of
 its own bytecode is decompiled with it (constructor and runtime), the libraries and fixed

@@ -499,8 +499,16 @@ pub fn checked_ops(l: &Lifted) -> Checked {
                                     found.narrow.entry(sum).or_insert(8 * bytes);
                                 }
                             }
+                            /* A number held against the smallest of a signed type is
+                            about to be negated, and the negative is tested as a signed
+                            one. Held against any other number it is not. */
                             let negated = expr::op2(op::SUB, expr::konst(U256::ZERO), x);
-                            tested(&mut found.ops, negated, site);
+                            let smallest =
+                                crate::types::signed_bound(c).filter(|_| c.is_negative());
+                            if let Some(bits) = smallest.filter(|b| *b == 256 || extended(x, *b)) {
+                                tested(&mut found.ops, negated, site);
+                                found.signed.entry(negated).or_insert(bits);
+                            }
                         }
                     }
                 }
@@ -1924,28 +1932,10 @@ fn as_word(e: ExprId, n: &Names) -> String {
 /* A word for memory, from a value the header gives another type. A number as long as an
 address is read by a compiler as one, so it is stated as the number it is. */
 fn stored_word(e: ExprId, n: &Names) -> String {
-    let declared = match expr::node(e) {
-        Node::CallDataLoad(at) if !n.in_helper => {
-            calldata_word_index(at).and_then(|i| n.param_types.get(&i))
-        }
-        Node::Arg(i) => n.arg_types.get(&i),
-        _ => None,
-    };
     let fixed = expr::as_const(e)
         .filter(|c| c.to_hex().len() == 42)
         .map(literal_word);
-    let signed = matches!(expr::node(e), Node::Op(op::SDIV | op::SMOD | op::SAR, _));
-    match (fixed, declared.map(String::as_str)) {
-        (Some(number), _) => number,
-        (None, _) if signed => format!("uint256({})", fmt_expr(e, n)),
-        (None, Some(ty)) if ty.starts_with("int") => {
-            format!("uint256(int256({}))", fmt_expr(e, n))
-        }
-        (None, Some(ty)) if ty.starts_with("bytes") && ty != "bytes" => {
-            format!("uint256(bytes32({}))", fmt_expr(e, n))
-        }
-        (None, _) => as_word(e, n),
-    }
+    fixed.unwrap_or_else(|| fmt_number(e, 0, n))
 }
 
 fn literal_word(c: U256) -> String {
@@ -3185,6 +3175,9 @@ fn fmt_inner(e: ExprId, n: &Names) -> (String, u8) {
                 Some(c) => format!("{ty}({})", fmt_int_const(c)),
                 None => as_type(&ty, x, n),
             };
+            if o == op::SUB && expr::as_const(v[0]) == Some(U256::ZERO) {
+                return (format!("-{}", part(v[1])), P_UNARY);
+            }
             (format!("{} {sign} {}", part(v[0]), part(v[1])), prec)
         }
         Node::Op(o @ (op::ADD | op::MUL), v) if n.narrow_type(e).is_some() => {

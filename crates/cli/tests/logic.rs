@@ -46,3 +46,13 @@ fn a_signed_sum_reverts_where_the_signed_result_does_not_fit() {
     printed_file_does_what_the_code_does("SignedSum");
     printed_file_does_what_the_code_does("SignedSumOld");
 }
+
+#[test]
+fn a_negative_fails_only_for_the_smallest_signed_number() {
+    printed_file_does_what_the_code_does("Neg");
+}
+
+#[test]
+fn a_type_one_use_suggests_does_not_narrow_a_slot_a_key_or_an_argument() {
+    printed_file_does_what_the_code_does("Kept");
+}

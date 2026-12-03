@@ -2392,6 +2392,14 @@ fn refine_storage_types(storage: &mut [StorageVar], env: &TypeEnv, parts: &Parts
                 return t;
             }
         }
+        // A flag or a short number one write suggests, where another stores a word.
+        let short = matches!(
+            types::Ty::declared(ty),
+            Some(types::Ty::Bool | types::Ty::Uint(_))
+        );
+        if short && ty != "uint256" && env.slot_filled(root, steps) {
+            return "uint256".to_string();
+        }
         ty.to_string()
     }
     for var in storage.iter_mut() {
@@ -3091,7 +3099,11 @@ fn slot_root(key: ExprId, vyper: bool, bases: &BTreeSet<U256>) -> (Option<U256>,
                 (words[0], words[1])
             };
             let (root, inner) = slot_root(s, vyper, bases);
+            // A key is hashed as a whole word. One worked out by a shift is a number with
+            // few bits left, which says nothing of the type the mapping is keyed by.
+            let shifted = matches!(expr::node(k), Node::Op(op::SHR | op::DIV | op::BYTE, _));
             let kt = match function::type_of_value(k).as_str() {
+                _ if shifted => "uint256".to_string(),
                 "bool" => "uint256".to_string(),
                 kt => kt.to_string(),
             };

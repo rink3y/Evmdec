@@ -766,7 +766,7 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
     let marked: Vec<String> = marked.collect();
     let text = placed(&marked.join("\n"), &declared);
     // Arithmetic before 0.8 wraps. In a current file only an unchecked block does.
-    let wraps = ["+", "*", " - ", "-=", "(-"]
+    let wraps = ["+", "*", " - ", "-=", "(-", " / "]
         .iter()
         .any(|sign| text.contains(sign));
     // Code that tests its arithmetic has each untested step marked on its own.

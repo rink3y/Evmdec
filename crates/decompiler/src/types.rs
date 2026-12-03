@@ -209,6 +209,9 @@ struct Class {
     // was built with a decoder that turns away what does not fit.
     guessed: bool,
     strict: bool,
+    // The type a decoder holds the word to, which is the one a header may give it.
+    proved: Ty,
+    key: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,6 +379,7 @@ impl TypeEnv {
         self.classes.push(Class {
             storage: loc.is_storage(),
             interface: matches!(loc, Loc::Arg { .. } | Loc::Ret { .. }),
+            key: matches!(loc, Loc::Key(_)),
             hints,
             ..Class::default()
         });
@@ -474,7 +478,7 @@ impl TypeEnv {
                 self.classes[i].weak,
                 self.classes[i].flags,
             );
-            let interface = self.classes[i].interface;
+            let (interface, proved) = (self.classes[i].interface, self.classes[i].proved);
             let sources = self.classes[i].sources.clone();
             let masked = self.classes[i].masked.clone();
             for j in sources {
@@ -496,8 +500,9 @@ impl TypeEnv {
                 } else if interface {
                     // A decoder is a helper, and what it turns away its caller turns away.
                     c.flags.validated |= flags.validated;
+                    c.proved = c.proved.join(proved);
                 }
-                if (c.hints, c.weak, c.flags) != before {
+                if (c.hints, c.weak, c.flags) != before || c.proved != proved && interface {
                     work.push(j);
                 }
             }
@@ -801,6 +806,10 @@ impl TypeEnv {
                         let loc = self.location(word, scope);
                         if let (None, Some((slot, past))) = (&loc, read_through_argument(word)) {
                             self.decoders.entry(scope).or_default().insert((slot, past));
+                        }
+                        if let Some(loc) = loc.clone() {
+                            let i = self.intern(loc);
+                            self.classes[i].proved = self.classes[i].proved.join(cut_to(cut));
                         }
                         self.flag(loc, |f| f.validated = true);
                     }
@@ -1179,7 +1188,15 @@ impl TypeEnv {
                             wide = wide.max(c.bits());
                         }
                         None => {
-                            let vt = self.type_of(*val, *scope);
+                            let shifted = matches!(
+                                expr::node(*val),
+                                Node::Op(op::SHR | op::DIV | op::BYTE, _)
+                            );
+                            let vt = match self.classes[i].key && shifted {
+                                // How few bits a number has left says nothing of its type.
+                                true => Ty::Uint(256),
+                                false => self.type_of(*val, *scope),
+                            };
                             // A word read whole may still hold a narrow value. A word worked
                             // out by arithmetic shows how many bits it can carry.
                             wide = wide.max(match (vt, expr::node(*val)) {
@@ -1356,6 +1373,13 @@ impl TypeEnv {
         self.solidity(&Loc::Ret { unit: pc, index })
     }
 
+    // A word nothing cut was stored here, so the slot holds a whole word.
+    #[must_use]
+    pub fn slot_filled(&self, root: U256, steps: &[ShapeStep]) -> bool {
+        let class = self.ids.get(&Loc::Slot(persistent(root, steps)));
+        class.is_some_and(|i| self.classes[*i].def_wide == 256)
+    }
+
     pub fn slot_type(&self, root: U256, steps: &[ShapeStep]) -> Option<String> {
         self.solidity(&Loc::Slot(persistent(root, steps)))
     }
@@ -1528,9 +1552,32 @@ fn tests(n: &Node, part: ExprId) -> bool {
 
 fn resolve(c: &Class, evidence: Evidence) -> Ty {
     let t = resolve_as_used(c, evidence);
-    match proven(c) {
-        true => t,
-        false => widened(t),
+    match (proven(c), c.guessed, c.proved) {
+        (false, _, _) => widened(t),
+        // The decoder holds the word to one type, and a use as another is a cast of it.
+        (true, true, Ty::Uint(160)) if t == Ty::Address => t,
+        (true, true, Ty::Uint(bits)) if t != Ty::Uint(bits) => Ty::Uint(bits),
+        (true, true, Ty::Int(bits)) => Ty::Int(bits),
+        (true, _, _) => t,
+    }
+}
+
+// The type a cut of a word holds the word to.
+fn cut_to(cut: ExprId) -> Ty {
+    match expr::node(cut) {
+        Node::Op(op::AND, v) => {
+            let mask = v.iter().find_map(|m| expr::as_const(*m));
+            match mask {
+                Some(m) if m.is_low_mask() => Ty::Uint(m.bits()),
+                Some(m) => high_mask_bytes(m).map_or(Ty::Unknown, Ty::Bytes),
+                None => Ty::Unknown,
+            }
+        }
+        Node::Op(op::SIGNEXTEND, v) => match expr::as_const(v[0]) {
+            Some(k) if k < U256::from_u64(31) => Ty::Int(8 * (k.low_u64() as u32 + 1)),
+            _ => Ty::Unknown,
+        },
+        _ => Ty::Unknown,
     }
 }
 

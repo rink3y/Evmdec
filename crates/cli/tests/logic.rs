@@ -30,3 +30,19 @@ fn printed_file_does_what_the_code_does(name: &str) {
 fn an_argument_that_is_cast_is_still_a_whole_word() {
     printed_file_does_what_the_code_does("Trunc");
 }
+
+#[test]
+fn an_unchecked_result_wraps_where_a_checked_operation_uses_it() {
+    printed_file_does_what_the_code_does("Wrap");
+}
+
+#[test]
+fn a_narrow_sum_reverts_at_the_limit_of_its_own_type() {
+    printed_file_does_what_the_code_does("NarrowSum");
+}
+
+#[test]
+fn a_signed_sum_reverts_where_the_signed_result_does_not_fit() {
+    printed_file_does_what_the_code_does("SignedSum");
+    printed_file_does_what_the_code_does("SignedSumOld");
+}

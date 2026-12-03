@@ -257,6 +257,9 @@ pub struct Checked {
     untold: HashSet<ExprId>,
     limits: HashMap<ExprId, Limits>,
     narrow: HashMap<ExprId, u32>,
+    // A sum, difference or product the code tests as a signed number, with the width
+    // of the signed type the test holds it to.
+    signed: HashMap<ExprId, u32>,
 }
 
 type Limits = Vec<(U256, Option<Site>)>;
@@ -370,7 +373,8 @@ pub fn checked_ops(l: &Lifted) -> Checked {
                     pending.extend(v)
                 }
                 // A difference tested against zero is a test for equality.
-                Node::Op(op::EQ | op::LT | op::GT | op::SLT | op::SGT | op::SUB, v) => {
+                Node::Op(o @ (op::EQ | op::LT | op::GT | op::SLT | op::SGT | op::SUB), v) => {
+                    let signed = matches!(o, op::SLT | op::SGT);
                     for (x, y) in [(v[0], v[1]), (v[1], v[0])] {
                         match expr::node(x) {
                             _ if within(x, y) => {}
@@ -378,20 +382,40 @@ pub fn checked_ops(l: &Lifted) -> Checked {
                                 Node::Op(op::MUL, m) if m.contains(&d[1]) => {
                                     tested(&mut found.ops, d[0], site);
                                 }
-                                _ => {
-                                    tested(&mut found.ops, x, site);
-                                }
+                                /* A limit divided by an operand is part of the test and
+                                tested by nothing itself: by nothing it gives nothing,
+                                where a file's own division would fail. */
+                                _ => {}
                             },
                             // A division by a power of two is lifted as a shift.
                             Node::Op(op::SHR, d) if doubled_by(d[1], d[0]) => {
                                 tested(&mut found.ops, d[1], site);
                             }
-                            Node::Op(..) => {
+                            /* A result held against one of its own operands is the test
+                            of that result. Held against anything else it is only an
+                            operand of the difference the test guards, and held against
+                            a number it is a sum in a type narrower than a word, which a
+                            bare operator on whole words would not hold to that number. */
+                            /* Two numbers of a narrow type differ by more than the
+                            type holds only when the difference wrapped, which is what
+                            a bare difference of words tests. */
+                            Node::Op(op::SUB, d) if narrow_difference(&d, y) => {
                                 tested(&mut found.ops, x, site);
+                            }
+                            Node::Op(..) if !expr::is_const(y) && within(y, x) => {
+                                tested(&mut found.ops, x, site);
+                                if signed {
+                                    found.signed.entry(x).or_insert(256);
+                                }
                             }
                             _ => {}
                         }
-                        tested(&mut found.ops, expr::op2(op::SUB, x, y), site);
+                        // Built from a difference and its own first operand, the
+                        // difference folds to the second operand, which nothing tested.
+                        let difference = expr::op2(op::SUB, x, y);
+                        if matches!(expr::node(difference), Node::Op(op::SUB, d) if d[0] == x) {
+                            tested(&mut found.ops, difference, site);
+                        }
                         /* Solidity up to 0.8.15 tests a sum against max - y and a
                         product against max / y. */
                         let other = match expr::node(y) {
@@ -401,19 +425,49 @@ pub fn checked_ops(l: &Lifted) -> Checked {
                             _ => None,
                         };
                         if let Some((o, z)) = other {
-                            tested(&mut found.ops, expr::op2(o, x, z), site);
-                            tested(&mut found.ops, expr::op2(o, z, x), site);
+                            /* The number the limit is worked out from is the largest or
+                            the smallest of a type, and the sum is tested in that type.
+                            Printed on whole words it would be held to the word's limit,
+                            so it is taken as tested only where both parts are of the
+                            type and the sum can be printed in it. */
+                            let from = match expr::node(y) {
+                                Node::Op(op::SUB | op::DIV, w) => expr::as_const(w[0]),
+                                _ => None,
+                            };
+                            let fits = |e: ExprId, bits: u32| expr::value_bits(e) <= bits;
+                            let width = match (signed, from) {
+                                (true, Some(c)) => crate::types::signed_bound(c).or(Some(256)),
+                                (false, Some(c)) if c.is_low_mask() => Some(c.bits()),
+                                _ => Some(256),
+                            };
+                            for sum in [expr::op2(o, x, z), expr::op2(o, z, x)] {
+                                match (signed, width) {
+                                    (true, Some(bits))
+                                        if bits == 256
+                                            || (extended(x, bits) && extended(z, bits)) =>
+                                    {
+                                        tested(&mut found.ops, sum, site);
+                                        found.signed.entry(sum).or_insert(bits);
+                                    }
+                                    (false, Some(256)) => tested(&mut found.ops, sum, site),
+                                    (false, Some(bits)) if fits(x, bits) && fits(z, bits) => {
+                                        tested(&mut found.ops, sum, site);
+                                        found.narrow.entry(sum).or_insert(bits);
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                         let Some(c) = expr::as_const(y) else {
                             continue;
                         };
                         // The largest and the smallest value of a type guard a step by one.
                         if c.is_low_mask() {
-                            tested(
-                                &mut found.ops,
-                                expr::op2(op::ADD, x, expr::konst_u64(1)),
-                                site,
-                            );
+                            let stepped = expr::op2(op::ADD, x, expr::konst_u64(1));
+                            tested(&mut found.ops, stepped, site);
+                            if c.bits() < 256 {
+                                found.narrow.entry(stepped).or_insert(c.bits());
+                            }
                         }
                         if (!c).is_low_mask() {
                             tested(
@@ -422,8 +476,11 @@ pub fn checked_ops(l: &Lifted) -> Checked {
                                 site,
                             );
                         }
-                        if c.is_zero() {
+                        // Only the failure a division by nothing gives says the test is
+                        // of a divisor. A test of a sign reads the same and fails otherwise.
+                        if c.is_zero() && code == PANIC_DIV_BY_ZERO {
                             tested(&mut found.divisors, x, site);
+                        } else if c.is_zero() {
                         } else if c != max {
                             found.limits.entry(x).or_default().push((c, site));
                             /* The limit is the largest value of a type less what is
@@ -515,6 +572,21 @@ fn untold_tests(
         }
     }
     untold
+}
+
+// A value the code extended from its sign bit at this width.
+fn extended(e: ExprId, bits: u32) -> bool {
+    match expr::node(e) {
+        Node::Op(op::SIGNEXTEND, v) => {
+            expr::as_const(v[0]) == Some(U256::from_u64(u64::from(bits / 8).saturating_sub(1)))
+        }
+        _ => false,
+    }
+}
+
+fn narrow_difference(parts: &[ExprId], limit: ExprId) -> bool {
+    expr::as_const(limit)
+        .is_some_and(|c| c.is_low_mask() && parts.iter().all(|p| expr::value_bits(*p) <= c.bits()))
 }
 
 fn doubled_by(product: ExprId, shift: ExprId) -> bool {
@@ -770,6 +842,13 @@ impl Names {
                 checked.ops.contains_key(&e) || checked.divisors.contains_key(&v[1]),
                 expr::as_const(v[1]).is_some_and(|c| !c.is_zero()) || shift(v[1]),
             ),
+            /* A compiler tests a power of a number it knows by holding the exponent to a
+            limit, and any other power in a loop of products. The bare instruction with
+            no limit on its exponent is a power nobody tested. */
+            Node::Op(op::EXP, v) => (
+                expr::is_const(v[0]) && checked.limits.contains_key(&v[1]),
+                false,
+            ),
             _ => return None,
         };
         // A step of a range test is a place only where the code also uses it as one.
@@ -793,6 +872,12 @@ impl Names {
         let checked = self.checked.as_ref()?;
         let product = || checked.product_limit_in(e).and_then(|(_, bits)| bits);
         checked.narrow.get(&e).copied().or_else(product)
+    }
+
+    fn signed_type(&self, e: ExprId) -> Option<u32> {
+        let checked = self.checked.as_ref()?;
+        let tested = self.arithmetic(e) == Some(Arithmetic::Tested);
+        checked.signed.get(&e).copied().filter(|_| tested)
     }
 
     #[must_use]
@@ -1197,9 +1282,20 @@ fn fmt_prec(e: ExprId, outer: u8, n: &Names) -> String {
     if s.len() > TEMP_THRESHOLD && !matches!(expr::node(e), Node::Const(_)) {
         *n.temp_seq.borrow_mut() += 1;
         let name = format!("t{}", n.temp_seq.borrow());
-        n.temps.borrow_mut().push((name.clone(), s));
+        // The name is declared a flag or a word, so what it holds is given as one.
+        let flag = is_bool(e, n);
+        let held = match (flag, is_address(e, n), shown_as(e, n)) {
+            (true, _, _) => s,
+            (_, true, _) => format!("uint256(uint160({s}))"),
+            (_, _, Shown::Signed(256)) => format!("uint256({s})"),
+            (_, _, Shown::Signed(_)) => format!("uint256(int256({s}))"),
+            (_, _, Shown::Bytes(32)) => format!("uint256({s})"),
+            (_, _, Shown::Bytes(_)) => format!("uint256(bytes32({s}))"),
+            _ => s,
+        };
+        n.temps.borrow_mut().push((name.clone(), held));
         n.temp_of.borrow_mut().insert(e, name.clone());
-        if is_bool(e, n) {
+        if flag {
             n.flags.borrow_mut().insert(name.clone());
         }
         return name;
@@ -1216,10 +1312,13 @@ fn known_event_types(topics: &[ExprId]) -> Vec<String> {
 }
 
 fn as_declared(ty: &str, e: ExprId, n: &Names) -> String {
+    let sized = |prefix: &str| {
+        ty.strip_prefix(prefix)
+            .is_some_and(|d| d.parse::<u32>().is_ok())
+    };
     match ty {
-        "uint256" => as_word(e, n),
-        "address" | "bool" => as_type(ty, e, n),
-        _ if width_of(ty).is_some() || ty.starts_with("bytes") && ty.len() > 5 => as_type(ty, e, n),
+        "uint256" | "address" | "bool" | "int" | "uint" => as_type(ty, e, n),
+        _ if sized("uint") || sized("int") || sized("bytes") => as_type(ty, e, n),
         _ => fmt_expr(e, n),
     }
 }
@@ -1534,6 +1633,9 @@ fn bool_element(e: ExprId, n: &Names) -> bool {
 number: it is compared with `address(0)`, and a number becomes one through a cast. */
 fn is_address(e: ExprId, n: &Names) -> bool {
     let typed = |ty: Option<&String>| ty.is_some_and(|t| t == "address");
+    if held_as_word(e, n) {
+        return false;
+    }
     // Framed code reads a slot as the whole word, which a file there declares it as.
     if n.framed && matches!(expr::node(e), Node::SLoad(..)) {
         return false;
@@ -1573,9 +1675,93 @@ fn fmt_number(e: ExprId, outer: u8, n: &Names) -> String {
     if is_bool(e, n) || is_address(e, n) {
         return as_word(e, n);
     }
-    match short_number(e, n) {
-        true => format!("uint256({})", fmt_expr(e, n)),
-        false => fmt_prec(e, outer, n),
+    let text = || fmt_expr(e, n);
+    match shown_as(e, n) {
+        Shown::Signed(256) => format!("uint256({})", text()),
+        Shown::Signed(_) => format!("uint256(int256({}))", text()),
+        Shown::Bytes(32) => format!("uint256({})", text()),
+        Shown::Bytes(_) => format!("uint256(bytes32({}))", text()),
+        Shown::Short => format!("uint256({})", text()),
+        Shown::Word => fmt_prec(e, outer, n),
+    }
+}
+
+// A value as an unsigned number of any width, which a cast to another width takes.
+fn fmt_unsigned(e: ExprId, n: &Names) -> String {
+    let plain = matches!(shown_as(e, n), Shown::Word | Shown::Short);
+    match plain && !is_bool(e, n) && !is_address(e, n) {
+        true => fmt_expr(e, n),
+        false => fmt_number(e, 0, n),
+    }
+}
+
+/* The type the text of a value has, where it is not the word the bytecode works on. The
+bytecode does every step on whole words, so a value is made a word before a step that
+would come out differently in its own type: a sum, a shift, a comparison. */
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    Word,
+    Short,
+    Signed(u32),
+    Bytes(u32),
+}
+
+// The type a declaration gives a value the text shows by the name it has there.
+fn declared(e: ExprId, n: &Names) -> Option<&String> {
+    let ty = match expr::node(e) {
+        Node::CallDataLoad(at) if !n.in_helper => {
+            calldata_word_index(at).and_then(|i| n.param_types.get(&i))
+        }
+        Node::Arg(i) => n.arg_types.get(&i),
+        Node::SLoad(key, false, _) if !n.framed && whole_packed(key, n).is_none() => {
+            match expr::as_const(key) {
+                Some(slot) => n.storage_types.get(&slot),
+                None => element_root(key).and_then(|r| n.elem_types.get(&r)),
+            }
+        }
+        _ => None,
+    };
+    ty.filter(|ty| !dynamic_type(ty) && !ty.starts_with("mapping"))
+}
+
+// A value the text holds under a name it gave it, which it declared as a word.
+fn held_as_word(e: ExprId, n: &Names) -> bool {
+    n.temp_of.borrow().contains_key(&e)
+}
+
+fn shown_as(e: ExprId, n: &Names) -> Shown {
+    if held_as_word(e, n) {
+        return Shown::Word;
+    }
+    let sized =
+        |ty: &str, prefix: &str| ty.strip_prefix(prefix).and_then(|d| d.parse::<u32>().ok());
+    if let Some(ty) = declared(e, n) {
+        return match ty.as_str() {
+            "int" => Shown::Signed(256),
+            ty if sized(ty, "int").is_some() => Shown::Signed(sized(ty, "int").unwrap_or(256)),
+            ty if sized(ty, "bytes").is_some() => Shown::Bytes(sized(ty, "bytes").unwrap_or(32)),
+            ty if sized(ty, "uint").is_some_and(|bits| bits < 256) => Shown::Short,
+            _ => Shown::Word,
+        };
+    }
+    // A step nothing tests is worked out on words, whatever it is a step of.
+    if n.unchecked(e) {
+        return Shown::Word;
+    }
+    if let Some(bits) = n.signed_type(e) {
+        return Shown::Signed(bits);
+    }
+    if matches!(expr::node(e), Node::Op(op::ADD | op::MUL, _)) && n.narrow_type(e).is_some() {
+        return Shown::Short;
+    }
+    match expr::node(e) {
+        Node::Op(op::SDIV | op::SMOD | op::SAR, _) => Shown::Signed(256),
+        Node::Op(op::SIGNEXTEND, v) => match expr::as_const(v[0]) {
+            Some(k) if k < U256::from_u64(31) => Shown::Signed(8 * (k.low_u64() as u32 + 1)),
+            _ => Shown::Word,
+        },
+        _ if short_number(e, n) => Shown::Short,
+        _ => Shown::Word,
     }
 }
 
@@ -1636,9 +1822,12 @@ fn packed_store(key: ExprId, val: ExprId, n: &Names) -> Option<String> {
 fn fmt_ordered(e: ExprId, other: ExprId, n: &Names) -> String {
     let flag = is_bool(e, n) && !expr::is_const(e);
     let lone = is_address(e, n) && !is_address(other, n);
-    match flag || lone {
-        true => as_word(e, n),
-        false => fmt_prec(e, P_CMP + 1, n),
+    // A signed value ordered as it stands would be ordered by its sign.
+    let typed = matches!(shown_as(e, n), Shown::Signed(_) | Shown::Bytes(_));
+    match (flag || lone, typed) {
+        (true, _) => as_word(e, n),
+        (false, true) => fmt_number(e, P_CMP + 1, n),
+        (false, false) => fmt_prec(e, P_CMP + 1, n),
     }
 }
 
@@ -1672,7 +1861,7 @@ pub fn fmt_assigned(var: ExprId, val: ExprId, n: &Names) -> String {
         ("bool", Some(c)) => (!c.is_zero()).to_string(),
         ("bool", None) => fmt_cond(val, n),
         ("address", _) => as_address(val, n),
-        _ => as_word(val, n),
+        _ => fmt_number(val, 0, n),
     }
 }
 
@@ -1776,12 +1965,35 @@ fn width_of(ty: &str) -> Option<u32> {
 }
 
 fn as_type(ty: &str, e: ExprId, n: &Names) -> String {
+    let sized = |prefix: &str| {
+        ty.strip_prefix(prefix)
+            .is_some_and(|d| d.parse::<u32>().is_ok())
+    };
+    // A cast the text already makes to this type is not made twice.
+    let made = || {
+        let text = fmt_expr(e, n);
+        let inner = text
+            .strip_prefix(ty)
+            .and_then(|rest| rest.strip_prefix('('))?;
+        (crate::solidity::close_of(inner) == Some(inner.len().checked_sub(1)?)).then_some(text)
+    };
     match ty {
         "address" => as_address(e, n),
         "bool" if expr::is_const(e) => (expr::as_const(e) != Some(U256::ZERO)).to_string(),
         "bool" if is_bool(e, n) => fmt_expr(e, n),
-        "bool" => format!("{} != 0", fmt_prec(e, P_EQ + 1, n)),
-        _ => format!("{ty}({})", as_word(e, n)),
+        "bool" => format!("{} != 0", fmt_number(e, P_EQ + 1, n)),
+        // A narrower unsigned number is taken as a word without a cast.
+        "uint256" | "uint" => fmt_unsigned(e, n),
+        _ if declared(e, n).is_some_and(|own| own == ty) && !held_as_word(e, n) => fmt_expr(e, n),
+        _ if made().is_some() => made().unwrap_or_default(),
+        _ if ty.starts_with("int") && matches!(shown_as(e, n), Shown::Signed(_)) => {
+            format!("{ty}({})", fmt_expr(e, n))
+        }
+        "int256" | "int" => format!("int256({})", fmt_number(e, 0, n)),
+        _ if sized("int") => format!("{ty}(int256({}))", fmt_number(e, 0, n)),
+        "bytes32" => format!("bytes32({})", fmt_number(e, 0, n)),
+        _ if sized("bytes") => format!("{ty}(bytes32({}))", fmt_number(e, 0, n)),
+        _ => format!("{ty}({})", fmt_unsigned(e, n)),
     }
 }
 
@@ -1835,10 +2047,6 @@ fn size_compare(o: u8, a: ExprId, b: ExprId, n: &Names) -> Option<String> {
     }
     let sym = if o == op::SLT { "<" } else { ">" };
     Some(format!("{} {} {}", name, sym, bound.low_u64()))
-}
-
-fn is_signed_op(o: u8) -> bool {
-    matches!(o, op::SLT | op::SGT | op::SDIV | op::SMOD | op::SAR)
 }
 
 pub type Blocks = HashMap<Option<ExprId>, Vec<(U256, u32)>>;
@@ -2319,10 +2527,9 @@ fn fmt_signed(e: ExprId, n: &Names) -> String {
     if let Some(c) = expr::as_const(e) {
         return fmt_int_const(c);
     }
-    match expr::node(e) {
-        Node::Op(op::SIGNEXTEND, _) => fmt_prec(e, P_PRIMARY, n),
-        Node::Op(o, _) if is_signed_op(o) => fmt_prec(e, P_UNARY, n),
-        _ => format!("int256({})", fmt_expr(e, n)),
+    match shown_as(e, n) {
+        Shown::Signed(_) => fmt_prec(e, P_UNARY, n),
+        _ => format!("int256({})", fmt_number(e, 0, n)),
     }
 }
 
@@ -2947,24 +3154,55 @@ fn fmt_inner(e: ExprId, n: &Names) -> (String, u8) {
             P_PRIMARY,
         ),
         Node::IntRet(seq, j) => (format!("ret_{}_{}", n.seq(seq), j), P_PRIMARY),
+        /* A division no test guards gives nothing when it divides by nothing. A file's
+        own division fails there even where it is told not to test, so the machine's is
+        asked for by name. */
+        Node::Op(o @ (op::DIV | op::MOD | op::SDIV | op::SMOD), v) if n.unchecked(e) => {
+            let name = match o {
+                op::DIV => "_div",
+                op::MOD => "_mod",
+                op::SDIV => "_sdiv",
+                _ => "_smod",
+            };
+            let divided = format!(
+                "{name}({}, {})",
+                fmt_number(v[0], 0, n),
+                fmt_number(v[1], 0, n)
+            );
+            (divided, P_PRIMARY)
+        }
         Node::Op(..) if n.unchecked(e) => (format!("unchecked({})", fmt_bare(e, 0, n)), P_PRIMARY),
+        /* A sum the code tests as a signed number is a sum of signed numbers, of the
+        width the test holds it to. On words it would be tested as an unsigned one. */
+        Node::Op(o @ (op::ADD | op::SUB | op::MUL), v) if n.signed_type(e).is_some() => {
+            let ty = format!("int{}", n.signed_type(e).unwrap_or(256));
+            let (sign, prec) = match o {
+                op::ADD => ("+", P_ADD),
+                op::SUB => ("-", P_ADD),
+                _ => ("*", P_MUL),
+            };
+            let part = |x: ExprId| match expr::as_const(x) {
+                Some(c) => format!("{ty}({})", fmt_int_const(c)),
+                None => as_type(&ty, x, n),
+            };
+            (format!("{} {sign} {}", part(v[0]), part(v[1])), prec)
+        }
         Node::Op(o @ (op::ADD | op::MUL), v) if n.narrow_type(e).is_some() => {
             let bits = n.narrow_type(e).unwrap_or(256);
             let (number, fixed) = match expr::is_const(v[0]) {
                 true => (v[1], v[0]),
                 false => (v[0], v[1]),
             };
-            let cast = format!("uint{bits}(");
-            let number = match fmt_expr(number, n) {
-                typed if typed.starts_with(&cast) => typed,
-                plain => format!("{cast}{plain})"),
-            };
+            let ty = format!("uint{bits}");
             let (sign, prec) = match o {
                 op::ADD => ("+", P_ADD),
                 _ => ("*", P_MUL),
             };
-            let fixed = fmt_prec(fixed, prec + 1, n);
-            (format!("{number} {sign} {fixed}"), prec)
+            let fixed = match expr::is_const(fixed) {
+                true => fmt_prec(fixed, prec + 1, n),
+                false => as_type(&ty, fixed, n),
+            };
+            (format!("{} {sign} {fixed}", as_type(&ty, number, n)), prec)
         }
         Node::Op(o, v) => fmt_op(o, &v, n),
     }
@@ -2974,7 +3212,7 @@ fn fmt_inner(e: ExprId, n: &Names) -> (String, u8) {
 marker of its own. One that is checked has to say so, or it would read as unchecked. */
 fn fmt_bare(e: ExprId, outer: u8, n: &Names) -> String {
     if !n.unchecked(e) {
-        return fmt_prec(e, outer, n);
+        return fmt_number(e, outer, n);
     }
     if let Some((s, p)) = n.bare.borrow().get(&e) {
         return paren(s.clone(), *p, outer);
@@ -3110,7 +3348,7 @@ fn fmt_op(o: u8, v: &[ExprId], n: &Names) -> (String, u8) {
                 (format!("{} == {zero}", fmt_prec(a, P_EQ + 1, n)), P_EQ)
             }
         }
-        (op::NOT, 1) => (format!("~{}", fmt_prec(v[0], P_UNARY, n)), P_UNARY),
+        (op::NOT, 1) => (format!("~{}", fmt_number(v[0], P_UNARY, n)), P_UNARY),
         (op::CLZ, 1) => (format!("clz({})", fmt_expr(v[0], n)), P_PRIMARY),
         (op::BALANCE, 1 | 2) => (
             format!("{}.balance", fmt_prec(v[0], P_PRIMARY, n)),
@@ -3254,23 +3492,23 @@ fn fmt_op(o: u8, v: &[ExprId], n: &Names) -> (String, u8) {
                     }
                     if bits == 160 {
                         return (
-                            format!("address(uint160({}))", fmt_expr(v[0], n)),
+                            format!("address(uint160({}))", fmt_unsigned(v[0], n)),
                             P_PRIMARY,
                         );
                     }
-                    if bits == 160 {
-                        return (format!("address({})", fmt_expr(v[0], n)), P_PRIMARY);
-                    }
                     if bits % 8 == 0 && bits < 256 {
-                        return (format!("uint{}({})", bits, fmt_expr(v[0], n)), P_PRIMARY);
+                        return (
+                            format!("uint{}({})", bits, fmt_unsigned(v[0], n)),
+                            P_PRIMARY,
+                        );
                     }
                 }
             }
             (
                 format!(
                     "{} & {}",
-                    fmt_prec(v[0], P_AND, n),
-                    fmt_prec(v[1], P_AND + 1, n)
+                    fmt_number(v[0], P_AND, n),
+                    fmt_number(v[1], P_AND + 1, n)
                 ),
                 P_AND,
             )
@@ -3278,24 +3516,25 @@ fn fmt_op(o: u8, v: &[ExprId], n: &Names) -> (String, u8) {
         (op::OR, 2) => (
             format!(
                 "{} | {}",
-                fmt_prec(v[0], P_OR, n),
-                fmt_prec(v[1], P_OR + 1, n)
+                fmt_number(v[0], P_OR, n),
+                fmt_number(v[1], P_OR + 1, n)
             ),
             P_OR,
         ),
         (op::XOR, 2) => (
             format!(
                 "{} ^ {}",
-                fmt_prec(v[0], P_XOR, n),
-                fmt_prec(v[1], P_XOR + 1, n)
+                fmt_number(v[0], P_XOR, n),
+                fmt_number(v[1], P_XOR + 1, n)
             ),
             P_XOR,
         ),
+        // A shift in a type narrower than a word would drop what it moves past the type.
         (op::SHL, 2) => (
             format!(
                 "{} << {}",
-                fmt_prec(v[1], P_SHIFT, n),
-                fmt_prec(v[0], P_SHIFT + 1, n)
+                fmt_number(v[1], P_SHIFT, n),
+                fmt_number(v[0], P_SHIFT + 1, n)
             ),
             P_SHIFT,
         ),
@@ -3303,11 +3542,12 @@ fn fmt_op(o: u8, v: &[ExprId], n: &Names) -> (String, u8) {
             if is_selector_expr(expr::intern(Node::Op(op::SHR, v.to_vec()))) {
                 return ("msg.sig".into(), P_PRIMARY);
             }
+            // A signed value shifted as it stands would keep its sign.
             (
                 format!(
                     "{} >> {}",
-                    fmt_prec(v[1], P_SHIFT, n),
-                    fmt_prec(v[0], P_SHIFT + 1, n)
+                    fmt_number(v[1], P_SHIFT, n),
+                    fmt_number(v[0], P_SHIFT + 1, n)
                 ),
                 P_SHIFT,
             )
@@ -3316,7 +3556,7 @@ fn fmt_op(o: u8, v: &[ExprId], n: &Names) -> (String, u8) {
             format!(
                 "{} >> {}",
                 fmt_signed(v[1], n),
-                fmt_prec(v[0], P_SHIFT + 1, n)
+                fmt_number(v[0], P_SHIFT + 1, n)
             ),
             P_SHIFT,
         ),
@@ -3327,10 +3567,13 @@ fn fmt_op(o: u8, v: &[ExprId], n: &Names) -> (String, u8) {
         (op::SIGNEXTEND, 2) => {
             if let Some(k) = expr::as_const(v[0]) {
                 if k < U256::from_u64(31) {
-                    return (
-                        format!("int{}({})", 8 * (k.low_u64() + 1), fmt_expr(v[1], n)),
-                        P_PRIMARY,
-                    );
+                    // A word is made signed at its own width before it is cut.
+                    let bits = 8 * (k.low_u64() + 1);
+                    let cut = match shown_as(v[1], n) {
+                        Shown::Signed(_) => format!("int{bits}({})", fmt_expr(v[1], n)),
+                        _ => format!("int{bits}(int256({}))", fmt_number(v[1], 0, n)),
+                    };
+                    return (cut, P_PRIMARY);
                 }
             }
             (
@@ -3392,8 +3635,17 @@ both sides it would hold for every word. */
 fn fmt_eq_lhs(lhs: ExprId, rhs: ExprId, n: &Names) -> String {
     match low_160_of(lhs, rhs) {
         true => format!("uint256(uint160({}))", fmt_expr(rhs, n)),
+        false if unlike(lhs, rhs, n) => fmt_number(lhs, P_EQ + 1, n),
         false => fmt_prec(lhs, P_EQ + 1, n),
     }
+}
+
+// Two values a compiler will not hold against each other as they stand: a signed one or
+// a run of bytes against anything that is not the same.
+fn unlike(a: ExprId, b: ExprId, n: &Names) -> bool {
+    let typed = |s: Shown| matches!(s, Shown::Signed(_) | Shown::Bytes(_));
+    let (a, b) = (shown_as(a, n), shown_as(b, n));
+    a != b && (typed(a) || typed(b))
 }
 
 fn fmt_eq_rhs(lhs: ExprId, rhs: ExprId, prec: u8, n: &Names) -> String {
@@ -3413,6 +3665,9 @@ fn fmt_eq_rhs(lhs: ExprId, rhs: ExprId, prec: u8, n: &Names) -> String {
     }
     if is_address(lhs, n) && !is_address(rhs, n) && !low_160_of(lhs, rhs) {
         return as_address(rhs, n);
+    }
+    if unlike(lhs, rhs, n) {
+        return fmt_number(rhs, prec, n);
     }
     fmt_prec(rhs, prec, n)
 }
@@ -4099,7 +4354,10 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
                             {
                                 "true".to_string()
                             }
-                            _ => fmt_expr(value, n),
+                            _ => match n.field_types.get(&(k, off, bits)) {
+                                Some(ty) => as_type(ty, value, n),
+                                None => fmt_expr(value, n),
+                            },
                         };
                         return format!("{} = {};", name, shown);
                     }
@@ -4134,6 +4392,7 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
                     ) {
                         (Some(c), Some("bool")) if c.is_zero() => "false".to_string(),
                         (Some(c), Some("bool")) if c == U256::ONE => "true".to_string(),
+                        (_, Some(ty)) if !dynamic_type(ty) => as_type(ty, value, n),
                         _ => fmt_expr(value, n),
                     };
                     return format!("{} = {};", fmt_slot(*key, n, SlotSpace::Persistent), shown);

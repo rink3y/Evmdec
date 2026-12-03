@@ -757,11 +757,11 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
     let text = returned_as_declared(&f.returns, &declared, &text);
     let marked = text.lines().enumerate().map(|(i, line)| {
         let placed = unchecked_statement(line);
-        // The draft keeps the mark where the code has the arithmetic.
-        match placed == line && !plain.drafted {
+        let placed = match placed == line {
             true => unchecked_ahead(line, i).unwrap_or(placed),
             false => placed,
-        }
+        };
+        wrapping_calls(&placed)
     });
     let marked: Vec<String> = marked.collect();
     let text = placed(&marked.join("\n"), &declared);
@@ -769,7 +769,9 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
     let wraps = ["+", "*", " - ", "-=", "(-"]
         .iter()
         .any(|sign| text.contains(sign));
-    if version(c).is_some() || !wraps {
+    // Code that tests its arithmetic has each untested step marked on its own.
+    let tested = c.compiler.kind == crate::compiler::Kind::Solc && c.compiler.checked_arithmetic;
+    if version(c).is_some() || tested || !wraps {
         return format!("{text}\n");
     }
     let inner: String = text.lines().map(|l| format!("    {l}\n")).collect();
@@ -3046,6 +3048,81 @@ fn unchecked_ahead(line: &str, at: usize) -> Option<String> {
     Some(format!("{ahead}{indent}{reads}"))
 }
 
+/* Arithmetic that must not be tested, in a line that cannot be given a line before it:
+a test with `&&`, `||` or `?`, where a part may never be reached, or the test of a loop,
+which is worked out again on every pass. Each step is a call to a function that does the
+one step untested, and what it is handed is worked out the usual way. */
+fn wrapping_calls(line: &str) -> String {
+    const MARK: &str = "unchecked(";
+    let (mut out, mut rest) = (String::new(), line);
+    while let Some(at) = rest.find(MARK) {
+        let inner = &rest[at + MARK.len()..];
+        let quoted = rest[..at].matches('"').count() % 2 == 1;
+        let joined = rest[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        let Some(end) = close_of(inner).filter(|_| !quoted && !joined) else {
+            out.push_str(&rest[..at + MARK.len()]);
+            rest = inner;
+            continue;
+        };
+        out.push_str(&rest[..at]);
+        out.push_str(&wrapping(&inner[..end]));
+        rest = &inner[end + 1..];
+    }
+    out + rest
+}
+
+// The place of the last of these signs that stands outside every bracket and text.
+fn last_sign<'a>(text: &str, signs: &[&'a str]) -> Option<(usize, &'a str)> {
+    let (mut depth, mut quoted, mut found) = (0usize, false, None);
+    for (i, ch) in text.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            '(' | '[' | '{' if !quoted => depth += 1,
+            ')' | ']' | '}' if !quoted => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 && !quoted {
+            let here = signs.iter().find(|sign| text[i..].starts_with(**sign));
+            found = here.map(|sign| (i, *sign)).or(found);
+        }
+    }
+    found
+}
+
+fn wrapping(text: &str) -> String {
+    let text = text.trim();
+    let whole = |open: &str| {
+        let inner = text.strip_prefix(open)?;
+        (close_of(inner) == Some(inner.len().checked_sub(1)?)).then(|| &inner[..inner.len() - 1])
+    };
+    let steps: [(&[&str], [&str; 3]); 2] = [
+        (&[" + ", " - "], ["_wrapping_add", "_wrapping_sub", ""]),
+        (&[" * ", " / ", " % "], ["_wrapping_mul", "_div", "_mod"]),
+    ];
+    for (signs, names) in steps {
+        if let Some((at, sign)) = last_sign(text, signs) {
+            let name = names[signs.iter().position(|s| *s == sign).unwrap_or(0)];
+            let (left, right) = (&text[..at], &text[at + sign.len()..]);
+            return format!("{name}({}, {})", wrapping(left), wrapping(right));
+        }
+    }
+    // A power of a power is worked out from the right.
+    if let Some(at) = text
+        .find(" ** ")
+        .filter(|at| last_sign(&text[..at + 4], &[" ** "]).is_some())
+    {
+        let (base, exponent) = (&text[..at], &text[at + 4..]);
+        return format!("_wrapping_exp({}, {})", wrapping(base), wrapping(exponent));
+    }
+    if let Some(inner) = whole("unchecked(").or_else(|| whole("(")) {
+        return wrapping(inner);
+    }
+    match whole("checked(") {
+        Some(inner) => format!("({inner})"),
+        None => text.to_string(),
+    }
+}
+
 fn unchecked_statement(line: &str) -> String {
     const MARK: &str = "unchecked(";
     let code = line.trim_start();
@@ -3217,7 +3294,47 @@ fn helpers(c: &Contract, plain: &BTreeSet<usize>, mut work: Vec<usize>) -> BTree
 /* What plain Solidity has no word for, written once and called by name: a string taken
 as the place it lies at and back, a word of the data a call gave back, and how much it
 gave. */
-const HELPERS: [(&str, &str); 36] = [
+const HELPERS: [(&str, &str); 40] = [
+    (
+        "_wrapping_add(",
+        "    function _wrapping_add(uint256 a, uint256 b) private pure returns (uint256 c) {
+        unchecked {
+            c = a + b;
+        }
+    }
+
+",
+    ),
+    (
+        "_wrapping_sub(",
+        "    function _wrapping_sub(uint256 a, uint256 b) private pure returns (uint256 c) {
+        unchecked {
+            c = a - b;
+        }
+    }
+
+",
+    ),
+    (
+        "_wrapping_mul(",
+        "    function _wrapping_mul(uint256 a, uint256 b) private pure returns (uint256 c) {
+        unchecked {
+            c = a * b;
+        }
+    }
+
+",
+    ),
+    (
+        "_wrapping_exp(",
+        "    function _wrapping_exp(uint256 a, uint256 b) private pure returns (uint256 c) {
+        unchecked {
+            c = a ** b;
+        }
+    }
+
+",
+    ),
     (
         "_log0(",
         "    function _log0(uint256 at, uint256 size) private {

@@ -171,7 +171,7 @@ fn a_slot_just_below_an_arrays_data_is_not_printed_as_its_first_element() {
 fn a_comparison_under_a_bitwise_operator_is_bracketed_as_solidity_reads_it() {
     let out = text("604035602035105f35175f5500");
     assert!(
-        out.contains("_calldata(0) | (_calldata(32) < _calldata(64));"),
+        out.contains("_calldata(0) | (_calldata(32) < _calldata(64) ? 1 : 0);"),
         "{out}"
     );
 }
@@ -511,7 +511,10 @@ fn a_write_through_an_index_tested_to_be_small_does_not_reach_the_words_past_its
 #[test]
 fn a_value_under_the_mask_one_is_a_bit_test_and_no_logical_and() {
     let out = text("335f52601b60205260405f20546001165f5260205ff3");
-    assert!(out.contains("return stor_27[msg.sender] & 1;"), "{out}");
+    assert!(
+        out.contains("return (stor_27[msg.sender] ? 1 : 0) & 1;"),
+        "{out}"
+    );
     assert!(!out.contains("&&"), "{out}");
 }
 

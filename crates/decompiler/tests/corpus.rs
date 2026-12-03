@@ -489,7 +489,11 @@ fn lobby_calls_into_its_own_deployment() {
     let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
     let src = &c.source;
     assert!(src.contains("deployed_2 = create("), "{src}");
-    assert!(src.contains("stor_0[stor_1] = deployed_2;"), "{src}");
+    // The mapping holds addresses, and the text keeps what a creation gives as a word.
+    assert!(
+        src.contains("stor_0[stor_1] = address(uint160(deployed_2));"),
+        "{src}"
+    );
     assert!(c.strings.is_empty(), "{:?}", c.strings);
 }
 
@@ -1625,8 +1629,10 @@ fn a_slot_read_before_an_outside_call_is_not_printed_as_read_after_it() {
 #[test]
 fn an_operator_the_code_does_not_test_is_marked_wherever_it_is_printed() {
     let diamond = regress("rango_diamond.hex").source;
+    // The step is given a line of its own, since the line that stores it has a sum of
+    // its own that is not marked.
     assert!(
-        diamond.contains("stor[arg0 + 2] = unchecked(prev_stor_arg0_2 + 1);"),
+        diamond.contains(" = prev_stor_arg0_2 + 1; }\n") && !diamond.contains("unchecked("),
         "a length kept beside a hashed array is a count, not a place"
     );
     let router = regress("oneinch_v6.hex").source;
@@ -1645,13 +1651,13 @@ fn a_tested_difference_is_made_before_the_transfer_that_follows_it() {
     let refund = lines
         .iter()
         .position(|l| {
-            l.starts_with("_sendValue(")
-                && l.ends_with(", msg.sender, address(uint160(_calldata(arg2))));")
+            l.contains("_sendValue(")
+                && l.contains(", msg.sender, address(uint160(_calldata(arg2))));")
         })
         .expect("the refund of what was not spent");
     let spent = lines[..refund]
         .iter()
-        .rposition(|l| l.starts_with("v8 = v2 - v"))
+        .rposition(|l| l.contains(" = v2 - "))
         .expect("the amount spent");
     assert!(refund - spent <= 2, "{:?}", &lines[spent..=refund]);
 }

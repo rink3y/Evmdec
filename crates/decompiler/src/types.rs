@@ -1168,6 +1168,7 @@ impl TypeEnv {
                 flags.one = false;
                 flags.other = false;
                 let mut wide = 0;
+                let stored = self.classes[i].storage;
                 for (val, scope) in &defs {
                     match expr::as_const(*val) {
                         Some(c) if c.is_zero() => {}
@@ -1186,6 +1187,12 @@ impl TypeEnv {
                                 (Ty::Address, _) => 160,
                                 (Ty::Uint(n) | Ty::Int(n), _) => n,
                                 (_, Node::Op(..)) => expr::value_bits(*val),
+                                // What another contract answered, or what lay in memory
+                                // or the call data, is a word nothing cut. Stored, it
+                                // fills the slot. Handed to a helper it may still be
+                                // cut there, which the helper's own uses say.
+                                (_, Node::ReturnData(..) | Node::MLoad(..)) if stored => 256,
+                                (_, Node::CopiedWord(..) | Node::CallDataLoad(_)) if stored => 256,
                                 _ => 0,
                             });
                             if vt != Ty::Bool && !expr::is_boolean(*val) {
@@ -1707,7 +1714,7 @@ fn high_mask_bytes(m: U256) -> Option<u32> {
     ((m >> tz).is_low_mask() && m.bits() == 256).then(|| (256 - tz) / 8)
 }
 
-fn signed_bound(c: U256) -> Option<u32> {
+pub(crate) fn signed_bound(c: U256) -> Option<u32> {
     let pos = c.wrapping_add(U256::ONE);
     if pos.is_power_of_two() && pos.trailing_zeros() >= 7 && pos.trailing_zeros() < 256 {
         let n = pos.trailing_zeros() + 1;

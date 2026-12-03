@@ -37,6 +37,11 @@ function whether it was equal, different, or refused by the compiler, and `repor
 groups the reasons. `own` asks the same of the checked file. `build` compiles the sources
 again and fetches the compilers it needs.
 
+`testdata/logic/min` holds one small contract for each fault that was found there. The
+tests in `crates/cli/tests/logic.rs` decompile each and run the whole printed file beside
+its code, so a fault that comes back fails a test. A new fault gets a contract there
+first, built with `python3 corpus/logic.py min`, and a test that fails until it is fixed.
+
 ## Style
 
 Google's Rust style guide, `rustfmt.toml` as committed. Named-field structs over tuples of more

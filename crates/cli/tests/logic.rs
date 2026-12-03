@@ -56,3 +56,8 @@ fn a_negative_fails_only_for_the_smallest_signed_number() {
 fn a_type_one_use_suggests_does_not_narrow_a_slot_a_key_or_an_argument() {
     printed_file_does_what_the_code_does("Kept");
 }
+
+#[test]
+fn a_result_a_helper_works_out_is_not_the_zero_it_started_as() {
+    printed_file_does_what_the_code_does("Unopt");
+}

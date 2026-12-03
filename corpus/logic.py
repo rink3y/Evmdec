@@ -83,8 +83,9 @@ MIN = os.path.join(DIR, "min")
 def build_min():
     for f in sorted(f for f in os.listdir(MIN) if f.endswith(".sol")):
         name, path = f[:-4], os.path.join(MIN, f)
-        flags = ["--optimize", "--optimize-runs", "200"]
-        version = newest(pragma(open(path).read()))
+        text = open(path).read()
+        flags = [] if "// build: no optimizer" in text else ["--optimize", "--optimize-runs", "200"]
+        version = newest(pragma(text))
         run = subprocess.run([solc(version), "--combined-json", "bin-runtime", *flags, path],
                              capture_output=True, text=True)
         if run.returncode != 0:

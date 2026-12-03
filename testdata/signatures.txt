@@ -860,6 +860,12 @@ comptrollerImplementation()
 pendingComptrollerImplementation()
 _become(address)
 
+boughtBy(address)
+buyNow()
+lastBuyer()
+perEther()
+purchases()
+
 # events
 Transfer(address,address,uint256)
 Approval(address,address,uint256)

@@ -90,6 +90,8 @@ pub fn discover(main: &Lifted, table: &[(u32, usize)]) -> Dispatch {
     let mut functions: Vec<Discovered> = Vec::new();
     let mut entries: HashSet<usize> = HashSet::new();
     let mut sel_nodes: Vec<usize> = Vec::new();
+    // The edges a selector is matched on, each from the test to the function.
+    let mut matched: HashSet<(usize, usize)> = HashSet::new();
     let reach = lift::reachable(main);
     for &nid in &reach {
         if let Term::Switch { cases, .. } = &main.nodes[nid].term {
@@ -97,6 +99,7 @@ pub fn discover(main: &Lifted, table: &[(u32, usize)]) -> Dispatch {
                 if let Some(&entry) = cases.iter().find(|c| main.nodes[**c].pc == pc) {
                     functions.push(Discovered { selector, entry });
                     entries.insert(entry);
+                    matched.insert((nid, entry));
                     sel_nodes.push(nid);
                 }
             }
@@ -111,6 +114,11 @@ pub fn discover(main: &Lifted, table: &[(u32, usize)]) -> Dispatch {
                             entry: b,
                         });
                         entries.insert(b);
+                    }
+                    // Both ways of a test can lead to one place, and then only one of
+                    // them is the match.
+                    if *t != Some(*f) {
+                        matched.insert((nid, b));
                     }
                     sel_nodes.push(nid);
                 }
@@ -166,9 +174,13 @@ pub fn discover(main: &Lifted, table: &[(u32, usize)]) -> Dispatch {
     let mut fallback = None;
     let mut receive = None;
     let mut exits: Vec<(usize, usize)> = Vec::new();
+    /* A call no selector matches can go to the code of a function: a fallback that
+    only calls one is kept by the compiler as that function's own code. The way there
+    that is no match of a selector is the fallback all the same. */
     for &d in &dispatcher {
         for s in &main.nodes[d].succs {
-            if !dispatcher.contains(s) && !entries.contains(s) {
+            let function = entries.contains(s) && matched.contains(&(d, *s));
+            if !dispatcher.contains(s) && !function {
                 exits.push((d, *s));
             }
         }

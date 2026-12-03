@@ -1,0 +1,86 @@
+use std::process::{Command, Output};
+
+fn evmdec(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_evmdec"))
+        .args(args)
+        .output()
+        .expect("the binary runs")
+}
+
+// Decompiles a fixture and runs the printed file beside the code it was made from.
+fn printed_file_does_what_the_code_does(name: &str) {
+    compared(name, &[]);
+}
+
+/* Code built before 0.5 takes a call whose data stops short of its arguments, which no
+file built now does. It is held to the calls a caller would make. */
+fn printed_file_does_what_old_code_does(name: &str) {
+    compared(name, &["--loose"]);
+}
+
+fn compared(name: &str, how: &[&str]) {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/logic/min");
+    let code = format!("{dir}/{name}.hex");
+    let printed = evmdec(&["decompile", &code]);
+    assert!(printed.status.success());
+    let file = std::env::temp_dir().join(format!("evmdec-logic-{}-{name}.sol", std::process::id()));
+    std::fs::write(&file, &printed.stdout).expect("a temporary file can be written");
+    let mut asked = vec!["check"];
+    asked.extend(how);
+    asked.extend([code.as_str(), file.to_str().unwrap()]);
+    let compared = evmdec(&asked);
+    let _ = std::fs::remove_file(&file);
+    assert!(
+        compared.status.success(),
+        "{}{}\n{}",
+        String::from_utf8_lossy(&compared.stdout),
+        String::from_utf8_lossy(&compared.stderr),
+        String::from_utf8_lossy(&printed.stdout)
+    );
+}
+
+#[test]
+fn an_argument_that_is_cast_is_still_a_whole_word() {
+    printed_file_does_what_the_code_does("Trunc");
+}
+
+#[test]
+fn an_unchecked_result_wraps_where_a_checked_operation_uses_it() {
+    printed_file_does_what_the_code_does("Wrap");
+}
+
+#[test]
+fn a_narrow_sum_reverts_at_the_limit_of_its_own_type() {
+    printed_file_does_what_the_code_does("NarrowSum");
+}
+
+#[test]
+fn a_signed_sum_reverts_where_the_signed_result_does_not_fit() {
+    printed_file_does_what_the_code_does("SignedSum");
+    printed_file_does_what_the_code_does("SignedSumOld");
+}
+
+#[test]
+fn a_negative_fails_only_for_the_smallest_signed_number() {
+    printed_file_does_what_the_code_does("Neg");
+}
+
+#[test]
+fn a_type_one_use_suggests_does_not_narrow_a_slot_a_key_or_an_argument() {
+    printed_file_does_what_the_code_does("Kept");
+}
+
+#[test]
+fn a_result_a_helper_works_out_is_not_the_zero_it_started_as() {
+    printed_file_does_what_the_code_does("Unopt");
+}
+
+#[test]
+fn a_call_that_names_no_function_does_what_the_fallback_does() {
+    printed_file_does_what_old_code_does("Fallback04");
+}
+
+#[test]
+fn a_value_built_in_memory_is_handed_back_as_it_was_built() {
+    printed_file_does_what_old_code_does("MemBuild");
+}

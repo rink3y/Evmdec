@@ -202,6 +202,15 @@ impl Walk<'_> {
                         self.visit(*value, Use::Into(Place::Var(pc, *var)));
                     }
                     _ => {
+                        /* Bytes copied into a block from the call data or an answer are
+                        what the block holds from then on. No store put them there, so
+                        the block is memory and not the values stored in it. */
+                        if let Stmt::Copy { kind, dest, .. } = s {
+                            let own = self.own_block(*dest).filter(|_| *kind != op::MCOPY);
+                            if let Some((number, _)) = own {
+                                self.seen.words.insert(Place::Block(pc, number));
+                            }
+                        }
                         let skipped = ranged(s);
                         let shown = lift::stmt_exprs(s).into_iter();
                         for e in shown.filter(|e| !skipped.contains(e)) {

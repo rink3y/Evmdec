@@ -867,6 +867,10 @@ pub struct Analysis<'a> {
     level: Cell<i64>,
     // The blocks walked on the way to the next one asked for.
     way: RefCell<Vec<usize>>,
+    // How many times a summary has changed so far, and that count when each summary
+    // that waits on another was last worked out.
+    changes: Cell<u64>,
+    worked_out_at: RefCell<Vec<u64>>,
 }
 
 const MAX_EXITS: usize = 24;
@@ -958,6 +962,8 @@ impl<'a> Analysis<'a> {
             chain: RefCell::default(),
             level: Cell::new(0),
             way: RefCell::default(),
+            changes: Cell::new(0),
+            worked_out_at: RefCell::new(vec![0; prog.blocks.len()]),
         }
     }
 
@@ -985,6 +991,13 @@ impl<'a> Analysis<'a> {
                 return self.summaries.borrow()[b].clone()
             }
             Some(Memo::Provisional(n)) if n >= MAX_PROVISIONAL_RECOMPUTES => {
+                return self.summaries.borrow()[b].clone()
+            }
+            /* A summary that waited on another is worked out again once something has
+            changed. Asked again before anything has, it would come out the same and use
+            up one of its few tries: an inner loop asked for by every block of its body
+            ran out of them before the outer loop it waits on had its first exit. */
+            Some(Memo::Provisional(_)) if self.worked_out_at.borrow()[b] == self.changes.get() => {
                 return self.summaries.borrow()[b].clone()
             }
             _ => {}
@@ -1018,6 +1031,9 @@ impl<'a> Analysis<'a> {
                 s[b] = summary;
                 changed
             };
+            if changed {
+                self.changes.set(self.changes.get() + 1);
+            }
             if !changed || !dep || iterations >= 8 {
                 break;
             }
@@ -1034,6 +1050,7 @@ impl<'a> Analysis<'a> {
             Memo::Complete
         };
         self.memo.borrow_mut()[b] = Some(new_memo);
+        self.worked_out_at.borrow_mut()[b] = self.changes.get();
         self.summaries.borrow()[b].clone()
     }
 

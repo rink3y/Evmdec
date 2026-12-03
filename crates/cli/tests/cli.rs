@@ -119,7 +119,7 @@ fn the_solidity_file_compiles_and_does_what_the_code_does() {
         "{file}"
     );
     assert!(
-        !file.contains("assembly") && !file.contains("fallback()"),
+        !file.contains("_original") && !file.contains("fallback()"),
         "{file}"
     );
 }

@@ -76,6 +76,24 @@ def abi_names(abi, kind):
     abi = json.loads(abi) if isinstance(abi, str) else abi
     return [f"{e['name']}({','.join(i['type'] for i in e['inputs'])})" for e in abi if e["type"] == kind]
 
+MIN = os.path.join(DIR, "min")
+
+# One small contract for one fault, built once with the compiler its pragma names. A test
+# decompiles it and runs the whole printed file beside the code.
+def build_min():
+    for f in sorted(f for f in os.listdir(MIN) if f.endswith(".sol")):
+        name, path = f[:-4], os.path.join(MIN, f)
+        flags = ["--optimize", "--optimize-runs", "200"]
+        version = newest(pragma(open(path).read()))
+        run = subprocess.run([solc(version), "--combined-json", "bin-runtime", *flags, path],
+                             capture_output=True, text=True)
+        if run.returncode != 0:
+            sys.exit(f"{name} with solc {version}:\n{run.stderr}")
+        made = json.loads(run.stdout)["contracts"]
+        code = next(c for key, c in made.items() if key.endswith(":" + name))["bin-runtime"]
+        open(os.path.join(MIN, name + ".hex"), "w").write(code + "\n")
+        print(f"min/{name:30} {len(code) // 2:6} bytes")
+
 def build():
     functions, events, errors = set(), set(), set()
     for name in sources():
@@ -434,7 +452,7 @@ def report(args):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("step", choices=["build", "run", "own", "report"])
+    p.add_argument("step", choices=["build", "min", "run", "own", "report"])
     p.add_argument("--of", default="run")
     p.add_argument("--only", nargs="*")
     p.add_argument("--named", action="store_true")
@@ -442,7 +460,8 @@ def main():
     p.add_argument("--all", action="store_true")
     p.add_argument("--why", action="store_true")
     args = p.parse_args()
-    if args.step == "build": build()
+    if args.step == "build": build(); build_min()
+    elif args.step == "min": build_min()
     elif args.step == "report": report(args)
     else: run(args)
 

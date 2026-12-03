@@ -201,7 +201,7 @@ verified source.
 | state mutability | 509 / 515 |
 | parameter count | 513 / 515 |
 | return count | 514 / 515 |
-| parameter types, exact Solidity type | 921 / 955 |
+| parameter types, exact Solidity type | 922 / 955 |
 | parameters passed by pointer read as the right kind: byte string, array, struct | 108 / 108 |
 | arrays and structs with the right layout of members and elements | 40 / 43 |
 | arrays and structs with every member and element type exact | 24 / 43 |

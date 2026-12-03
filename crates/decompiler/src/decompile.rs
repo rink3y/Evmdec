@@ -1124,6 +1124,7 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
         }
     }
 
+    let solc08 = profile.kind == compiler::Kind::Solc && profile.checked_arithmetic;
     let env = {
         let units: Vec<(usize, &Lifted)> = functions
             .iter()
@@ -1139,13 +1140,17 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
                     .map(move |(word, ty)| (pc, word, ty))
             })
             .collect();
-        types::solve(&units, layout, &declared)
+        let named: HashSet<usize> = functions
+            .iter()
+            .filter(|f| f.signature.is_some())
+            .map(|f| f.pc)
+            .collect();
+        types::solve(&units, layout, &declared, &named, solc08)
     };
     refine_types(&mut functions, &env);
     tick("types", &mut tt);
 
     let string_slots: HashSet<U256> = loaders.values().copied().collect();
-    let solc08 = profile.kind == compiler::Kind::Solc && profile.checked_arithmetic;
     let Inventories {
         mut storage,
         events,
@@ -2215,6 +2220,9 @@ fn refine_types(functions: &mut [Function], env: &TypeEnv) {
         match f.kind {
             FnKind::External => {
                 refine_params(f.pc, &mut f.params, env);
+                if f.signature.is_none() {
+                    whole_words(f.pc, &mut f.params, env);
+                }
                 refine_returns(&mut f.returns, l, f.pc, env);
             }
             FnKind::Internal => {
@@ -2237,6 +2245,23 @@ fn refine_params(pc: usize, params: &mut [Param], env: &TypeEnv) {
             p.ty = env
                 .param_type(pc, p.index)
                 .unwrap_or_else(|| "uint256".to_string());
+        }
+    }
+}
+
+// An argument the code cuts to a type but does not hold to it is the word it is cut from.
+fn whole_words(pc: usize, params: &mut [Param], env: &TypeEnv) {
+    for p in params.iter_mut().filter(|p| !env.param_proven(pc, p.index)) {
+        let width = |prefix: &str| {
+            p.ty.strip_prefix(prefix)
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+        };
+        if p.ty == "address" || p.ty == "bool" || width("uint") {
+            p.ty = "uint256".to_string();
+        } else if width("int") {
+            p.ty = "int256".to_string();
+        } else if width("bytes") {
+            p.ty = "bytes32".to_string();
         }
     }
 }

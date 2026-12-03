@@ -148,6 +148,10 @@ struct Flags {
     word32: bool,
     wide: u32,
     modular: bool,
+    // The decoder turns away a word that does not fit the type.
+    validated: bool,
+    // The word is used whole somewhere, not cut to a type first.
+    bare: bool,
 }
 
 fn cast_checked(cast: u32, bits: u32) -> bool {
@@ -170,6 +174,7 @@ impl Flags {
         self.word32 |= other.word32;
         self.wide = self.wide.max(other.wide);
         self.modular |= other.modular;
+        self.bare |= other.bare;
     }
 }
 
@@ -200,6 +205,10 @@ struct Class {
     masked: Vec<usize>,
     from_defs: Ty,
     resolved: Ty,
+    // An argument of a function whose signature is not known, and whether the function
+    // was built with a decoder that turns away what does not fit.
+    guessed: bool,
+    strict: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +232,10 @@ pub struct TypeEnv {
     // Sequence numbers are per lifted graph, so the function scopes them.
     callee_of: HashMap<(usize, u32), usize>,
     results_len: HashMap<usize, Option<usize>>,
+    strict: bool,
+    // For each helper, the words of the call data it turns away when they do not fit
+    // their type, each as the argument its place is counted from and how far past it.
+    decoders: HashMap<usize, HashSet<(u32, U256)>>,
 }
 
 pub type Declared = (usize, u32, Ty);
@@ -293,6 +306,8 @@ pub fn solve(
     functions: &[(usize, &Lifted)],
     layout: MappingLayout,
     declared: &[Declared],
+    named: &HashSet<usize>,
+    validating: bool,
 ) -> TypeEnv {
     let mut env = TypeEnv {
         layout,
@@ -301,6 +316,8 @@ pub fn solve(
         classes: Vec::new(),
         callee_of: HashMap::new(),
         results_len: HashMap::new(),
+        strict: validating,
+        decoders: HashMap::new(),
     };
     let units: HashMap<usize, &Lifted> = functions.iter().copied().collect();
     let arity = |pc: usize| units.get(&pc).map(|l| ssa::arity(l));
@@ -330,6 +347,8 @@ pub fn solve(
             *ty,
         );
     }
+    env.decoded(functions, arity);
+    env.guess(named);
     env.propagate();
     env.run();
     if env.keys_are_words() {
@@ -362,6 +381,41 @@ impl TypeEnv {
         });
         self.ids.insert(loc, i);
         i
+    }
+
+    /* A cast cuts a word and takes any word. A type in a header turns away a word that
+    does not fit it, unless the file asks for the decoder old code had, which cuts. So an
+    argument nobody named is given a narrow type only where the code turns the word away
+    itself, or where it never uses the word whole and no decoder of the contract turns
+    anything away. */
+    fn guess(&mut self, named: &HashSet<usize>) {
+        // Vyper holds every argument to its type by a test of its range, and cuts nothing.
+        if self.vyper {
+            return;
+        }
+        let own = |loc: &Loc| matches!(loc, Loc::Param { scope, .. } if !named.contains(scope));
+        let guessed: Vec<usize> = self
+            .ids
+            .iter()
+            .filter(|(l, _)| own(l))
+            .map(|(_, i)| *i)
+            .collect();
+        self.strict |= guessed.iter().any(|i| self.classes[*i].flags.validated);
+        for i in guessed {
+            self.classes[i].guessed = true;
+            self.classes[i].strict = self.strict;
+        }
+    }
+
+    #[must_use]
+    pub fn old_decoder(&self) -> bool {
+        !self.strict && !self.vyper
+    }
+
+    #[must_use]
+    pub fn param_proven(&self, pc: usize, word: u32) -> bool {
+        let class = self.ids.get(&Loc::Param { scope: pc, word });
+        class.is_none_or(|i| proven(&self.classes[*i]))
     }
 
     fn hint(&mut self, loc: Option<Loc>, t: Ty) {
@@ -420,6 +474,7 @@ impl TypeEnv {
                 self.classes[i].weak,
                 self.classes[i].flags,
             );
+            let interface = self.classes[i].interface;
             let sources = self.classes[i].sources.clone();
             let masked = self.classes[i].masked.clone();
             for j in sources {
@@ -431,9 +486,16 @@ impl TypeEnv {
                 }
                 let (wide, modular) = (c.flags.wide, c.flags.modular);
                 c.flags.absorb(flags);
+                if c.storage {
+                    c.flags.bare = before.2.bare;
+                }
                 if masked.contains(&j) {
                     c.flags.wide = wide;
                     c.flags.modular = modular;
+                    c.flags.bare = before.2.bare;
+                } else if interface {
+                    // A decoder is a helper, and what it turns away its caller turns away.
+                    c.flags.validated |= flags.validated;
                 }
                 if (c.hints, c.weak, c.flags) != before {
                     work.push(j);
@@ -552,6 +614,11 @@ impl TypeEnv {
         for nd in &l.nodes {
             for s in &nd.stmts {
                 self.index_stmt(s, pc);
+                if let Stmt::Require { cond, data, .. } = s {
+                    if data.as_ref().is_none_or(Vec::is_empty) {
+                        self.validators(*cond, pc);
+                    }
+                }
             }
             self.index_layouts(&nd.stmts, pc);
             if let Term::SelfDestruct(a) = &nd.term {
@@ -563,6 +630,11 @@ impl TypeEnv {
             {
                 if lift::always_reverts(l, *t) {
                     self.shift_validator(*cond, pc);
+                }
+            }
+            if let Term::Branch { cond, t, f } = &nd.term {
+                if t.iter().chain([f]).any(|to| fails_with_nothing(l, *to)) {
+                    self.validators(*cond, pc);
                 }
             }
             let conds: HashSet<ExprId> = condition_exprs(nd).into_iter().collect();
@@ -713,6 +785,81 @@ impl TypeEnv {
         }
     }
 
+    fn validators(&mut self, cond: ExprId, scope: usize) {
+        let mut pending = vec![cond];
+        while let Some(e) = pending.pop() {
+            let Node::Op(o, v) = expr::node(e) else {
+                continue;
+            };
+            match o {
+                // The difference of a word and its cut is the same test, failing when set.
+                op::EQ | op::SUB | op::XOR => {
+                    for (word, cut) in [(v[0], v[1]), (v[1], v[0])] {
+                        if !cuts(cut, word) {
+                            continue;
+                        }
+                        let loc = self.location(word, scope);
+                        if let (None, Some((slot, past))) = (&loc, read_through_argument(word)) {
+                            self.decoders.entry(scope).or_default().insert((slot, past));
+                        }
+                        self.flag(loc, |f| f.validated = true);
+                    }
+                }
+                op::ISZERO | op::AND | op::OR => pending.extend(v),
+                _ => {}
+            }
+        }
+    }
+
+    /* A decoder is handed the place of a word in the call data and reads it there. The
+    word it turns away is the caller's argument at that place, or a word the caller was
+    itself handed the place of. */
+    fn decoded(&mut self, functions: &[(usize, &Lifted)], arity: impl Fn(usize) -> Option<usize>) {
+        loop {
+            let mut found: Vec<(usize, Decoded)> = Vec::new();
+            for (pc, l) in functions {
+                for site in ssa::call_sites(l, &arity) {
+                    let read = self.decoders.get(&site.callee);
+                    let (Some(read), Some(k)) = (read, arity(site.callee)) else {
+                        continue;
+                    };
+                    for (idx, val) in &site.args {
+                        let slot = (k - 1).wrapping_sub(*idx as usize) as u32;
+                        for (_, past) in read.iter().filter(|(s, _)| *s == slot) {
+                            let (base, at) = expr::split_offset(*val);
+                            let at = at.wrapping_add(*past);
+                            match base.map(expr::node) {
+                                None => {
+                                    let word = calldata_word_index(expr::konst(at));
+                                    found.extend(word.map(|w| (*pc, Decoded::Word(w))));
+                                }
+                                Some(Node::Arg(own)) => {
+                                    found.push((*pc, Decoded::Through(own, at)))
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                }
+            }
+            let mut grew = false;
+            for (pc, what) in found {
+                match what {
+                    Decoded::Word(word) => {
+                        let i = self.intern(Loc::Param { scope: pc, word });
+                        self.classes[i].flags.validated = true;
+                    }
+                    Decoded::Through(slot, past) => {
+                        grew |= self.decoders.entry(pc).or_default().insert((slot, past));
+                    }
+                }
+            }
+            if !grew {
+                return;
+            }
+        }
+    }
+
     fn account(&mut self, e: ExprId, scope: usize) {
         let inner = match expr::node(e) {
             Node::Op(op::AND, v) if expr::as_const(v[1]) == Some(expr::mask_bits(160)) => v[0],
@@ -760,11 +907,19 @@ impl TypeEnv {
     fn uses(&mut self, root: ExprId, scope: usize, context: Option<u8>) {
         let mut seen: HashSet<ExprId> = HashSet::new();
         let mut stack = vec![(root, context)];
+        if context != Some(op::ISZERO) {
+            self.whole(root, scope);
+        }
         while let Some((x, parent)) = stack.pop() {
             if !seen.insert(x) || seen.len() > MAX_VISITED {
                 continue;
             }
             let n = expr::node(x);
+            for part in expr::children(x) {
+                if !cuts(x, part) && !tests(&n, part) {
+                    self.whole(part, scope);
+                }
+            }
             match &n {
                 Node::SLoad(key, transient, _) => {
                     if let Some(path) = ssa::slot_path(*key, self.layout) {
@@ -781,6 +936,16 @@ impl TypeEnv {
                 _ => None,
             };
             stack.extend(expr::children(x).into_iter().map(|c| (c, o)));
+        }
+    }
+
+    fn whole(&mut self, e: ExprId, scope: usize) {
+        if matches!(
+            expr::node(e),
+            Node::CallDataLoad(_) | Node::Arg(_) | Node::Var(_)
+        ) {
+            let loc = self.location(e, scope);
+            self.flag(loc, |f| f.bare = true);
         }
     }
 
@@ -1316,7 +1481,53 @@ fn persistent(root: U256, steps: &[ShapeStep]) -> Shape {
     }
 }
 
+fn proven(c: &Class) -> bool {
+    !c.guessed || c.flags.validated || (!c.strict && !c.flags.bare)
+}
+
+// The whole word a type is cut from.
+fn widened(t: Ty) -> Ty {
+    match t {
+        Ty::Int(_) => Ty::Int(256),
+        Ty::Bytes(_) => Ty::Bytes(32),
+        Ty::Unknown | Ty::Conflict => t,
+        Ty::Bool | Ty::Address | Ty::Uint(_) => Ty::Uint(256),
+    }
+}
+
+// `cut` is `word` cut to a type: its low bits, its high bytes, its sign or its truth.
+fn cuts(cut: ExprId, word: ExprId) -> bool {
+    let mask = |m: ExprId| {
+        expr::as_const(m).is_some_and(|m| m.is_low_mask() || high_mask_bytes(m).is_some())
+    };
+    match expr::node(cut) {
+        Node::Op(op::AND, v) => (v[0] == word && mask(v[1])) || (v[1] == word && mask(v[0])),
+        Node::Op(op::SIGNEXTEND, v) => v[1] == word && expr::is_const(v[0]),
+        Node::Op(op::ISZERO, v) => {
+            matches!(expr::node(v[0]), Node::Op(op::ISZERO, w) if w[0] == word)
+        }
+        _ => false,
+    }
+}
+
+// A word tested for being nothing, or held against its own cut, is not used as a number.
+fn tests(n: &Node, part: ExprId) -> bool {
+    match n {
+        Node::Op(op::ISZERO, _) => true,
+        Node::Op(op::EQ | op::SUB | op::XOR, v) => cuts(v[0], part) || cuts(v[1], part),
+        _ => false,
+    }
+}
+
 fn resolve(c: &Class, evidence: Evidence) -> Ty {
+    let t = resolve_as_used(c, evidence);
+    match proven(c) {
+        true => t,
+        false => widened(t),
+    }
+}
+
+fn resolve_as_used(c: &Class, evidence: Evidence) -> Ty {
     let f = c.flags;
     let mut t = match c.from_defs.join(c.hints) {
         Ty::Uint(n) if f.checked(n) => Ty::Unknown,
@@ -1364,6 +1575,38 @@ fn resolve(c: &Class, evidence: Evidence) -> Ty {
         Ty::Bool if f.arith => Ty::Unknown,
         t => t,
     }
+}
+
+// What a call to a decoder turns away: an argument of the caller, or a word at a place
+// the caller was handed in turn.
+enum Decoded {
+    Word(u32),
+    Through(u32, U256),
+}
+
+fn read_through_argument(word: ExprId) -> Option<(u32, U256)> {
+    let Node::CallDataLoad(at) = expr::node(word) else {
+        return None;
+    };
+    let (base, past) = expr::split_offset(at);
+    match expr::node(base?) {
+        Node::Arg(slot) => Some((slot, past)),
+        _ => None,
+    }
+}
+
+// The way a decoder turns a call away: a revert that says nothing.
+fn fails_with_nothing(l: &Lifted, start: usize) -> bool {
+    let mut at = start;
+    for _ in 0..4 {
+        let nd = &l.nodes[at];
+        match &nd.term {
+            Term::Revert { len, .. } => return expr::as_const(*len) == Some(U256::ZERO),
+            Term::Jump(next) if nd.stmts.is_empty() => at = *next,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn condition_exprs(nd: &lift::LNode) -> Vec<ExprId> {

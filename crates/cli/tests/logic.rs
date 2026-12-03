@@ -1,0 +1,32 @@
+use std::process::{Command, Output};
+
+fn evmdec(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_evmdec"))
+        .args(args)
+        .output()
+        .expect("the binary runs")
+}
+
+// Decompiles a fixture and runs the printed file beside the code it was made from.
+fn printed_file_does_what_the_code_does(name: &str) {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/logic/min");
+    let code = format!("{dir}/{name}.hex");
+    let printed = evmdec(&["decompile", &code]);
+    assert!(printed.status.success());
+    let file = std::env::temp_dir().join(format!("evmdec-logic-{}-{name}.sol", std::process::id()));
+    std::fs::write(&file, &printed.stdout).expect("a temporary file can be written");
+    let compared = evmdec(&["check", &code, file.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&file);
+    assert!(
+        compared.status.success(),
+        "{}{}\n{}",
+        String::from_utf8_lossy(&compared.stdout),
+        String::from_utf8_lossy(&compared.stderr),
+        String::from_utf8_lossy(&printed.stdout)
+    );
+}
+
+#[test]
+fn an_argument_that_is_cast_is_still_a_whole_word() {
+    printed_file_does_what_the_code_does("Trunc");
+}

@@ -927,10 +927,12 @@ fn a_copy_from_the_end_of_the_call_data_is_printed_as_the_zeros_it_writes() {
     assert!(!out.contains("msg.data.length"), "{out}");
 }
 
+// The callers hand the helper an address. Handed a word of the call data, which nothing
+// holds to an address, the parameter is that whole word.
 #[test]
 fn a_parameter_declared_narrow_is_a_whole_word_in_packed_call_data() {
     let out = text(
-        "6080604052600d6004356018565b60166024356018565b005b5f5b6001018035601a5750631122334460e01b\
+        "6080604052600d3380506018565b60163280506018565b005b5f5b6001018035601a5750631122334460e01b\
          6080528060845264313131313160d81b60a4525f5f602960805f855af1505056",
     );
     assert!(out.contains("function func_0x18(address target)"), "{out}");

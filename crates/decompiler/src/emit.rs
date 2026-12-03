@@ -1680,7 +1680,12 @@ fn fmt_number(e: ExprId, outer: u8, n: &Names) -> String {
     if expr::is_const(e) {
         return fmt_prec(e, outer, n);
     }
-    if is_bool(e, n) || is_address(e, n) {
+    // A choice between 1 and 0 is eight bits wide to a compiler, and a step on it would
+    // be done in eight bits.
+    if is_bool(e, n) {
+        return format!("uint256({} ? 1 : 0)", fmt_expr(e, n));
+    }
+    if is_address(e, n) {
         return as_word(e, n);
     }
     let text = || fmt_expr(e, n);

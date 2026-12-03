@@ -212,6 +212,7 @@ struct Class {
     // The type a decoder holds the word to, which is the one a header may give it.
     proved: Ty,
     key: bool,
+    merged: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -380,6 +381,7 @@ impl TypeEnv {
             storage: loc.is_storage(),
             interface: matches!(loc, Loc::Arg { .. } | Loc::Ret { .. }),
             key: matches!(loc, Loc::Key(_)),
+            merged: matches!(loc, Loc::Var { .. }),
             hints,
             ..Class::default()
         });
@@ -1177,7 +1179,7 @@ impl TypeEnv {
                 flags.one = false;
                 flags.other = false;
                 let mut wide = 0;
-                let stored = self.classes[i].storage;
+                let stored = self.classes[i].storage || self.classes[i].merged;
                 for (val, scope) in &defs {
                     match expr::as_const(*val) {
                         Some(c) if c.is_zero() => {}
@@ -1210,6 +1212,8 @@ impl TypeEnv {
                                 // cut there, which the helper's own uses say.
                                 (_, Node::ReturnData(..) | Node::MLoad(..)) if stored => 256,
                                 (_, Node::CopiedWord(..) | Node::CallDataLoad(_)) if stored => 256,
+                                // A value two paths give carries what either was given.
+                                (Ty::Unknown, Node::Var(_)) => self.held_width(*val, *scope),
                                 _ => 0,
                             });
                             if vt != Ty::Bool && !expr::is_boolean(*val) {
@@ -1314,6 +1318,13 @@ impl TypeEnv {
             }
         }
         Ty::Unknown
+    }
+
+    fn held_width(&self, e: ExprId, scope: usize) -> u32 {
+        let class = self
+            .location(e, scope)
+            .and_then(|loc| self.ids.get(&loc).copied());
+        class.map_or(0, |i| self.classes[i].def_wide)
     }
 
     fn resolved_of(&self, loc: &Loc) -> Ty {

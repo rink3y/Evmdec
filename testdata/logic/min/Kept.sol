@@ -21,4 +21,7 @@ contract Kept {
     function set(uint256 i) external { bitmap[i >> 8] |= uint256(1) << (i & 0xff); }
     function test(uint256 i) external view returns (bool) { return bitmap[i >> 8] & (uint256(1) << (i & 0xff)) != 0; }
     function signed(uint8 a) external pure returns (int8) { return int8(a); }
+    // A flag moved up a word: a choice of 1 or 0 is eight bits wide where it is written.
+    function flagBit(bool a) external pure returns (uint256) { return uint256(a ? 1 : 0) << 24; }
+    function flagTimes(bool a) external pure returns (uint256) { return uint256(a ? 1 : 0) * 1000; }
 }

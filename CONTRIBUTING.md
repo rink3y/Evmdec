@@ -30,6 +30,13 @@ corpus/sample_ids_multichain.txt` (or `sample_ids.txt` for mainnet only).
 `./corpus/run_sample.sh` prints one line for each contract in it, and the other scripts read it
 with `DIR=sample ./corpus/verify_all.sh` and `python3 corpus/bench.py --dir sample`.
 
+`testdata/logic` holds contracts written to be decompiled, one feature to a function, each built
+with solc 0.4.26 to 0.8.39. `python3 corpus/logic.py run` decompiles every build, with and
+without names, and runs the printed file beside the bytecode. `report` then says for each
+function whether it was equal, different, or refused by the compiler, and `report --why`
+groups the reasons. `own` asks the same of the checked file. `build` compiles the sources
+again and fetches the compilers it needs.
+
 ## Style
 
 Google's Rust style guide, `rustfmt.toml` as committed. Named-field structs over tuples of more

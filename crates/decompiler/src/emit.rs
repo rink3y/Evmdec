@@ -4985,15 +4985,22 @@ pub fn fmt_term_halt(t: &Term, n: &Names) -> Option<String> {
                 let listed = words.iter().enumerate().map(|(j, v)| flag_or(j, *v, n));
                 format!("return ({});", listed.collect::<Vec<_>>().join(", "))
             }
-            Some(words) if !words.is_empty() => format!(
-                "return ({});",
-                strip_outer_parens(&fmt_payload(
-                    words,
-                    expr::as_const(*len),
-                    n,
-                    PayloadKind::Return
-                ))
-            ),
+            Some(words) if !words.is_empty() => {
+                let shown = fmt_payload(words, expr::as_const(*len), n, PayloadKind::Return);
+                /* A function that hands back bytes or a list hands back more words than
+                it declares values. The words are what the caller is given, so they are
+                given as they lie, where a list of them would be no value of that type. */
+                let laid_out = n.return_types.iter().any(|ty| dynamic_type(ty));
+                match laid_out && !shown.starts_with('"') {
+                    true => {
+                        let word = |w: &ExprId| format!("uint256({})", fmt_number(*w, 0, n));
+                        let all: Vec<String> = words.iter().map(word).collect();
+                        let size = fmt_expr(*len, n);
+                        format!("_returned(abi.encodePacked({}), {size});", all.join(", "))
+                    }
+                    false => format!("return ({});", strip_outer_parens(&shown)),
+                }
+            }
             Some(_) => "return;".into(),
             None => {
                 if expr::as_const(*len) == Some(U256::ZERO) {

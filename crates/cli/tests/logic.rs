@@ -79,3 +79,8 @@ fn a_result_a_helper_works_out_is_not_the_zero_it_started_as() {
 fn a_call_that_names_no_function_does_what_the_fallback_does() {
     printed_file_does_what_old_code_does("Fallback04");
 }
+
+#[test]
+fn a_value_built_in_memory_is_handed_back_as_it_was_built() {
+    printed_file_does_what_old_code_does("MemBuild");
+}

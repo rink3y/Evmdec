@@ -3294,7 +3294,17 @@ fn helpers(c: &Contract, plain: &BTreeSet<usize>, mut work: Vec<usize>) -> BTree
 /* What plain Solidity has no word for, written once and called by name: a string taken
 as the place it lies at and back, a word of the data a call gave back, and how much it
 gave. */
-const HELPERS: [(&str, &str); 40] = [
+const HELPERS: [(&str, &str); 41] = [
+    (
+        "_returned(",
+        "    function _returned(bytes memory data, uint256 size) private pure {
+        assembly {
+            return(add(data, 32), size)
+        }
+    }
+
+",
+    ),
     (
         "_wrapping_add(",
         "    function _wrapping_add(uint256 a, uint256 b) private pure returns (uint256 c) {

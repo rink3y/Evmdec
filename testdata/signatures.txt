@@ -860,6 +860,8 @@ comptrollerImplementation()
 pendingComptrollerImplementation()
 _become(address)
 
+decodeMove(bytes)
+encodeMove(address,uint256)
 boughtBy(address)
 buyNow()
 lastBuyer()

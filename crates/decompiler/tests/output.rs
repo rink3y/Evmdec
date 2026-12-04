@@ -685,8 +685,9 @@ fn a_read_is_printed_on_the_side_of_a_store_or_a_create_the_code_made_it_on() {
         &shortened,
         &[
             "uint256 prev__memory__calldata_4 = _memory(_calldata(4));",
-            "_store(_calldata(4), _memory(_calldata(4)) - 1);",
-            "require(_memory(prev__memory__calldata_4 + 31 + _calldata(4)) >> 248 != 0);",
+            "unchecked { _store(_calldata(4), (_memory(_calldata(4)) - 1)); }",
+            "unchecked { require(_memory((prev__memory__calldata_4 + 31 + _calldata(4))) >> 248 \
+             != 0); }",
         ],
     );
     let gathered = text(
@@ -840,9 +841,9 @@ fn a_step_that_wraps_in_a_range_test_is_marked_as_untested() {
         "60806040526004358051808201515f55606381036102e29010600155602435602357005b634e487b7160e0\
          1b5f52601160045260245ffd",
     );
-    // The length is also an offset into memory, which is why its sums print bare elsewhere.
+    // A place the caller sent, added to a length, can pass the end of a word as well.
     assert!(
-        out.contains("stor_0 = _memory(_calldata(4) + _memory(_calldata(4)));"),
+        out.contains("unchecked { stor_0 = _memory((_calldata(4) + _memory(_calldata(4)))); }"),
         "{out}"
     );
     assert!(
@@ -962,9 +963,9 @@ fn a_folded_helper_that_reads_a_word_it_stored_reads_it_after_the_store() {
     in_order(
         &out,
         &[
-            "_store(_calldata(0) + 32, _memory(_calldata(0)));",
+            "unchecked { _store((_calldata(0) + 32), _memory(_calldata(0))); }",
             "_store(_calldata(0), 5);",
-            "_store(_calldata(0) + 64, _memory(_calldata(0) + 32));",
+            "unchecked { _store((_calldata(0) + 64), _memory((_calldata(0) + 32))); }",
         ],
     );
 }

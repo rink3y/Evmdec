@@ -589,12 +589,12 @@ fn a_function_a_compiler_would_refuse_is_its_code_under_its_text() {
             .any(|line| line.contains("require(wards[msg.sender] == 1")),
         "{note:?}"
     );
-    let after = &source[at..]
+    let calls = source
         .lines()
-        .nth(note.len())
-        .expect("a function follows the note");
-    assert!(after.starts_with("    function "), "{after}");
-    assert!(source[at..].contains("        _original();\n    }"));
+        .filter(|line| line.trim() == "_original();")
+        .count();
+    assert_eq!(calls, 1, "the code is reached through the fallback alone");
+    assert!(source.contains("    fallback() external payable {\n        _original();\n    }"));
     assert!(source.contains("functions are kept as the code of the contract"));
 }
 
@@ -659,7 +659,7 @@ fn types_follow_values_through_helpers_and_range_checks() {
         "{curve}"
     );
     assert!(curve.contains("function func_6b441a40(address arg0) external"));
-    assert!(curve.contains("function func_8da5cb5b() external view returns (address)"));
+    assert!(curve.contains("function func_8da5cb5b() external view returns (uint256)"));
     let compound = evmdec::decompile::decompile(&by_name("compound_ceth"), &opts).source;
     assert!(
         compound.contains(
@@ -698,7 +698,7 @@ fn types_use_validators_precompiles_and_literals() {
     let tricrypto = source("curve_tricrypto_ng");
     for header in [
         "function func_a9059cbb(address arg0, uint256 arg1) external returns (bool)",
-        "function func_cab4d3db() external view returns (address)",
+        "function func_cab4d3db() external view returns (uint256)",
         "function func_59189017(uint256 arg0) external view returns (uint256)",
         "function func_ddca3f43() external view returns (uint256)",
     ] {
@@ -1155,7 +1155,7 @@ fn stores_nothing_reads_are_left_out() {
         body.contains("(ret_2_0, ret_2_1) = func_0x3349(stor_9, stor_8, stor_16, stor_15);"),
         "the helper hands back the two words of its array: {body}"
     );
-    assert!(body.contains("return ret_3_0 * 1e18 / totalSupply;"));
+    assert!(body.contains("return _div(ret_3_0 * 1e18, totalSupply);"));
 
     assert!(
         pool.contains("loc_220 = loc_220 + 1;\n                if (loc_220 != 2) {"),
@@ -1184,7 +1184,7 @@ fn what_a_helper_writes_and_what_was_read_before_it_stay_in_the_text() {
     let body = &proxy[start..start + proxy[start..].find("\n    }").unwrap()];
     assert!(
         body.contains("_store(arg0, arg1);")
-            && body.contains("_copy_calldata(arg0 + 32, arg2, arg1);"),
+            && body.contains("_copy_calldata((arg0 + 32), arg2, arg1);"),
         "the helper fills memory its caller sends on: {body}"
     );
     let token = source("../../testdata/regress/minime_token.hex");
@@ -1216,7 +1216,7 @@ fn a_merged_value_is_assigned_on_every_way_in() {
     };
     let helper = source("../../testdata/regress/umbrella_batch_helper.hex");
     assert!(
-        helper.contains("if (!ret_1_0) {\n            v1 = arg2;\n        } else {"),
+        helper.contains("if (ret_1_0 == 0) {\n            v1 = arg2;\n        } else {"),
         "the branch that skips the swap still hands its amount to the join"
     );
     let token = source("../../testdata/regress/minime_token.hex");
@@ -1470,7 +1470,7 @@ fn an_old_value_is_named_where_every_use_of_it_passes() {
     assert!(named < add.find("if (uint96(").expect("the first facet test"));
     assert!(
         router.contains(
-            "if (stor_5[address(uint160(_calldata(arg4 + 32)))][ret_2_0] != 0) \
+            "if (stor_5[address(uint160(_calldata((arg4 + 32))))][ret_2_0] != 0) \
              _fail(abi.encodeWithSelector(bytes4(0xc5f2be51)));"
         ),
         "the lock is read after the permit ran"
@@ -1517,11 +1517,13 @@ fn a_helper_declares_every_stack_place_it_reads_and_returns_what_it_makes() {
     assert!(head.ends_with("internal returns (uint256, uint256) {"));
     let call = line("= func_0x11e0(").trim();
     assert!(
-        call.starts_with("(ret_10_0, ret_10_1) = func_0x11e0(_calldata(arg2 + 192), ")
-            && call.ends_with(", arg2, target, arg0, arg1, ret_1_0);"),
+        call.starts_with(
+            "unchecked { (ret_10_0, ret_10_1) = func_0x11e0(_calldata((arg2 + 192)), "
+        ) && call.ends_with(", arg2, target, arg0, arg1, ret_1_0); }"),
         "the call passes the seven places the helper reads and binds its two results: {call}"
     );
-    assert!(router.contains("return (_calldata(arg2 + 128), _word(returned_2, 0));"));
+    let both = "unchecked { return (_calldata((arg2 + 128)), _word(returned_2, 0)); }";
+    assert!(router.contains(both));
     let gauge = regress("vyper_gauge.hex").source;
     assert!(gauge.contains("function _transfer(uint256 amount, address to, address from)"));
     assert!(gauge.contains("_transfer(amount, to, msg.sender);"));
@@ -1564,7 +1566,7 @@ fn call_data_is_the_bytes_the_writes_left_under_one_pointer_name() {
     assert!(helper.contains(".deposit(arg2, address(this));"));
     let gauge = regress("vyper_gauge.hex").source;
     assert!(
-        gauge.contains("stor_21.call(abi.encodePacked(bytes4(mem[0x3c8])));"),
+        gauge.contains("address(uint160(stor_21)).call(abi.encodePacked(bytes4(mem[0x3c8])));"),
         "a call of four bytes is not a word"
     );
     let proxy = regress("swap_proxy.hex").source;
@@ -1580,7 +1582,7 @@ fn call_data_is_the_bytes_the_writes_left_under_one_pointer_name() {
     );
     let dvn = regress("layerzero_dvn.hex").source;
     assert!(
-        dvn.contains("_calldata(v3 + _calldata(v3 + 64)), ptr3);")
+        dvn.contains("_calldata((v3 + _calldata((v3 + 64)))), ptr3);")
             && dvn.contains(".call(_range(ptr3, ret_7_0 - ptr3));")
     );
 }
@@ -1678,7 +1680,7 @@ fn a_slot_read_before_an_outside_call_is_not_printed_as_read_after_it() {
         .expect("the supply is kept");
     let called = gauge[read..].find(".call(").expect("the controller") + read;
     let divided = gauge[called..]
-        .find(" / loc_240 >= loc_1c0);")
+        .find(", loc_240) >= loc_1c0);")
         .expect("the division");
     assert!(
         !gauge[read + 1..called + divided].contains("loc_240 = "),

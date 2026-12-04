@@ -3,8 +3,8 @@ use crate::keccak;
 use crate::lift::{self, Lifted, Stmt, Term, FREE_POINTER};
 use crate::opcode as op;
 use crate::sigs;
-use crate::solidity::close_of;
-use crate::types::signed_bound;
+use crate::solidity;
+use crate::types::{self, Ty};
 use crate::u256::U256;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -147,6 +147,7 @@ pub struct Names {
     pub flags: RefCell<HashSet<String>>,
     pub temp_of: RefCell<HashMap<ExprId, String>>,
     pub pure_callees: HashSet<usize>,
+    pub event_marks: Option<EventMarks>,
     pub bools: HashSet<ExprId>,
     pub addresses: HashSet<ExprId>,
     pub return_types: Vec<String>,
@@ -302,6 +303,30 @@ impl Checked {
         }
         found
     }
+
+    fn told_by(&self, values: Vec<ExprId>) -> HashSet<Site> {
+        let mut told = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut pending = values;
+        while let Some(e) = pending.pop() {
+            if !seen.insert(e) {
+                continue;
+            }
+            pending.extend(expr::children(e));
+            let Node::Op(o, v) = expr::node(e) else {
+                continue;
+            };
+            let quotient = matches!(o, op::DIV | op::SDIV | op::MOD | op::SMOD);
+            if quotient || matches!(o, op::ADD | op::SUB | op::MUL) {
+                told.extend(self.ops.get(&e).into_iter().flatten());
+                told.extend(self.product_limit(e).into_iter().flatten());
+            }
+            if quotient {
+                told.extend(self.divisors.get(&v[1]).into_iter().flatten());
+            }
+        }
+        told
+    }
 }
 
 fn tested(set: &mut HashMap<ExprId, Vec<Site>>, e: ExprId, site: Option<Site>) {
@@ -315,17 +340,6 @@ fn tested(set: &mut HashMap<ExprId, Vec<Site>>, e: ExprId, site: Option<Site>) {
 which of its sums, differences, products and quotients are checked. The test either holds
 the result itself or compares the two operands. */
 pub fn checked_ops(l: &Lifted) -> Checked {
-    let code = |data: &Option<Vec<ExprId>>| -> Option<u64> {
-        let words = data.as_deref().filter(|w| w.len() >= 2)?;
-        if leading_selector(words[0], None) != Some(SEL_PANIC) {
-            return None;
-        }
-        let len = 4 + 32 * (words.len() - 1);
-        let code = expr::as_const(shifted_word_len(words, 0, Some(len)))?.low_u64();
-        [PANIC_OVERFLOW, PANIC_DIV_BY_ZERO, PANIC_EMPTY_POP]
-            .contains(&code)
-            .then_some(code)
-    };
     // The words of a panic are written on the way to a revert that several tests share.
     let panics = |mut node: usize| {
         for _ in 0..4 {
@@ -334,7 +348,7 @@ pub fn checked_ops(l: &Lifted) -> Checked {
                 return None;
             }
             match &nd.term {
-                Term::Revert { data, .. } => return code(data),
+                Term::Revert { data, .. } => return panic_code(data.as_deref()),
                 Term::Jump(next) => node = *next,
                 _ => return None,
             }
@@ -345,7 +359,8 @@ pub fn checked_ops(l: &Lifted) -> Checked {
     for nd in &l.nodes {
         for (i, s) in nd.stmts.iter().enumerate() {
             if let Stmt::Require { cond, data, .. } = s {
-                guards.extend(code(data).map(|c| (*cond, c, Some((nd.id, i)))));
+                let code = panic_code(data.as_deref());
+                guards.extend(code.map(|c| (*cond, c, Some((nd.id, i)))));
             }
         }
         if let Term::Branch { cond, t, f } = &nd.term {
@@ -363,46 +378,87 @@ pub fn checked_ops(l: &Lifted) -> Checked {
     let max = konst_max();
     let mut found = Checked::default();
     for (cond, code, site) in guards {
-        let mut pending = vec![cond];
-        while let Some(e) = pending.pop() {
+        // Each part of a test goes with whether the test wants it to be nothing.
+        let mut pending = vec![(cond, false)];
+        while let Some((e, nothing)) = pending.pop() {
             match expr::node(e) {
+                Node::Op(op::ISZERO, v) => pending.push((v[0], !nothing)),
                 // A word under a constant mask is one value, not two tests.
-                Node::Op(op::ISZERO | op::OR | op::AND, v)
-                    if !v.iter().any(|x| expr::is_const(*x)) =>
-                {
-                    pending.extend(v)
+                Node::Op(op::OR | op::AND, v) if !v.iter().any(|x| expr::is_const(*x)) => {
+                    pending.extend(v.into_iter().map(|part| (part, nothing)))
                 }
                 // A difference tested against zero is a test for equality.
                 Node::Op(o @ (op::EQ | op::LT | op::GT | op::SLT | op::SGT | op::SUB), v) => {
+                    // A difference that has to be something before a division is the
+                    // divisor itself, whatever else it says of its two parts.
+                    if o == op::SUB && code == PANIC_DIV_BY_ZERO && !nothing {
+                        tested(&mut found.divisors, e, site);
+                    }
                     let signed = matches!(o, op::SLT | op::SGT);
+                    let ordered = matches!(o, op::LT | op::GT);
                     for (x, y) in [(v[0], v[1]), (v[1], v[0])] {
+                        // A test of two words in order fails for an `x` above `y` or for
+                        // one below it, and which says what operator it can be the test of.
+                        let reads_less = (o == op::LT) == (x == v[0]);
+                        let fails_above = ordered && reads_less != nothing;
                         match expr::node(x) {
                             _ if within(x, y) => {}
-                            Node::Op(op::DIV, d) => match expr::node(d[0]) {
-                                Node::Op(op::MUL, m) if m.contains(&d[1]) => {
-                                    tested(&mut found.ops, d[0], site);
+                            Node::Op(divided @ (op::DIV | op::SDIV), d) => {
+                                match expr::node(d[0]) {
+                                    Node::Op(op::MUL, m) if m.contains(&d[1]) => {
+                                        tested(&mut found.ops, d[0], site);
+                                        // Divided again with its sign, the product is
+                                        // one of signed numbers.
+                                        if divided == op::SDIV {
+                                            found.signed.entry(d[0]).or_insert(256);
+                                        }
+                                    }
+                                    /* A limit divided by an operand is part of the test
+                                    and tested by nothing itself: by nothing it gives
+                                    nothing, where a file's own division would fail. */
+                                    _ => {}
                                 }
-                                /* A limit divided by an operand is part of the test and
-                                tested by nothing itself: by nothing it gives nothing,
-                                where a file's own division would fail. */
-                                _ => {}
-                            },
+                            }
                             // A division by a power of two is lifted as a shift.
                             Node::Op(op::SHR, d) if doubled_by(d[1], d[0]) => {
                                 tested(&mut found.ops, d[1], site);
                             }
                             /* Two numbers of a narrow type differ by more than the
                             type holds only when the difference wrapped, which is what
-                            a bare difference of words tests. */
+                            a bare difference of words tests. The test has to fail for
+                            a difference above the limit, not for one below it. */
                             Node::Op(op::SUB, d) if narrow_difference(&d, y) => {
-                                tested(&mut found.ops, x, site);
+                                if fails_above {
+                                    tested(&mut found.ops, x, site);
+                                }
                             }
                             /* A result held against one of its own operands is the test
                             of that result. Held against anything else it is only an
                             operand of the difference the test guards. Held against a
                             number it is a sum in a type narrower than a word. A bare
                             operator on whole words would not hold it to that number. */
-                            Node::Op(..) if !expr::is_const(y) && within(y, x) => {
+                            Node::Op(step, parts) if !expr::is_const(y) && parts.contains(&y) => {
+                                /* A sum that wrapped is less than its operand and a
+                                difference that wrapped is more. A test that fails the
+                                other way round is not the test the operator makes: the
+                                code added a number so large that the sum was lifted as
+                                a difference, or the reverse. */
+                                let other_way = ordered
+                                    && match step {
+                                        op::ADD => fails_above,
+                                        op::SUB => !fails_above,
+                                        _ => false,
+                                    };
+                                /* The largest or the smallest of a signed type with an
+                                operand added is the limit older code holds the other
+                                operand to. It is part of the test and wraps there. */
+                                let bound = |part: &ExprId| {
+                                    expr::as_const(*part)
+                                        .is_some_and(|c| types::signed_bound(c).is_some())
+                                };
+                                if other_way || (signed && parts.iter().any(bound)) {
+                                    continue;
+                                }
                                 tested(&mut found.ops, x, site);
                                 if signed {
                                     found.signed.entry(x).or_insert(256);
@@ -410,10 +466,14 @@ pub fn checked_ops(l: &Lifted) -> Checked {
                             }
                             _ => {}
                         }
-                        // Built from a difference and its own first operand, the
-                        // difference folds to the second operand, which nothing tested.
+                        /* Built from a difference and its own first operand, the
+                        difference folds to the second operand, which nothing tested.
+                        Two numbers held against each other with their signs say nothing
+                        of their difference as words either. */
                         let difference = expr::op2(op::SUB, x, y);
-                        if matches!(expr::node(difference), Node::Op(op::SUB, d) if d[0] == x) {
+                        let taken =
+                            matches!(expr::node(difference), Node::Op(op::SUB, d) if d[0] == x);
+                        if taken && !signed {
                             tested(&mut found.ops, difference, site);
                         }
                         /* Solidity up to 0.8.15 tests a sum against max - y and a
@@ -436,7 +496,7 @@ pub fn checked_ops(l: &Lifted) -> Checked {
                             };
                             let fits = |e: ExprId, bits: u32| expr::value_bits(e) <= bits;
                             let bits = match (signed, from) {
-                                (true, Some(c)) => signed_bound(c).unwrap_or(256),
+                                (true, Some(c)) => types::signed_bound(c).unwrap_or(256),
                                 (false, Some(c)) if c.is_low_mask() => c.bits(),
                                 _ => 256,
                             };
@@ -487,7 +547,12 @@ pub fn checked_ops(l: &Lifted) -> Checked {
                             its test. */
                             for bytes in (c.byte_len().max(1) as u32)..=32 {
                                 let top = expr::mask_bits(8 * bytes);
-                                if top == c || (bytes < 32 && expr::value_bits(x) > 8 * bytes) {
+                                /* Only a test that fails for a number above the
+                                limit holds it under the largest of an unsigned type.
+                                One that asks whether the two are the same, or holds
+                                them against each other with their signs, does not. */
+                                let other = !fails_above || top == c;
+                                if other || (bytes < 32 && expr::value_bits(x) > 8 * bytes) {
                                     continue;
                                 }
                                 let sum = expr::op2(op::ADD, x, expr::konst(top.wrapping_sub(c)));
@@ -500,7 +565,7 @@ pub fn checked_ops(l: &Lifted) -> Checked {
                             about to be negated, and the negative is tested as a signed
                             one. Held against any other number it is not. */
                             let negated = expr::op2(op::SUB, expr::konst(U256::ZERO), x);
-                            let smallest = signed_bound(c).filter(|_| c.is_negative());
+                            let smallest = types::signed_bound(c).filter(|_| c.is_negative());
                             let extended = |bits: &u32| *bits == 256 || sign_extended_to(x, *bits);
                             if let Some(bits) = smallest.filter(extended) {
                                 tested(&mut found.ops, negated, site);
@@ -509,6 +574,10 @@ pub fn checked_ops(l: &Lifted) -> Checked {
                         }
                     }
                 }
+                /* A value that has to be something is about to divide or to be stepped
+                down by one. One that has to be nothing guards neither: stepped down it
+                would fail exactly where the code goes on. */
+                _ if nothing => {}
                 _ if code == PANIC_DIV_BY_ZERO => {
                     tested(&mut found.divisors, e, site);
                 }
@@ -522,61 +591,61 @@ pub fn checked_ops(l: &Lifted) -> Checked {
             }
         }
     }
-    found.untold = untold_tests(l, &found, &code);
+    found.untold = untold_tests(l, &found);
     found
 }
 
 /* A test that is left out is told by the operator it guards printing bare. When that
-operator stands nowhere in the function nothing tells the test, so it has to be printed. */
-fn untold_tests(
-    l: &Lifted,
-    found: &Checked,
-    code: &dyn Fn(&Option<Vec<ExprId>>) -> Option<u64>,
-) -> HashSet<ExprId> {
-    let mut printed: HashSet<ExprId> = HashSet::new();
-    let mut pending: Vec<ExprId> = Vec::new();
+operator stands nowhere in the function nothing tells the test, so it has to be printed.
+Whether the operator stands where the test was made is settled where values are given
+their places, which leaves further tests untold. */
+fn untold_tests(l: &Lifted, found: &Checked) -> HashSet<ExprId> {
+    let mut printed: Vec<ExprId> = Vec::new();
     for nd in &l.nodes {
         for s in &nd.stmts {
             match s {
                 Stmt::Drop(_) => {}
-                Stmt::Require { data, .. } if code(data).is_some() => {}
-                _ => pending.extend(lift::stmt_exprs(s)),
+                Stmt::Require { data, .. } if panic_code(data.as_deref()).is_some() => {}
+                _ => printed.extend(lift::stmt_exprs(s)),
             }
         }
-        pending.extend(lift::term_exprs(&nd.term));
+        printed.extend(lift::term_exprs(&nd.term));
     }
-    pending.extend(l.edge_assigns.values().flatten().map(|(_, v)| *v));
-    while let Some(e) = pending.pop() {
-        if printed.insert(e) {
-            pending.extend(expr::children(e));
-        }
-    }
-    let mut told: HashSet<Site> = HashSet::new();
-    for e in &printed {
-        let Node::Op(o, v) = expr::node(*e) else {
-            continue;
-        };
-        let quotient = matches!(o, op::DIV | op::SDIV | op::MOD | op::SMOD);
-        if quotient || matches!(o, op::ADD | op::SUB | op::MUL) {
-            told.extend(found.ops.get(e).into_iter().flatten());
-            told.extend(found.product_limit(*e).into_iter().flatten());
-        }
-        if quotient {
-            told.extend(found.divisors.get(&v[1]).into_iter().flatten());
-        }
-    }
+    printed.extend(l.edge_assigns.values().flatten().map(|(_, v)| *v));
+    let told = found.told_by(printed);
     let mut untold = HashSet::new();
     for nd in &l.nodes {
         for (i, s) in nd.stmts.iter().enumerate() {
             if let Stmt::Require { cond, data, .. } = s {
-                let overflow = matches!(code(data), Some(PANIC_OVERFLOW | PANIC_DIV_BY_ZERO));
-                if overflow && !told.contains(&(nd.id, i)) {
+                let fails = arithmetic_failure(data.as_deref()).is_some();
+                if fails && !told.contains(&(nd.id, i)) {
                     untold.insert(*cond);
                 }
             }
         }
     }
     untold
+}
+
+// Only the panics a compiler writes for a step of arithmetic or an empty list count.
+#[must_use]
+pub fn panic_code(data: Option<&[ExprId]>) -> Option<u64> {
+    let words = data.filter(|w| w.len() >= 2)?;
+    if leading_selector(words[0], None) != Some(SEL_PANIC) {
+        return None;
+    }
+    let len = 4 + 32 * (words.len() - 1);
+    let code = expr::as_const(shifted_word_len(words, 0, Some(len)))?.low_u64();
+    [PANIC_OVERFLOW, PANIC_DIV_BY_ZERO, PANIC_EMPTY_POP]
+        .contains(&code)
+        .then_some(code)
+}
+
+// An operator of the language makes these two failures itself, so only they can be left
+// to it.
+#[must_use]
+pub fn arithmetic_failure(data: Option<&[ExprId]>) -> Option<u64> {
+    panic_code(data).filter(|code| [PANIC_OVERFLOW, PANIC_DIV_BY_ZERO].contains(code))
 }
 
 fn sign_extended_to(e: ExprId, bits: u32) -> bool {
@@ -588,9 +657,23 @@ fn sign_extended_to(e: ExprId, bits: u32) -> bool {
     }
 }
 
+fn shifted_by(factors: &[ExprId]) -> Option<(ExprId, u32)> {
+    let power = |x: &ExprId| expr::as_const(*x).filter(|c| c.is_power_of_two() && c.bits() > 1);
+    match (
+        factors,
+        factors.first().and_then(power),
+        factors.get(1).and_then(power),
+    ) {
+        ([_, value], Some(c), _) => Some((*value, c.bits() - 1)),
+        ([value, _], _, Some(c)) => Some((*value, c.bits() - 1)),
+        _ => None,
+    }
+}
+
 fn narrow_difference(parts: &[ExprId], limit: ExprId) -> bool {
-    expr::as_const(limit)
-        .is_some_and(|c| c.is_low_mask() && parts.iter().all(|p| expr::value_bits(*p) <= c.bits()))
+    let fits = |c: U256| parts.iter().all(|p| expr::value_bits(*p) <= c.bits());
+    // No difference of words is above the largest word, so that limit tests nothing.
+    expr::as_const(limit).is_some_and(|c| c.is_low_mask() && c.bits() < 256 && fits(c))
 }
 
 fn doubled_by(product: ExprId, shift: ExprId) -> bool {
@@ -626,6 +709,9 @@ pub struct Offsets {
     places: HashSet<ExprId>,
     bases: HashSet<ExprId>,
     ranged: HashSet<ExprId>,
+    // Sums that name a slot of storage. A slot is a hash or a small number, so a step
+    // from one stays in a word as surely as two hashes differ.
+    slots: HashSet<ExprId>,
     handed: std::sync::Arc<HashMap<usize, BTreeSet<usize>>>,
 }
 
@@ -685,6 +771,7 @@ fn offsets_in(pc: usize, l: &Lifted, places: &mut HashMap<usize, Places>) -> Off
         })
     };
     let mut pending: Vec<ExprId> = Vec::new();
+    let mut keys: Vec<ExprId> = Vec::new();
     let mut roots: Vec<ExprId> = l.edge_assigns.values().flatten().map(|(_, v)| *v).collect();
     let own = places.get(&pc).cloned().unwrap_or_default();
     for nd in &l.nodes {
@@ -692,7 +779,10 @@ fn offsets_in(pc: usize, l: &Lifted, places: &mut HashMap<usize, Places>) -> Off
         for s in &nd.stmts {
             match s {
                 Stmt::MStore { off, .. } => pending.push(*off),
-                Stmt::SStore { key, .. } => pending.push(*key),
+                Stmt::SStore { key, .. } => {
+                    pending.push(*key);
+                    keys.push(*key);
+                }
                 Stmt::Log { off, len, .. } | Stmt::Create { off, len, .. } => {
                     pending.extend([*off, *len])
                 }
@@ -728,6 +818,9 @@ fn offsets_in(pc: usize, l: &Lifted, places: &mut HashMap<usize, Places>) -> Off
         if !seen.insert(e) {
             continue;
         }
+        if let Node::SLoad(key, _, _) = expr::node(e) {
+            keys.push(key);
+        }
         match expr::node(e) {
             Node::MLoad(a, _)
             | Node::SLoad(a, _, _)
@@ -751,6 +844,11 @@ fn offsets_in(pc: usize, l: &Lifted, places: &mut HashMap<usize, Places>) -> Off
         ranged,
         ..Offsets::default()
     };
+    while let Some(key) = keys.pop() {
+        if let (true, Node::Op(op::ADD | op::SUB, v)) = (found.slots.insert(key), expr::node(key)) {
+            keys.extend(v);
+        }
+    }
     let mut pending: Vec<(ExprId, bool)> = pending.into_iter().map(|e| (e, true)).collect();
     while let Some((e, base)) = pending.pop() {
         let new = match base {
@@ -829,7 +927,18 @@ impl Names {
     tested one. A division by a constant that is not zero needs no test, and an address
     in an allocated block is not a sum. */
     fn arithmetic(&self, e: ExprId) -> Option<Arithmetic> {
-        let checked = self.checked.as_ref()?;
+        let Some(checked) = self.checked.as_ref() else {
+            /* Vyper tests a divisor itself and then divides with the bare instruction,
+            and it tests a product by dividing it again, by a number that may be
+            nothing. The instruction gives nothing there, where an operator fails. */
+            let divisor = match expr::node(e) {
+                Node::Op(op::DIV | op::SDIV | op::MOD | op::SMOD, v) => Some(v[1]),
+                _ => None,
+            };
+            let bare =
+                self.layout == MappingLayout::Vyper && divisor.is_some_and(|d| !expr::is_const(d));
+            return bare.then_some(Arithmetic::Untested);
+        };
         // Multiplying or dividing by a power of two moves bits. It is how a field is packed.
         let shift = |x: ExprId| match expr::node(x) {
             Node::Const(c) => c.is_power_of_two(),
@@ -838,9 +947,11 @@ impl Names {
         };
         let (tested, safe) = match expr::node(e) {
             Node::Op(op::ADD | op::SUB, _) => (checked.ops.contains_key(&e), false),
+            // The bits moved have to stay in the word, or the product is cut where a
+            // tested one would fail.
             Node::Op(op::MUL, v) => (
                 checked.ops.contains_key(&e) || checked.product_limit(e).is_some(),
-                v.iter().any(|x| shift(*x)),
+                v.iter().any(|x| shift(*x)) && expr::value_bits(e) < 256,
             ),
             Node::Op(op::DIV | op::SDIV | op::MOD | op::SMOD, v) => (
                 checked.ops.contains_key(&e) || checked.divisors.contains_key(&v[1]),
@@ -860,9 +971,34 @@ impl Names {
         let place = || used() || (!self.offsets.ranged.contains(&e) && self.is_offset(e, 0));
         Some(match tested {
             true => Arithmetic::Tested,
-            false if safe || place() => Arithmetic::Exempt,
+            false if safe || (place() && self.stays_in_a_word(e)) => Arithmetic::Exempt,
             false => Arithmetic::Untested,
         })
+    }
+
+    /* A place in memory is a small number: memory that far up costs more gas than there
+    is. A place worked out from the call data is whatever the caller sent, so a sum of
+    such places can pass the end of a word, where the code goes on with what is left and
+    an operator of the language would fail. */
+    fn in_memory(&self, e: ExprId) -> bool {
+        let known = match expr::node(e) {
+            Node::MLoad(at, _) => is_free_pointer(at),
+            Node::Env(op::MSIZE, _) => true,
+            _ => false,
+        };
+        known || block_ref(e, self).is_some()
+    }
+
+    fn stays_in_a_word(&self, e: ExprId) -> bool {
+        let small = |x: &ExprId| expr::value_bits(*x) <= 128;
+        let held = self.offsets.slots.contains(&e);
+        match expr::node(e) {
+            Node::Op(op::ADD, v) => {
+                held || v.iter().any(|x| self.in_memory(*x)) || v.iter().all(small)
+            }
+            Node::Op(op::SUB, v) => held || v.iter().any(|x| self.in_memory(*x)),
+            _ => false,
+        }
     }
 
     fn unchecked(&self, e: ExprId) -> bool {
@@ -920,6 +1056,13 @@ impl Names {
         }
     }
 
+    // Tests found to have no operator where they were made, which are printed after all.
+    pub fn leave_untold(&mut self, tests: Vec<ExprId>) {
+        if let Some(checked) = &mut self.checked {
+            checked.untold.extend(tests);
+        }
+    }
+
     #[must_use]
     pub fn test_sites(&self, e: ExprId) -> Vec<Site> {
         let Some(checked) = self.checked.as_ref() else {
@@ -944,6 +1087,7 @@ impl Names {
                 &mut self.offsets.places,
                 &mut self.offsets.bases,
                 &mut self.offsets.ranged,
+                &mut self.offsets.slots,
                 &mut self.call_starts,
             ];
             for set in sets {
@@ -973,13 +1117,14 @@ impl Names {
             for (e, limits) in renamed {
                 checked.limits.entry(e).or_insert(limits);
             }
-            let renamed: Vec<(ExprId, u32)> = checked
-                .narrow
-                .iter()
-                .map(|(e, bits)| (expr::substitute(*e, &named, &mut memo), *bits))
-                .collect();
-            for (e, bits) in renamed {
-                checked.narrow.entry(e).or_insert(bits);
+            for widths in [&mut checked.narrow, &mut checked.signed] {
+                let renamed: Vec<(ExprId, u32)> = widths
+                    .iter()
+                    .map(|(e, bits)| (expr::substitute(*e, &named, &mut memo), *bits))
+                    .collect();
+                for (e, bits) in renamed {
+                    widths.entry(e).or_insert(bits);
+                }
             }
             let renamed: Vec<ExprId> = checked
                 .untold
@@ -1016,8 +1161,7 @@ impl Names {
     // A later block must not refer to one declared inside another branch.
     pub fn end_block(&self) {
         self.temp_of.borrow_mut().clear();
-        self.memo.borrow_mut().clear();
-        self.bare.borrow_mut().clear();
+        self.forget_texts();
         let mut stale = self.stale.borrow_mut();
         for e in self.block_stale.borrow_mut().drain(..) {
             stale.remove(&e);
@@ -1032,10 +1176,17 @@ impl Names {
         self.replace_stale(loads);
     }
 
+    /* The text of a value is kept once printed. A value that has since been given a name,
+    or lost one, prints otherwise, and so does every value made from it. */
+    pub fn forget_texts(&self) {
+        self.memo.borrow_mut().clear();
+        self.bare.borrow_mut().clear();
+    }
+
     pub fn forward(&self, value: ExprId, name: String, place: ExprId) {
         self.forwarded.borrow_mut().insert(value, name);
         self.forward_places.borrow_mut().insert(value, place);
-        self.memo.borrow_mut().clear();
+        self.forget_texts();
     }
 
     // Text long enough to be moved to a line of its own cannot stand where it is worked out
@@ -1063,7 +1214,7 @@ impl Names {
         let before = stale.len();
         stale.extend(loads);
         if stale.len() != before {
-            self.memo.borrow_mut().clear();
+            self.forget_texts();
         }
     }
     fn seq(&self, s: u32) -> u32 {
@@ -1168,6 +1319,22 @@ pub fn is_selector_expr(e: ExprId) -> bool {
                 && matches!(expr::node(v[0]), Node::CallDataLoad(o) if expr::as_const(o) == Some(U256::ZERO))
         }
         _ => false,
+    }
+}
+
+// The selector where the call data holds it, at the top of the first word.
+fn selector_in_place(e: ExprId) -> bool {
+    matches!(expr::node(e), Node::Op(op::AND, v) if !is_selector_expr(v[0])) && is_selector_expr(e)
+}
+
+/* `msg.sig` is four bytes, which as a word stand at its top. Code that moved the
+selector down holds a number, and the text has to say so: a step on the bytes would be
+worked out in four bytes, and a cast would move them. */
+fn selector_shown(e: ExprId) -> Option<&'static str> {
+    match (is_selector_expr(e), selector_in_place(e)) {
+        (false, _) => None,
+        (true, true) => Some("msg.sig"),
+        (true, false) => Some("uint32(msg.sig)"),
     }
 }
 
@@ -1308,11 +1475,142 @@ fn fmt_prec(e: ExprId, outer: u8, n: &Names) -> String {
     paren(s, p, outer)
 }
 
-// The declared types of an event a file can name, for a file a compiler has to take.
-fn known_event_types(topics: &[ExprId]) -> Vec<String> {
-    let first = topics.first().and_then(|t| expr::as_const(*t));
-    let known = first.and_then(|t0| sigs::event(&t0.to_be_bytes()));
-    known.map_or_else(Vec::new, |sig| sigs::params_of(&sig))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    Topic,
+    Data,
+}
+
+// Keyed by the first topic of an event logged under a known signature.
+pub type EventMarks = HashMap<U256, Vec<Held>>;
+
+// The first topic is left out of `topics`, and `data` is there only where its words are
+// known one by one.
+#[derive(Clone, Debug)]
+pub struct Logged {
+    pub topics: Vec<ExprId>,
+    pub data: Option<Vec<ExprId>>,
+}
+
+// A dynamic value is not logged as whole words of its own, so it has none here.
+fn logged_words(ty: &str) -> Option<Vec<Ty>> {
+    let one = |ty: &str| Ty::declared(ty).filter(|t| !matches!(t, Ty::Unknown | Ty::Conflict));
+    match ty.strip_suffix(']').and_then(|t| t.rsplit_once('[')) {
+        Some((element, count)) => {
+            let count = count.parse::<usize>().ok().filter(|n| *n <= 32)?;
+            Some(vec![one(element)?; count])
+        }
+        None => Some(vec![one(ty)?]),
+    }
+}
+
+/* Whether one place the event is logged fits a choice of topics: each topic and each
+word of the data has to be a value of the type it would be given. Data that is not known
+word by word is not held to the types. A text that gives it to the wrong value is one a
+compiler refuses. */
+fn fits_marks(types: &[String], marks: &[Held], at: &Logged) -> bool {
+    let mut topics = at.topics.iter();
+    let mut data = at.data.as_ref().map(|words| words.iter());
+    let mut known = at.data.is_some();
+    for (ty, mark) in types.iter().zip(marks) {
+        match (mark, logged_words(ty), &mut data) {
+            (Held::Topic, Some(words), _) if words.len() == 1 => {
+                if !topics
+                    .next()
+                    .is_some_and(|v| types::is_cut_to(*v, words[0]))
+                {
+                    return false;
+                }
+            }
+            (Held::Topic, _, _) => return false,
+            (Held::Data, Some(words), Some(data)) if known => {
+                let fits = |t: &Ty| data.next().is_some_and(|v| types::is_cut_to(*v, *t));
+                if !words.iter().all(fits) {
+                    return false;
+                }
+            }
+            (Held::Data, _, _) => known = false,
+        }
+    }
+    !known || data.is_none_or(|mut rest| rest.next().is_none())
+}
+
+// The choices are gone through in the order that keeps the first values longest.
+fn next_places(places: &mut [usize], of: usize) -> bool {
+    let chosen = places.len();
+    let Some(moved) = (0..chosen).rev().find(|i| places[*i] < of - (chosen - i)) else {
+        return false;
+    };
+    places[moved] += 1;
+    for i in moved + 1..chosen {
+        places[i] = places[i - 1] + 1;
+    }
+    true
+}
+
+/* A signature names the types of an event's values and not which of them are indexed,
+and a file has to say which. Said wrong, a value lands under the type of another and is
+cut to it. So the places are worked out from the code: a choice stands only if it fits
+every place the event is logged. The first values are tried first, as authors mostly
+index those. With no choice that stands the event cannot be declared by its name. */
+#[must_use]
+pub fn indexed_places(types: &[String], logged: &[Logged]) -> Option<Vec<Held>> {
+    let indexed = logged.first()?.topics.len();
+    if indexed > types.len() || logged.iter().any(|l| l.topics.len() != indexed) {
+        return None;
+    }
+    let mut places: Vec<usize> = (0..indexed).collect();
+    loop {
+        let held = |i: usize| match places.contains(&i) {
+            true => Held::Topic,
+            false => Held::Data,
+        };
+        let marks: Vec<Held> = (0..types.len()).map(held).collect();
+        if logged.iter().all(|at| fits_marks(types, &marks, at)) {
+            return Some(marks);
+        }
+        if !next_places(&mut places, types.len()) {
+            return None;
+        }
+    }
+}
+
+struct NamedEvent {
+    name: String,
+    types: Vec<String>,
+    marks: Vec<Held>,
+}
+
+impl NamedEvent {
+    // The data holds these in order.
+    fn data_types(&self) -> Vec<String> {
+        let plain = self
+            .types
+            .iter()
+            .zip(&self.marks)
+            .filter(|(_, held)| **held == Held::Data);
+        plain.map(|(ty, _)| ty.clone()).collect()
+    }
+}
+
+fn named_event(topics: &[ExprId], n: &Names) -> Option<NamedEvent> {
+    let first = expr::as_const(*topics.first()?)?;
+    let signature = sigs::event(&first.to_be_bytes())?;
+    let types = sigs::params_of(&signature);
+    // Without marks worked out for the contract the first values are taken for topics.
+    let leading = |i: usize| match i + 1 < topics.len() {
+        true => Held::Topic,
+        false => Held::Data,
+    };
+    let marks = match &n.event_marks {
+        Some(marks) => marks.get(&first)?.clone(),
+        None => (0..types.len()).map(leading).collect(),
+    };
+    Some(NamedEvent {
+        name: sigs::name_of(&signature).to_string(),
+        types,
+        marks,
+    })
 }
 
 fn as_declared(ty: &str, e: ExprId, n: &Names) -> String {
@@ -1358,39 +1656,39 @@ fn listed(types: &[String], words: Vec<String>) -> Vec<String> {
 }
 
 pub fn fmt_log_parts(topics: &[ExprId], data_args: Vec<String>, n: &Names) -> String {
-    let mut args: Vec<String> = Vec::new();
-    let mut name = None;
-    if let Some(t0) = topics.first().and_then(|t| expr::as_const(*t)) {
-        if let Some(sig) = sigs::event(&t0.to_be_bytes()) {
-            name = Some(sigs::name_of(&sig).to_string());
+    if let Some(event) = named_event(topics, n) {
+        let mut data = listed(&event.data_types(), data_args).into_iter();
+        let mut indexed = topics[1..].iter();
+        let mut args: Vec<String> = Vec::new();
+        // The values stand in the order the signature gives them.
+        for (ty, held) in event.types.iter().zip(&event.marks) {
+            let value = match held {
+                Held::Topic => indexed.next().map(|t| as_declared(ty, *t, n)),
+                Held::Data => data.next(),
+            };
+            args.extend(value);
         }
+        // Whatever is left is more than the signature has values for. It is still
+        // written, so that a compiler refuses the line and the code is kept.
+        args.extend(indexed.map(|t| fmt_expr(*t, n)));
+        args.extend(data);
+        return format!("emit {}({});", event.name, args.join(", "));
     }
-    let start = if name.is_some() { 1 } else { 0 };
-    let types = known_event_types(topics);
-    for (i, t) in topics[start..].iter().enumerate() {
-        args.push(match types.get(i) {
-            Some(ty) => as_declared(ty, *t, n),
-            None => fmt_expr(*t, n),
-        });
-    }
-    args.extend(listed(
-        types.get(topics.len() - start..).unwrap_or(&[]),
-        data_args,
-    ));
-    match name {
-        Some(nm) => format!("emit {}({});", nm, args.join(", ")),
-        None => match topics.first().and_then(|t| expr::as_const(*t)) {
-            /* An event known only by its first topic is declared anonymous, with the
-            topic as its first indexed value. Every other value is declared a word, which
-            is what it is in the log whatever type the author gave it. */
-            Some(t0) => {
-                let mut words = vec![t0.to_hex_padded(32)];
-                words.extend(topics[1..].iter().map(|t| as_word(*t, n)));
-                words.extend(args[topics.len()..].iter().cloned());
-                format!("emit {}({});", event_placeholder_name(t0), words.join(", "))
-            }
-            None => format!("log{}({});", topics.len(), args.join(", ")),
-        },
+    match topics.first().and_then(|t| expr::as_const(*t)) {
+        /* An event known only by its first topic is declared anonymous, with the topic
+        as its first indexed value. Every other value is declared a word, which is what
+        it is in the log whatever type the author gave it. */
+        Some(t0) => {
+            let mut words = vec![t0.to_hex_padded(32)];
+            words.extend(topics[1..].iter().map(|t| as_word(*t, n)));
+            words.extend(data_args);
+            format!("emit {}({});", event_placeholder_name(t0), words.join(", "))
+        }
+        None => {
+            let mut args: Vec<String> = topics.iter().map(|t| fmt_expr(*t, n)).collect();
+            args.extend(data_args);
+            format!("log{}({});", topics.len(), args.join(", "))
+        }
     }
 }
 
@@ -1565,6 +1863,10 @@ pub fn is_hidden_require(cond: ExprId, data: Option<&[ExprId]>, n: &Names) -> bo
     if !n.hide_checked || n.checked.as_ref().is_some_and(|c| c.untold.contains(&cond)) {
         return false;
     }
+    // A test worked out to a constant has no step left in the text to fail in its place.
+    if expr::is_const(cond) {
+        return false;
+    }
     let Some(words) = data else {
         return false;
     };
@@ -1689,6 +1991,11 @@ fn fmt_number(e: ExprId, outer: u8, n: &Names) -> String {
         TextType::Signed(256) => format!("uint256({})", text()),
         TextType::Signed(_) => format!("uint256(int256({}))", text()),
         TextType::Bytes(32) => format!("uint256({})", text()),
+        // Short bytes stand at the top of a word everywhere but in a slot, which keeps
+        // them at its low end.
+        TextType::Bytes(bytes) if matches!(expr::node(e), Node::SLoad(..)) => {
+            format!("uint256(uint{}({}))", 8 * bytes, text())
+        }
         TextType::Bytes(_) => format!("uint256(bytes32({}))", text()),
         TextType::Short => format!("uint256({})", text()),
         TextType::Word => fmt_prec(e, outer, n),
@@ -1741,6 +2048,12 @@ fn held_as_word(e: ExprId, n: &Names) -> bool {
 fn shown_as(e: ExprId, n: &Names) -> TextType {
     if held_as_word(e, n) {
         return TextType::Word;
+    }
+    if is_selector_expr(e) {
+        return match selector_in_place(e) {
+            true => TextType::Bytes(4),
+            false => TextType::Short,
+        };
     }
     let sized =
         |ty: &str, prefix: &str| ty.strip_prefix(prefix).and_then(|d| d.parse::<u32>().ok());
@@ -1815,10 +2128,20 @@ fn whole_packed(key: ExprId, n: &Names) -> Option<String> {
 }
 
 fn packed_store(key: ExprId, val: ExprId, n: &Names) -> Option<String> {
-    let whole = fmt_prec(val, P_SHIFT + 1, n);
+    let shared = sharing(key, n);
+    let first = shared.first()?.2;
+    /* The word is worked out once, before any of the variables is given its part. Worked
+    out again for each, it would read the variables the line has already written. */
+    let held = format!("word_{first}");
+    let plain = expr::is_const(val) || n.temp_of.borrow().contains_key(&val);
+    let whole = match plain {
+        true => fmt_prec(val, P_SHIFT + 1, n),
+        false => held.clone(),
+    };
     let given = |(offset, bits, name, ty): &(u32, u32, &String, &str)| {
-        let part = match offset {
-            0 => fmt_expr(val, n),
+        let part = match (offset, plain) {
+            (0, true) => fmt_expr(val, n),
+            (0, false) => whole.clone(),
             _ => format!("{whole} >> {}", 8 * offset),
         };
         let value = match *ty {
@@ -1829,8 +2152,12 @@ fn packed_store(key: ExprId, val: ExprId, n: &Names) -> Option<String> {
         };
         format!("{name} = {value};")
     };
-    let writes: Vec<String> = sharing(key, n).iter().map(given).collect();
-    (!writes.is_empty()).then(|| writes.join(" "))
+    let writes: Vec<String> = shared.iter().map(given).collect();
+    let writes = writes.join(" ");
+    Some(match plain {
+        true => writes,
+        false => format!("{{ uint256 {held} = {}; {writes} }}", fmt_number(val, 0, n)),
+    })
 }
 
 // A flag is not ordered for a compiler, nor is an address against a number.
@@ -1972,7 +2299,7 @@ fn as_type(ty: &str, e: ExprId, n: &Names) -> String {
         let inner = text
             .strip_prefix(ty)
             .and_then(|rest| rest.strip_prefix('('))?;
-        (close_of(inner) == Some(inner.len().checked_sub(1)?)).then_some(text)
+        (solidity::close_of(inner) == Some(inner.len().checked_sub(1)?)).then_some(text)
     };
     match ty {
         "address" => as_address(e, n),
@@ -3169,6 +3496,16 @@ fn fmt_inner(e: ExprId, n: &Names) -> (String, u8) {
             );
             (divided, P_PRIMARY)
         }
+        /* A product by a power of two that nothing tests moves bits, and is cut as a
+        shift is. It is given its own brackets: a shift binds looser than the sum a
+        product usually stands in. */
+        Node::Op(op::MUL, v) if n.unchecked(e) => match shifted_by(&v) {
+            Some((value, by)) => {
+                let shown = format!("({} << {by})", fmt_number(value, P_SHIFT, n));
+                (shown, P_PRIMARY)
+            }
+            None => (format!("unchecked({})", fmt_bare(e, 0, n)), P_PRIMARY),
+        },
         Node::Op(..) if n.unchecked(e) => (format!("unchecked({})", fmt_bare(e, 0, n)), P_PRIMARY),
         Node::Op(o, v) => {
             if let (op::ADD | op::SUB | op::MUL, Some(bits)) = (o, n.signed_type(e)) {
@@ -3221,7 +3558,12 @@ fn fmt_narrow_step(o: u8, v: &[ExprId], bits: u32, n: &Names) -> (String, u8) {
 /* Inside the marker of an unchecked operator an operand that is unchecked too needs no
 marker of its own. One that is checked has to say so, or it would read as unchecked. */
 fn fmt_bare(e: ExprId, outer: u8, n: &Names) -> String {
-    if !n.unchecked(e) {
+    // A value that goes by a name is printed by it, whatever it was worked out from.
+    let named = n.aliases.contains_key(&e)
+        || n.stale.borrow().contains_key(&e)
+        || n.forwarded.borrow().contains_key(&e)
+        || n.temp_of.borrow().contains_key(&e);
+    if named || !n.unchecked(e) {
         return fmt_number(e, outer, n);
     }
     if let Some((s, p)) = n.bare.borrow().get(&e) {
@@ -3491,8 +3833,8 @@ fn fmt_op(o: u8, v: &[ExprId], n: &Names) -> (String, u8) {
             P_LOR,
         ),
         (op::AND, 2) => {
-            if is_selector_expr(expr::intern(Node::Op(op::AND, v.to_vec()))) {
-                return ("msg.sig".into(), P_PRIMARY);
+            if let Some(shown) = selector_shown(expr::intern(Node::Op(op::AND, v.to_vec()))) {
+                return (shown.into(), P_PRIMARY);
             }
             if let Some(m) = expr::as_const(v[1]) {
                 if m.is_low_mask() {
@@ -3549,8 +3891,8 @@ fn fmt_op(o: u8, v: &[ExprId], n: &Names) -> (String, u8) {
             P_SHIFT,
         ),
         (op::SHR, 2) => {
-            if is_selector_expr(expr::intern(Node::Op(op::SHR, v.to_vec()))) {
-                return ("msg.sig".into(), P_PRIMARY);
+            if let Some(shown) = selector_shown(expr::intern(Node::Op(op::SHR, v.to_vec()))) {
+                return (shown.into(), P_PRIMARY);
             }
             // A signed value shifted as it stands would keep its sign.
             (
@@ -3643,6 +3985,11 @@ fn low_160_of(lhs: ExprId, rhs: ExprId) -> bool {
 /* A word compared with its own low 160 bits is a test of its range. Cast to an address on
 both sides it would hold for every word. */
 fn fmt_eq_lhs(lhs: ExprId, rhs: ExprId, n: &Names) -> String {
+    // Held against a selector the code is written with, the four bytes stay four bytes
+    // and the other side is written as four.
+    if is_selector_expr(lhs) && expr::is_const(rhs) {
+        return "msg.sig".to_string();
+    }
     match low_160_of(lhs, rhs) {
         true => format!("uint256(uint160({}))", fmt_expr(rhs, n)),
         false if unlike(lhs, rhs, n) => fmt_number(lhs, P_EQ + 1, n),
@@ -3662,9 +4009,7 @@ fn fmt_eq_rhs(lhs: ExprId, rhs: ExprId, prec: u8, n: &Names) -> String {
     if is_selector_expr(lhs) {
         if let Some(c) = expr::as_const(rhs) {
             // Masked where the call data holds it, a selector is the constant's high four bytes.
-            let in_place =
-                matches!(expr::node(lhs), Node::Op(op::AND, v) if !is_selector_expr(v[0]));
-            let c = if in_place { c >> 224 } else { c };
+            let c = if selector_in_place(lhs) { c >> 224 } else { c };
             let sel = c.low_u64() as u32;
             let s = c.to_hex_padded(4).to_string();
             return match sigs::function(sel) {
@@ -4092,7 +4437,8 @@ fn typed_arg(ty: &str, e: ExprId, n: &Names) -> Option<String> {
             let cast = text
                 .strip_prefix(narrow)
                 .and_then(|rest| rest.strip_prefix('('));
-            let whole = cast.is_some_and(|inner| close_of(inner) == Some(inner.len() - 1));
+            let whole =
+                cast.is_some_and(|inner| solidity::close_of(inner) == Some(inner.len() - 1));
             let bits = width_of(narrow).filter(|b| b % 8 == 0 && (8..256).contains(b))?;
             (whole || fits(e, bits)).then_some(text)
         }
@@ -4428,12 +4774,13 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
                 return format!("_log{}({});", topics.len(), given.join(", "));
             }
             let first = topics.first().and_then(|t| expr::as_const(*t));
-            let unnamed = first.is_some_and(|t0| sigs::event(&t0.to_be_bytes()).is_none());
-            let types = known_event_types(topics);
-            let declared = |i: usize| types.get(topics.len().saturating_sub(1) + i);
+            let event = named_event(topics, n);
+            let unnamed = first.is_some() && event.is_none();
+            let types = event.map_or_else(Vec::new, |e| e.data_types());
+            let declared = |i: usize| types.get(i);
             let data_args: Vec<String> = match data {
                 Some(words) if unnamed => words.iter().map(|w| as_word(*w, n)).collect(),
-                Some(words) if words.len() + topics.len() == types.len() + 1 => {
+                Some(words) if words.len() == types.len() => {
                     let typed = |(i, w): (usize, &ExprId)| match declared(i) {
                         Some(ty) => as_declared(ty, *w, n),
                         None => fmt_expr(*w, n),
@@ -4788,6 +5135,8 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
                     let p = fmt_payload(words, len, n, PayloadKind::Revert);
                     if p == "Panic(assert failed)" {
                         format!("assert({});", c)
+                    } else if expr::as_const(*cond).is_some_and(|c| c.is_zero()) {
+                        failure(&p)
                     } else if !p.starts_with('"') {
                         let failed = fmt_cond(expr::op1(op::ISZERO, *cond), n);
                         format!("if ({failed}) {}", failure(&p))

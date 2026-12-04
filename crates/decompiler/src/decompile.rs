@@ -1172,6 +1172,7 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
     let string_slots: HashSet<U256> = loaders.values().copied().collect();
     let Inventories {
         mut storage,
+        event_marks,
         events,
         errors,
         mut strings,
@@ -1246,10 +1247,13 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
         names.offsets = offsets.next().unwrap_or_default();
         names.rebind(&hashes);
         names.pure_callees = pure_callees.clone();
+        names.event_marks = Some(event_marks.clone());
         names.array_resizers = array_resizers.clone();
         crate::clock::check();
-        let (tested, bindings) = crate::structure::name_tested(&l, &names);
-        names.rebind(&bindings);
+        let tested = crate::structure::name_tested(&l, &names);
+        names.leave_untold(tested.untold);
+        names.rebind(&tested.bindings);
+        let tested = tested.lifted;
         let (bound, bindings) = crate::structure::bind_shared(&tested, &names);
         names.rebind(&bindings);
         emit::note_block_lengths(&bound, &mut names);
@@ -2250,10 +2254,230 @@ fn refine_types(functions: &mut [Function], env: &TypeEnv) {
             FnKind::Internal => {
                 f.params = internal_params(l, f.pc, f.n_args, env);
                 refine_results(&mut f.returns, f.pc, env);
+                whole_results(&mut f.returns, l);
             }
             _ => {}
         }
         f.bool_vars = bool_vars(f.pc, l, env);
+    }
+    widen_whole_arguments(functions);
+}
+
+fn whole_type(ty: &str) -> Option<&'static str> {
+    match Ty::declared(ty)? {
+        Ty::Uint(256) | Ty::Int(256) | Ty::Bytes(32) => None,
+        Ty::Uint(_) | Ty::Address | Ty::Bool => Some("uint256"),
+        Ty::Int(_) => Some("int256"),
+        Ty::Bytes(_) => Some("bytes32"),
+        _ => None,
+    }
+}
+
+fn takes_cut(step: ExprId, operand: ExprId, t: Ty) -> bool {
+    let low = match t {
+        Ty::Uint(bits) | Ty::Int(bits) => bits,
+        Ty::Address => 160,
+        Ty::Bool => 1,
+        _ => 0,
+    };
+    let number = |e: ExprId| {
+        expr::as_const(e)
+            .filter(U256::fits_u64)
+            .map(|c| c.low_u64())
+    };
+    match (expr::node(step), t) {
+        (Node::Op(op::ISZERO, _), Ty::Bool) => true,
+        // An account is asked for by the low twenty bytes of the word that names it.
+        (Node::Op(op::BALANCE | op::EXTCODESIZE | op::EXTCODEHASH, v), Ty::Address) => {
+            v[0] == operand
+        }
+        (Node::Op(op::AND, v), Ty::Bytes(bytes)) => {
+            let masks = v.iter().filter_map(|m| expr::as_const(*m));
+            masks
+                .filter_map(types::high_mask_bytes)
+                .any(|kept| kept <= bytes)
+        }
+        (Node::Op(op::AND, v), _) => {
+            let masks = v.iter().filter_map(|m| expr::as_const(*m));
+            masks.filter(U256::is_low_mask).any(|m| m.bits() <= low)
+        }
+        (Node::Op(op::SIGNEXTEND, v), _) if v[1] == operand => {
+            number(v[0]).is_some_and(|k| 8 * (k + 1) <= u64::from(low))
+        }
+        (Node::Op(op::SHL, v), _) if v[1] == operand => {
+            number(v[0]).is_some_and(|by| by + u64::from(low) >= 256)
+        }
+        _ => false,
+    }
+}
+
+/* The values a statement uses of an argument as a whole word. A call goes to the low
+twenty bytes of the word it is given, so the account called is no such use, and an
+argument handed on to a helper that declares the same type is taken as that helper
+takes it. */
+fn used_whole(
+    s: &Stmt,
+    argument: ExprId,
+    t: Ty,
+    same_type: impl Fn(usize, usize) -> bool,
+) -> Vec<ExprId> {
+    let mut values = lift::stmt_exprs(s);
+    let mut leave_out = |value: ExprId| {
+        if let Some(at) = values.iter().position(|v| *v == value) {
+            values.remove(at);
+        }
+    };
+    match s {
+        Stmt::Call { addr, .. } if t == Ty::Address => leave_out(*addr),
+        Stmt::Internal { callee, args, .. } => {
+            let handed_on = args.iter().enumerate();
+            let handed_on = handed_on.filter(|(j, v)| **v == argument && same_type(*callee, *j));
+            for (_, value) in handed_on {
+                leave_out(*value);
+            }
+        }
+        _ => {}
+    }
+    values
+}
+
+// A helper may take an argument cut to its type at every use, and then the type loses
+// nothing whatever its callers hand in.
+fn taken_whole(
+    l: &Lifted,
+    argument: ExprId,
+    t: Ty,
+    same_type: impl Fn(usize, usize) -> bool,
+) -> bool {
+    let mut pending: Vec<ExprId> = Vec::new();
+    for nd in &l.nodes {
+        let stated = nd.stmts.iter();
+        pending.extend(stated.flat_map(|s| used_whole(s, argument, t, &same_type)));
+        pending.extend(lift::term_exprs(&nd.term));
+    }
+    pending.extend(l.edge_assigns.values().flatten().map(|(_, v)| *v));
+    if pending.contains(&argument) {
+        return true;
+    }
+    let mut seen = HashSet::new();
+    while let Some(x) = pending.pop() {
+        if !seen.insert(x) {
+            continue;
+        }
+        let parts = read_parts(x);
+        if parts.contains(&argument) && !takes_cut(x, argument, t) {
+            return true;
+        }
+        pending.extend(parts);
+    }
+    false
+}
+
+struct CallOf {
+    caller: usize,
+    args: Vec<ExprId>,
+}
+
+struct Widened {
+    function: usize,
+    param: usize,
+    ty: &'static str,
+}
+
+/* A value handed to a helper fits the helper's type where the caller holds it under
+that type itself, as one of its own arguments, or where the code cut it to the type. */
+fn fits_at_call(from: &Function, value: ExprId, ty: &str, t: Ty) -> bool {
+    let own = |index: Option<usize>| {
+        let declared = index.and_then(|i| from.params.get(i));
+        declared.is_some_and(|p| p.ty == ty)
+    };
+    let arity = from.lifted.as_ref().map_or(0, ssa::arity);
+    match expr::node(value) {
+        Node::Arg(i) if from.kind == FnKind::Internal => own(arity.checked_sub(1 + i as usize)),
+        Node::CallDataLoad(at) if from.kind == FnKind::External => {
+            own(emit::calldata_word_index(at).map(|i| i as usize))
+        }
+        _ => types::is_cut_to(value, t),
+    }
+}
+
+fn calls_of_helpers(functions: &[Function]) -> HashMap<usize, Vec<CallOf>> {
+    let mut calls: HashMap<usize, Vec<CallOf>> = HashMap::new();
+    for (caller, f) in functions.iter().enumerate() {
+        let nodes = f.lifted.iter().flat_map(|l| l.nodes.iter());
+        for s in nodes.flat_map(|nd| nd.stmts.iter()) {
+            if let Stmt::Internal { callee, args, .. } = s {
+                // The values are copied out: the types of `functions` are changed
+                // while these are still read.
+                let args = args.clone();
+                calls
+                    .entry(*callee)
+                    .or_default()
+                    .push(CallOf { caller, args });
+            }
+        }
+    }
+    calls
+}
+
+fn arguments_to_widen(functions: &[Function], calls: &HashMap<usize, Vec<CallOf>>) -> Vec<Widened> {
+    let mut widened = Vec::new();
+    for (function, f) in functions.iter().enumerate() {
+        let Some(l) = f.lifted.as_ref().filter(|_| f.kind == FnKind::Internal) else {
+            continue;
+        };
+        let arity = ssa::arity(l);
+        for (param, p) in f.params.iter().enumerate() {
+            let (Some(ty), Some(t)) = (whole_type(&p.ty), Ty::declared(&p.ty)) else {
+                continue;
+            };
+            let Some(depth) = arity.checked_sub(1 + param) else {
+                continue;
+            };
+            let argument = expr::intern(Node::Arg(depth as u32));
+            let made = calls.get(&f.pc).map_or(&[][..], Vec::as_slice);
+            let fitting = |call: &CallOf| {
+                let handed = call.args.get(param);
+                handed.is_some_and(|v| fits_at_call(&functions[call.caller], *v, &p.ty, t))
+            };
+            let safe = !made.is_empty() && made.iter().all(fitting);
+            let same_type = |callee: usize, place: usize| {
+                let helper = functions.iter().find(|h| h.pc == callee);
+                let declared = helper.and_then(|h| h.params.get(place));
+                declared.is_some_and(|d| d.ty == p.ty)
+            };
+            if !safe && taken_whole(l, argument, t, same_type) {
+                widened.push(Widened {
+                    function,
+                    param,
+                    ty,
+                });
+            }
+        }
+    }
+    widened
+}
+
+/* A helper's argument is declared narrower than a word only where that loses nothing:
+the helper takes nothing of it but the cut value, or every call hands in a value that
+fits. Declared narrow otherwise, the text would cut at the call what the code hands on
+whole. One helper hands its argument on to the next, so this is done until no type
+changes. */
+fn widen_whole_arguments(functions: &mut [Function]) {
+    let calls = calls_of_helpers(functions);
+    loop {
+        let widened = arguments_to_widen(functions, &calls);
+        if widened.is_empty() {
+            return;
+        }
+        for Widened {
+            function,
+            param,
+            ty,
+        } in widened
+        {
+            functions[function].params[param].ty = ty.to_string();
+        }
     }
 }
 
@@ -2307,6 +2531,7 @@ fn refine_returns(returns: &mut [String], l: &Lifted, pc: usize, env: &TypeEnv) 
     if rets.is_empty() || rets.iter().any(|w| w.len() != returns.len()) {
         return;
     }
+    let joined = ssa::phi_defs(l);
     for (i, ty) in returns.iter_mut().enumerate() {
         let t = rets
             .iter()
@@ -2317,9 +2542,29 @@ fn refine_returns(returns: &mut [String], l: &Lifted, pc: usize, env: &TypeEnv) 
         if ty != "uint256" {
             continue;
         }
-        if let Some(t) = t.solidity() {
+        let on_every_path =
+            |w: &&[ExprId]| cut_on_every_path(w[i], t, &joined, &mut HashSet::new());
+        let cut = rets.iter().all(on_every_path);
+        if let Some(t) = t.solidity().filter(|_| cut) {
             *ty = t;
         }
+    }
+}
+
+// A value that is one of several, by the path the code took, is cut where each of them is.
+fn cut_on_every_path(
+    e: ExprId,
+    t: Ty,
+    joined: &HashMap<ExprId, Vec<ExprId>>,
+    seen: &mut HashSet<ExprId>,
+) -> bool {
+    match joined.get(&e) {
+        // One that comes round a loop to itself adds no value of its own.
+        Some(_) if !seen.insert(e) => true,
+        Some(values) => values
+            .iter()
+            .all(|v| cut_on_every_path(*v, t, joined, seen)),
+        None => types::is_cut_to(e, t),
     }
 }
 
@@ -2351,6 +2596,33 @@ fn refine_results(returns: &mut [String], pc: usize, env: &TypeEnv) {
             if let Some(t) = env.result_type(pc, i as u16) {
                 *ty = t;
             }
+        }
+    }
+}
+
+/* What a helper hands back is declared narrower than a word only where the helper cut
+it on every way out. Its caller takes the word as it comes, and a narrow type would cut
+what the code hands back whole. */
+fn whole_results(returns: &mut [String], l: &Lifted) {
+    let joined = ssa::phi_defs(l);
+    let handed: Vec<&Vec<ExprId>> = l
+        .nodes
+        .iter()
+        .filter_map(|nd| match &nd.term {
+            Term::InternalReturn(values) => Some(values),
+            _ => None,
+        })
+        .collect();
+    for (i, ty) in returns.iter_mut().enumerate() {
+        let (Some(whole), Some(t)) = (whole_type(ty), Ty::declared(ty)) else {
+            continue;
+        };
+        let cut = |values: &&Vec<ExprId>| {
+            let value = values.get(i);
+            value.is_some_and(|v| cut_on_every_path(*v, t, &joined, &mut HashSet::new()))
+        };
+        if !handed.iter().all(cut) {
+            *ty = whole.to_string();
         }
     }
 }
@@ -2409,10 +2681,20 @@ fn refine_storage_types(storage: &mut [StorageVar], env: &TypeEnv, parts: &Parts
         if packed && Ty::declared(ty).is_some_and(|t| t != Ty::Uint(256)) {
             return "uint256".to_string();
         }
-        if ty == "uint256" && !packed {
-            if let Some(t) = env.slot_type(root, steps) {
-                return t;
-            }
+        let found = match ty == "uint256" && !packed {
+            true => env.slot_type(root, steps),
+            false => None,
+        };
+        // A slot a function gives back as it lies holds a whole word, whatever a write
+        // to it suggests. Declared narrower, the word would be given back cut.
+        let whole = [Ty::Uint(256), Ty::Int(256), Ty::Bytes(32)];
+        let narrow = |ty: &str| Ty::declared(ty).is_some_and(|t| !whole.contains(&t));
+        let named = found.as_deref().unwrap_or(ty);
+        if narrow(named) && parts.get(&shape).is_some_and(|read| read.contains(&WHOLE)) {
+            return "uint256".to_string();
+        }
+        if let Some(found) = found {
+            return found;
         }
         // A flag or a short number one write suggests, where another stores a word.
         let short = matches!(Ty::declared(ty), Some(Ty::Bool | Ty::Uint(_)));
@@ -2534,7 +2816,9 @@ fn struct_members(
         }
     }
     for (shape, fields) in parts {
-        let read = fields.iter().map(|field| (shape, Some(*field)));
+        // A word given back as it lies is no part of its slot.
+        let read_apart = fields.iter().filter(|field| **field != WHOLE);
+        let read = read_apart.map(|field| (shape, Some(*field)));
         shapes.entry(shape.root).or_default().extend(read);
     }
     let is_offset = |s: &ShapeStep| matches!(s, ShapeStep::Offset(_));
@@ -2670,10 +2954,19 @@ fn struct_members(
     }
 }
 
-type PackedFields = BTreeMap<U256, BTreeMap<(u32, u32), Vec<Option<U256>>>>;
+// A stored value is kept where it is a constant, which is what tells a flag from a number.
+#[derive(Default)]
+struct FieldUse {
+    stored: Vec<Option<U256>>,
+    signed: bool,
+    counted: bool,
+}
+
+type PackedFields = BTreeMap<U256, BTreeMap<(u32, u32), FieldUse>>;
 
 struct Inventories {
     storage: Vec<StorageVar>,
+    event_marks: emit::EventMarks,
     events: Vec<String>,
     errors: Vec<String>,
     strings: Vec<String>,
@@ -2696,6 +2989,10 @@ fn inventories(
         ..Default::default()
     };
     let mut fields: PackedFields = BTreeMap::new();
+    let mut logged: BTreeMap<U256, Vec<emit::Logged>> = BTreeMap::new();
+    // A slot some write fills as one word may hold in any part what no write to that
+    // part alone shows.
+    let mut stored_whole: BTreeSet<U256> = BTreeSet::new();
     let bases = fixed_array_bases(functions);
     for f in functions {
         let Some(l) = &f.lifted else { continue };
@@ -2709,36 +3006,20 @@ fn inventories(
                         ..
                     } => {
                         note_slot(*key, &mut slots, false, Some(*val), vyper, &bases);
-                        if let Some((k, off, bits, value)) = emit::packed_write(*key, *val) {
-                            fields
-                                .entry(k)
-                                .or_default()
-                                .entry((off, bits))
-                                .or_default()
-                                .push(expr::as_const(value));
+                        match emit::packed_write(*key, *val) {
+                            Some((k, off, bits, value)) => {
+                                let field = fields.entry(k).or_default().entry((off, bits));
+                                field.or_default().stored.push(expr::as_const(value));
+                            }
+                            None => stored_whole.extend(expr::as_const(*key)),
                         }
                     }
                     Stmt::Log { topics, data, .. } => {
                         if let Some(t0) = topics.first().and_then(|t| expr::as_const(*t)) {
-                            match sigs::event(&t0.to_be_bytes()) {
-                                Some(sig) => events.insert(with_indexed(&sig, topics.len() - 1)),
-                                None => {
-                                    let mut tys: Vec<String> =
-                                        vec!["uint256 indexed".to_string(); topics.len() - 1];
-                                    match data {
-                                        Some(w) => {
-                                            tys.extend(w.iter().map(|_| "uint256".to_string()))
-                                        }
-                                        None => tys.push("bytes".to_string()),
-                                    }
-                                    events.insert(format!(
-                                        "{}({}); // topic0 {}",
-                                        emit::event_placeholder_name(t0),
-                                        tys.join(", "),
-                                        t0.to_hex_padded(32)
-                                    ))
-                                }
-                            };
+                            logged.entry(t0).or_default().push(emit::Logged {
+                                topics: topics[1..].to_vec(),
+                                data: data.clone(),
+                            });
                         } else if topics.is_empty() {
                             events.insert("<anonymous log0>".into());
                         }
@@ -2802,7 +3083,7 @@ fn inventories(
                 if !init_words.contains(&root.expr) {
                     collect_strings(root.expr, &mut strings);
                 }
-                collect_fields(root, &mut fields);
+                collect_fields(root, tested(nd), &mut fields);
             }
         }
         // The right side of an `||` is carried on the edge into the join and read
@@ -2816,6 +3097,7 @@ fn inventories(
         }
     }
     let _ = names;
+    let event_marks = declared_events(&logged, &mut events);
     let elem_types = element_types(functions);
     let storage: Vec<StorageVar> = slots
         .into_iter()
@@ -2879,23 +3161,38 @@ fn inventories(
                     let mut sorted = keys.clone();
                     sorted.sort();
                     for (off, bits) in sorted {
-                        let covered = keys.iter().any(|(o2, b2)| {
-                            (*o2, *b2) != (off, bits) && *o2 >= off && o2 * 8 + b2 <= off * 8 + bits
-                        }) && keys
-                            .iter()
-                            .filter(|(o2, _)| *o2 >= off && o2 * 8 < off * 8 + bits)
-                            .count()
-                            > 1;
-                        if covered {
+                        // A read that spans parts beginning further up is a read of
+                        // several values, and one that runs from a part to the top of
+                        // the word is only the shift before a mask. A read that stops
+                        // short of a wider part at the same byte is that value cut down.
+                        let spans = |(at, wide): (u32, u32)| {
+                            let within =
+                                |(o2, b2): &(u32, u32)| *o2 > at && o2 * 8 + b2 <= at * 8 + wide;
+                            keys.iter().any(within)
+                        };
+                        let shift_only = |(at, wide): (u32, u32)| {
+                            let used = &acc[&(at, wide)];
+                            let plain = !used.signed && used.stored.is_empty();
+                            let narrower = |(o2, b2): &(u32, u32)| *o2 == at && *b2 < wide;
+                            at * 8 + wide == 256 && plain && keys.iter().any(narrower)
+                        };
+                        let cut_down = keys.iter().any(|wider| {
+                            let above = wider.0 == off && wider.1 > bits;
+                            above && !spans(*wider) && !shift_only(*wider)
+                        });
+                        if spans((off, bits)) || shift_only((off, bits)) || cut_down {
                             continue;
                         }
-                        let writes = &acc[&(off, bits)];
-                        let signed = writes.contains(&Some(U256::MAX));
+                        let field = &acc[&(off, bits)];
+                        let signed = field.signed;
+                        let flag = |w: &Option<U256>| {
+                            matches!(w, Some(c) if c.is_zero() || *c == U256::ONE)
+                        };
                         let boolish = bits == 8
-                            && !writes.is_empty()
-                            && writes
-                                .iter()
-                                .all(|w| matches!(w, Some(c) if c.is_zero() || *c == U256::ONE));
+                            && !field.counted
+                            && !stored_whole.contains(&slot)
+                            && !field.stored.is_empty()
+                            && field.stored.iter().all(flag);
                         let ty = if signed {
                             format!("int{}", bits)
                         } else if bits == 160 {
@@ -2916,6 +3213,8 @@ fn inventories(
                     }
                 }
             }
+            fs.extend(unnamed_parts(&fs, &name));
+            fs.sort_by_key(|f| f.offset);
             let ty = if fs.is_empty() {
                 ty
             } else {
@@ -2935,6 +3234,7 @@ fn inventories(
         .collect();
     Inventories {
         storage,
+        event_marks,
         events: events.into_iter().collect(),
         errors: errors.into_iter().collect(),
         strings: strings.into_iter().collect(),
@@ -2942,44 +3242,77 @@ fn inventories(
     }
 }
 
-// Indexed parameters are conventionally declared first, so the first n are marked. This is a guess.
-fn with_indexed(sig: &str, n: usize) -> String {
-    let Some(open) = sig.find('(') else {
-        return sig.to_string();
-    };
-    let name = &sig[..open];
-    let inner = sig[open + 1..].trim_end_matches(')');
-    if inner.is_empty() || n == 0 {
-        return sig.to_string();
+/* The bytes of a packed slot that no part names. Code that reads or fills the slot as
+one word carries them too, so they are parts like the rest, and a word put together
+from the parts is then the whole word. */
+fn unnamed_parts(named: &[StorageField], slot: &str) -> Vec<StorageField> {
+    let whole_bytes = named.iter().all(|f| f.bits.is_multiple_of(8));
+    let apart = named
+        .windows(2)
+        .all(|w| w[0].offset + w[0].bits / 8 <= w[1].offset);
+    if named.is_empty() || !whole_bytes || !apart {
+        return Vec::new();
     }
-    let mut parts = Vec::new();
-    let mut depth = 0;
-    let mut start = 0;
-    for (i, ch) in inner.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' if depth == 0 => {
-                parts.push(&inner[start..i]);
-                start = i + 1;
+    let ends = named.iter().map(|f| f.offset + f.bits / 8);
+    let starts = named.iter().map(|f| f.offset).chain([32]);
+    let between = [0].into_iter().chain(ends).zip(starts);
+    let part = |(from, to): (u32, u32)| StorageField {
+        offset: from,
+        bits: 8 * (to - from),
+        name: format!("{slot}_{from}"),
+        ty: format!("uint{}", 8 * (to - from)),
+    };
+    between.filter(|(from, to)| from < to).map(part).collect()
+}
+
+// An event with no name a file can declare it by is declared by its topics and the words
+// of its data, each a word, which is what they are in the log.
+fn stood_in(t0: U256, at: &emit::Logged) -> String {
+    let mut types = vec!["uint256 indexed".to_string(); at.topics.len()];
+    match &at.data {
+        Some(words) => types.extend(words.iter().map(|_| "uint256".to_string())),
+        None => types.push("bytes".to_string()),
+    }
+    let name = emit::event_placeholder_name(t0);
+    format!(
+        "{name}({}); // topic0 {}",
+        types.join(", "),
+        t0.to_hex_padded(32)
+    )
+}
+
+fn with_indexed(sig: &str, marks: &[emit::Held]) -> String {
+    let name = sigs::name_of(sig);
+    let marked = sigs::params_of(sig).into_iter().zip(marks);
+    let marked = marked.map(|(ty, held)| match held {
+        emit::Held::Topic => format!("{ty} indexed"),
+        emit::Held::Data => ty,
+    });
+    format!("{name}({})", marked.collect::<Vec<_>>().join(", "))
+}
+
+/* An event is declared by its name where its signature is known and a choice of indexed
+values fits every place the code logs it. Any other is declared once for each shape it
+is logged in. */
+fn declared_events(
+    logged: &BTreeMap<U256, Vec<emit::Logged>>,
+    events: &mut BTreeSet<String>,
+) -> emit::EventMarks {
+    let mut event_marks = emit::EventMarks::new();
+    for (t0, places) in logged {
+        let known = sigs::event(&t0.to_be_bytes());
+        let marks = known.as_ref().and_then(|sig| {
+            emit::indexed_places(&sigs::params_of(sig), places).map(|marks| (sig, marks))
+        });
+        match marks {
+            Some((sig, marks)) => {
+                events.insert(with_indexed(sig, &marks));
+                event_marks.insert(*t0, marks);
             }
-            _ => {}
+            None => events.extend(places.iter().map(|at| stood_in(*t0, at))),
         }
     }
-    parts.push(&inner[start..]);
-    let n = n.min(parts.len());
-    let out: Vec<String> = parts
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            if i < n {
-                format!("{} indexed", p)
-            } else {
-                p.to_string()
-            }
-        })
-        .collect();
-    format!("{}({})", name, out.join(", "))
+    event_marks
 }
 
 fn note_slot(
@@ -3202,6 +3535,9 @@ that is only handed on is a field as well, and without it the slot would be decl
 its other part alone. */
 type PartsRead = BTreeMap<Shape, BTreeSet<(u32, u32)>>;
 
+// The whole word of a slot, as one of the parts a function reads of it.
+const WHOLE: (u32, u32) = (0, 256);
+
 fn parts_read(functions: &[Function], layout: MappingLayout) -> PartsRead {
     let mut found = PartsRead::new();
     let nodes = functions
@@ -3251,16 +3587,63 @@ fn parts_read(functions: &[Function], layout: MappingLayout) -> PartsRead {
             }
         }
     }
+    let returned = functions.iter().filter_map(|f| f.lifted.as_ref());
+    let returned = returned
+        .flat_map(|l| l.nodes.iter())
+        .filter_map(|nd| match &nd.term {
+            Term::Return {
+                data: Some(words), ..
+            } => Some(words),
+            _ => None,
+        });
+    for word in returned.flatten() {
+        if let Node::SLoad(key, false, _) = expr::node(*word) {
+            if let Some(path) = ssa::slot_path(key, layout) {
+                found
+                    .entry(path.shape(SlotSpace::Persistent))
+                    .or_default()
+                    .insert(WHOLE);
+            }
+        }
+    }
     found
 }
 
-fn collect_fields(root: lift::Root, fields: &mut PackedFields) {
+// The value a node jumps on, which it reads as yes or no and not as a number.
+fn tested(nd: &lift::LNode) -> Option<ExprId> {
+    match &nd.term {
+        Term::Branch { cond, .. } | Term::CondJump { cond, .. } => Some(*cond),
+        _ => None,
+    }
+}
+
+fn collect_fields(root: lift::Root, tested: Option<ExprId>, fields: &mut PackedFields) {
     let mut seen = HashSet::new();
     let mut cut: HashSet<ExprId> = HashSet::new();
     let mut stack = vec![root.expr];
+    // A byte is a flag only where every read of it asks whether it is zero. One read
+    // that counts with it makes it a number, whatever was stored.
+    let count = |x: ExprId, fields: &mut PackedFields| {
+        if let Some((k, off, 8)) = emit::packed_read(x) {
+            fields
+                .entry(k)
+                .or_default()
+                .entry((off, 8))
+                .or_default()
+                .counted = true;
+        }
+    };
+    if tested != Some(root.expr) {
+        count(root.expr, fields);
+    }
     while let Some(x) = stack.pop() {
         if !seen.insert(x) || seen.len() > 50_000 {
             continue;
+        }
+        if !matches!(expr::node(x), Node::Op(op::ISZERO, _)) {
+            for part in read_parts(x) {
+                count(part, fields);
+            }
         }
         cut.extend(selector_cut(&root, x));
         if x == root.expr && root.payload {
@@ -3270,13 +3653,34 @@ fn collect_fields(root: lift::Root, fields: &mut PackedFields) {
         if let Some((k, off, bits)) = emit::packed_read(x).filter(|_| !cut.contains(&x)) {
             if off > 0 || bits < 256 {
                 let entry = fields.entry(k).or_default().entry((off, bits)).or_default();
-                if matches!(expr::node(x), Node::Op(op::SIGNEXTEND, _)) {
-                    entry.push(Some(U256::MAX));
-                }
+                entry.signed |= matches!(expr::node(x), Node::Op(op::SIGNEXTEND, _));
             }
+        }
+        if let Some((k, bits)) = low_part_kept(x).filter(|_| !cut.contains(&x)) {
+            fields.entry(k).or_default().entry((0, bits)).or_default();
         }
         stack.extend(read_parts(x));
     }
+}
+
+/* A word of storage moved up until only its low bytes are left is a read of those
+bytes. Short bytes kept at the low end of a slot are read this way, with no mask, so
+the slot has a part there that no mask shows. */
+fn low_part_kept(e: ExprId) -> Option<(U256, u32)> {
+    let (moved, by) = match expr::node(e) {
+        Node::Op(op::SHL, v) => (v[1], expr::as_const(v[0])?.as_usize()?),
+        Node::Op(op::MUL, v) => {
+            let factor = |x: &ExprId| expr::as_const(*x).filter(U256::is_power_of_two);
+            let at = v.iter().position(|x| factor(x).is_some())?;
+            (v[1 - at], factor(&v[at])?.trailing_zeros() as usize)
+        }
+        _ => return None,
+    };
+    let Node::SLoad(key, false, _) = expr::node(moved) else {
+        return None;
+    };
+    let slot = expr::as_const(key)?;
+    (by > 0 && by < 256 && by.is_multiple_of(8)).then(|| (slot, 256 - by as u32))
 }
 
 fn collect_sloads(
@@ -3486,15 +3890,15 @@ pub fn fmt_function_header(f: &Function) -> String {
                 .iter()
                 .map(|p| format!("{} {}", placed(&p.ty, "calldata"), p.name))
                 .collect();
-            s.push_str(&format!(
-                "    // selector {}{}\n",
-                f.selector.clone().unwrap_or_default(),
-                if f.signature.is_none() {
-                    " (unknown signature)"
-                } else {
-                    ""
-                }
-            ));
+            // With no signature known, the types of the arguments are what the code
+            // was seen to do with each, and the reader is told so where they stand.
+            let known = match (f.signature.is_some(), f.params.is_empty()) {
+                (true, _) => "",
+                (false, true) => " (unknown signature)",
+                (false, false) => " (unknown signature, argument types worked out from use)",
+            };
+            let selector = f.selector.clone().unwrap_or_default();
+            s.push_str(&format!("    // selector {selector}{known}\n"));
             s.push_str(&format!(
                 "    function {}({}) external{}",
                 f.name,

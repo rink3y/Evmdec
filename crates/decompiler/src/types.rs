@@ -1106,6 +1106,11 @@ impl TypeEnv {
                 if parent == Some(op::OR) {
                     continue;
                 }
+                // A slot keeps short bytes at its low end, so a mask that keeps the
+                // high end of one clears a value there and is no read of bytes.
+                if bytes < 32 && matches!(expr::node(x), Node::SLoad(..)) {
+                    continue;
+                }
                 let loc = self.location(x, scope);
                 self.hint(loc, Ty::Bytes(bytes));
             }
@@ -1769,12 +1774,40 @@ fn is_word32(e: ExprId) -> bool {
     }
 }
 
-fn high_mask_bytes(m: U256) -> Option<u32> {
+pub(crate) fn high_mask_bytes(m: U256) -> Option<u32> {
     let tz = m.trailing_zeros();
     if tz == 0 || !tz.is_multiple_of(8) || tz >= 256 {
         return None;
     }
     ((m >> tz).is_low_mask() && m.bits() == 256).then(|| (256 - tz) / 8)
+}
+
+/* A file that declares a type cuts a value to it. That changes nothing only where the
+value is one of the type as it stands: the code cut it to that type, or wrote it as a
+number that fits. */
+#[must_use]
+pub(crate) fn is_cut_to(e: ExprId, t: Ty) -> bool {
+    let written = expr::as_const(e);
+    let masked_high = |bytes: u32| match expr::node(e) {
+        Node::Op(op::AND, v) => {
+            let masks = v.iter().filter_map(|m| expr::as_const(*m));
+            masks.filter_map(high_mask_bytes).any(|kept| kept <= bytes)
+        }
+        _ => written.is_some_and(|c| (c & expr::mask_bits(256 - 8 * bytes)).is_zero()),
+    };
+    let extended = |bits: u32| match expr::node(e) {
+        Node::Op(op::SIGNEXTEND, v) => expr::as_const(v[0])
+            .is_some_and(|k| k.fits_u64() && 8 * (k.low_u64() + 1) <= u64::from(bits)),
+        _ => written.is_some_and(|c| U256::signextend(U256::from(bits / 8 - 1), c) == c),
+    };
+    match t {
+        Ty::Uint(256) | Ty::Int(256) | Ty::Bytes(32) | Ty::Unknown | Ty::Conflict => true,
+        Ty::Uint(bits) => expr::value_bits(e) <= bits,
+        Ty::Address => expr::value_bits(e) <= 160,
+        Ty::Bool => expr::value_bits(e) <= 1,
+        Ty::Int(bits) => extended(bits) || expr::value_bits(e) < bits,
+        Ty::Bytes(bytes) => masked_high(bytes),
+    }
 }
 
 #[must_use]

@@ -98,3 +98,33 @@ fn a_function_that_takes_no_ether_still_reads_the_value_sent() {
 fn a_function_left_as_code_does_what_the_code_does_beside_one_that_is_text() {
     printed_file_does_what_the_code_does("Coded");
 }
+
+#[test]
+fn a_list_taken_into_memory_fails_as_a_decoder_into_memory_does() {
+    printed_file_does_what_the_code_does("MemList");
+}
+
+#[test]
+fn a_value_stored_and_then_used_is_the_one_the_slot_now_holds() {
+    printed_file_does_what_old_code_does("Reread");
+}
+
+#[test]
+fn a_step_that_cannot_but_fail_fails_with_its_own_failure() {
+    printed_file_does_what_the_code_does("Always");
+}
+
+#[test]
+fn two_steps_of_one_statement_fail_in_the_order_the_code_reaches_them() {
+    printed_file_does_what_the_code_does("Order");
+}
+
+#[test]
+fn a_selector_kept_as_a_number_and_a_byte_that_is_no_flag_keep_their_values() {
+    printed_file_does_what_the_code_does("Tag");
+}
+
+#[test]
+fn a_helper_that_stores_twice_hands_back_what_it_worked_out_between() {
+    printed_file_does_what_the_code_does("Twice");
+}

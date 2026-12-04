@@ -870,6 +870,13 @@ fn packed_body(c: &Contract, f: &Function, i: usize, plain: &Plain<'_>) -> (Stri
 // An argument whose place in memory the body takes is declared as held in memory.
 fn held_in_memory(head: &str, body: &str) -> String {
     let mut head = head.to_string();
+    /* A body that hands the length of the call data to a helper decodes its arguments
+    itself, into memory. A decoder into memory fails for a list too long to hold before
+    it asks whether the list is all there, and one that leaves the list where it is
+    asks only the second. The header has to make the compiler ask as the code does. */
+    if body.contains("(int256(msg.data.length), ") {
+        head = head.replace(" calldata ", " memory ");
+    }
     for line in body.lines() {
         let taken = line.trim_start().strip_prefix("assembly { ptr");
         let name = taken.and_then(|t| t.split_once(" := ")?.1.strip_suffix(" }"));
@@ -1297,9 +1304,26 @@ const WRITERS: [&str; 5] = [
     "_copy(",
 ];
 
+fn calls_own_function(line: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    line.match_indices('(').any(|(at, _)| {
+        let start = line[..at].rfind(|c| !word(c)).map_or(0, |i| i + 1);
+        let name = &line[start..at];
+        let fixed = HELPERS
+            .iter()
+            .any(|(used, _)| used.strip_suffix('(') == Some(name));
+        name.starts_with("func_0x") || (name.starts_with('_') && name.len() > 1 && !fixed)
+    })
+}
+
 /* A block the text writes to but never reads, because what the block fed is shown by
 its values, does nothing. Its writes are left out, and its taking where it has one. */
 fn without_unread_blocks(lines: Vec<String>) -> Vec<String> {
+    // A helper can read a block it was handed by number, or found by where free memory
+    // lay. Nothing in the text then names the block, and it is read all the same.
+    if lines.iter().any(|line| calls_own_function(line)) {
+        return lines;
+    }
     let named = lines.iter().flat_map(|l| blocks_named(l));
     let named: BTreeSet<String> = named.map(str::to_string).collect();
     let only_writes = |block: &str, line: &str| {
@@ -4355,6 +4379,7 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
             let head = crate::decompile::fmt_function_header(f);
             let head = widened(head, plain.relaxed.get(&i));
             let (head, text) = taking_value(head, body(c, f, plain), plain.paid.contains(&i));
+            let head = held_in_memory(&head, &text);
             let start = out.len();
             out.push_str(&format!("{head}{text}    }}\n\n"));
             spans.push((start, out.len(), i));
@@ -4636,20 +4661,151 @@ fn shapes(c: &Contract) -> Vec<Shape> {
     shapes
 }
 
-// The header that calls the code for a function, where a place in the text lies in one.
-fn stub_at(c: &Contract, text: &str, at: usize) -> Option<u32> {
-    let before = text.get(..at)?;
-    let line = before.rfind("\n    function ").map_or(0, |start| start + 1);
-    let head = text.get(line..)?.strip_prefix("    function ")?;
-    let (name, rest) = head.split_once('(')?;
-    let (header, body) = rest.split_once(" {\n")?;
-    let inside = at <= line + "    function ".len() + name.len() + header.len();
-    let calls_the_code = body.starts_with("        _original();\n    }");
-    let named = |f: &&Function| f.kind == FnKind::External && f.name == name;
-    let found = c.functions.iter().find(named);
-    found
-        .filter(|_| inside && calls_the_code)
-        .and_then(selector)
+/* A block of memory is shown as a struct of its words. A word that is read and that no
+line of the function writes is one whose write was folded away: the code wrote across
+two words and the text kept only the first. The text would read nothing where the code
+reads what it wrote. */
+fn unwritten_word(text: &str) -> Option<&str> {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let numbered = |name: &str| {
+        let digits = name.strip_prefix('s').unwrap_or_default();
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    let mut from = 0;
+    while let Some(dot) = text[from..].find(".w").map(|i| i + from) {
+        let start = text[..dot].rfind(|c| !word(c)).map_or(0, |i| i + 1);
+        let digits = text[dot + 2..].find(|c: char| !c.is_ascii_digit());
+        let end = dot + 2 + digits.unwrap_or(text.len() - dot - 2);
+        from = end;
+        let (name, field) = (&text[start..dot], &text[start..end]);
+        if !numbered(name) || end == dot + 2 {
+            continue;
+        }
+        let assigned = format!("{field} = ");
+        let mut set = text.match_indices(&assigned);
+        let set = set.any(|(i, _)| !text[i + assigned.len()..].starts_with('='));
+        let handed = [
+            format!("{name} = "),
+            format!("({name},"),
+            format!("({name})"),
+            format!(", {name})"),
+            format!(", {name},"),
+            format!(":= {name} "),
+        ];
+        if !set && !handed.iter().any(|whole| text.contains(whole.as_str())) {
+            return Some(field);
+        }
+    }
+    None
+}
+
+const LATE_TEST: &str =
+    "It tests an argument after it has used another, where a header tests them all first";
+
+/* A header with a type narrower than a word makes the compiler turn away a call whose
+argument does not fit, before anything else happens. Code that tests an argument only
+where it first uses it fails for another reason first, with other words. */
+fn tests_an_argument_late(text: &str) -> bool {
+    let fits_test = |code: &&str| {
+        let inner = code
+            .strip_prefix("require(")
+            .and_then(|c| c.strip_suffix(");"));
+        let sides = inner.and_then(|inner| inner.split_once(" == "));
+        sides.is_some_and(|(name, cut)| {
+            let cast = cut.strip_suffix(')').and_then(|c| c.split_once('('));
+            let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            plain && (cut == name || cast.is_some_and(|(ty, of)| of == name && elementary(ty)))
+        })
+    };
+    let lines = text.lines().map(str::trim);
+    let body = lines.skip_while(|line| !line.ends_with('{')).skip(1);
+    let mut after_the_first = body
+        .filter(|line| !matches!(*line, "unchecked {" | "}" | ""))
+        .skip_while(|line| fits_test(line));
+    after_the_first.next().is_some() && after_the_first.any(|line| fits_test(&line))
+}
+
+const BY_SLOT: &str = "It reaches into a list slot by slot, and the list is declared item by item";
+const VYPER_MAP: &str = "Vyper keeps a mapping or a list at other slots than a Solidity file does";
+
+/* A variable is declared the way Solidity lays it out. Text that reads it another way
+reads other slots: a list whose items take more than one slot each, reached by a
+worked-out slot number, and any mapping or list of a Vyper contract, which hashes a key
+with its slot in the other order. */
+fn kept_another_way(c: &Contract, layout: &str, text: &str) -> Option<&'static str> {
+    let declared = layout.lines().filter_map(|line| {
+        let line = line.trim().strip_suffix(';')?;
+        let (ty, name) = line.rsplit_once(' ')?;
+        Some((ty.strip_suffix(" public").unwrap_or(ty), name))
+    });
+    let vyper = c.compiler.kind == Kind::Vyper;
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    for (ty, name) in declared {
+        let list = ty.ends_with("[]");
+        let hashed = list || ty.starts_with("mapping(");
+        let reached = format!("{name}[");
+        for (at, _) in text.match_indices(&reached) {
+            if text[..at].ends_with(word) {
+                continue;
+            }
+            if vyper && hashed {
+                return Some(VYPER_MAP);
+            }
+            let index = &text[at + reached.len()..];
+            let index = &index[..close_of(index).unwrap_or(index.len())];
+            if list && (index.contains(" << ") || index.contains(" * ")) {
+                return Some(BY_SLOT);
+            }
+        }
+    }
+    None
+}
+
+const OWN_SELECTOR: &str =
+    "It reads the selector it was called by, and a name of its own would give it another";
+
+const COPIED_BY_GUESS: &str =
+    "Its header would copy an argument into memory by a type that is only worked out";
+
+/* A header that holds an argument in memory has the compiler copy it there before the
+body runs, and the copy fails by the type: a list too long for memory fails otherwise
+than bytes that long. A signature gives the type. With none it is worked out, and a
+function is not given a copy made on that. */
+fn copies_an_argument(text: &str) -> bool {
+    let header = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("function "));
+    let params = header
+        .and_then(|h| h.split_once('('))
+        .and_then(|(_, rest)| rest.split_once(')'));
+    params.is_some_and(|(listed, _)| listed.contains(" memory "))
+}
+
+/* A function no signature is known for is written under a name made from its selector,
+and built that way it answers another selector. Its text is right as long as it does not
+look at the first four bytes of the call. */
+fn reads_its_selector(text: &str) -> bool {
+    let whole_data = text.match_indices("msg.data").any(|(at, found)| {
+        let after = &text[at + found.len()..];
+        !after.starts_with(".length") && !after.starts_with("[4:")
+    });
+    let first_word = [
+        "_calldata(0)",
+        "_calldata(0x0)",
+        "_calldata(1)",
+        "_calldata(2)",
+        "_calldata(3)",
+    ];
+    let copied = text.contains("_copy_calldata(") || text.contains("calldatacopy(");
+    text.contains("msg.sig") || whole_data || copied || first_word.iter().any(|w| text.contains(w))
+}
+
+const OTHER_SELECTOR: &str = "Its header would answer another selector than the code does";
+
+fn answers_its_selector(f: &Function) -> bool {
+    let types: Vec<&str> = f.params.iter().map(|p| p.ty.as_str()).collect();
+    let printed = format!("{}({})", f.name, types.join(","));
+    f.signature.is_none() || Some(keccak::selector_u32(&printed)) == selector(f)
 }
 
 /* The text a function has in a draft. A helper only one function calls is written into
@@ -4693,7 +4849,70 @@ fn with_code_noted(text: String, kept: usize, of: usize) -> String {
     format!("{}\n{note}{}", &text[..at], &text[at..])
 }
 
-const UNCALLED: &str = "only functions kept as code call it";
+/* What a function does is read from its code and stands as written. Names and some
+types are not in the code: they are worked out, and a reader is told at the top which
+ones, so that a name or a type is not taken for more than it is. */
+fn with_reading_notes(text: String) -> String {
+    let Some(at) = text.find("\ncontract ") else {
+        return text;
+    };
+    let lines = || text[at..].lines();
+    let unnamed =
+        lines().filter(|l| l.starts_with("    // selector ") && l.contains("(unknown signature"));
+    let stood_in =
+        lines().filter(|l| l.starts_with("    event Event_") && l.ends_with(" anonymous;"));
+    let by_slot = lines().any(|l| {
+        let declared = l.starts_with("    ") && !l.starts_with("     ") && l.ends_with(';');
+        declared
+            && l.rsplit(' ')
+                .next()
+                .is_some_and(|name| name.starts_with("stor_"))
+    });
+    let returns = lines().any(|l| l.starts_with("    function ") && l.contains(" returns ("));
+    let mut notes: Vec<String> = Vec::new();
+    match unnamed.count() {
+        0 => {}
+        n => notes.push(format!(
+            "// - Functions with no known signature ({n}) go by their selectors, as `func_...`.\n\
+             //   The types of their arguments are worked out from what the code does with each."
+        )),
+    }
+    if returns {
+        notes.push(
+            "// - A type a function gives back is the one its code cuts the value to, and a whole\n\
+             //   word (uint256) where it cuts nothing."
+                .to_string(),
+        );
+    }
+    if by_slot {
+        notes.push(
+            "// - A variable named `stor_N` is the one at slot N. No function names it, and its\n\
+             //   type is worked out from use."
+                .to_string(),
+        );
+    }
+    match stood_in.count() {
+        0 => {}
+        n => notes.push(format!(
+            "// - Events known only by their first topic ({n}) go by it, as `Event_...`. Each is\n\
+             //   declared anonymous with that topic as its first indexed value, which writes the\n\
+             //   same log."
+        )),
+    }
+    if notes.is_empty() {
+        return text;
+    }
+    let head = "// Read from the bytecode. What each function does is its code. Not in the code, \
+                and worked out:";
+    format!(
+        "{}\n{head}\n{}\n{}",
+        &text[..at],
+        notes.join("\n"),
+        &text[at..]
+    )
+}
+
+const UNCALLED: &str = "Only functions kept as code call it";
 
 fn headed(draft: &Draft, i: usize) -> bool {
     let span = draft.spans.iter().find(|(_, _, f)| *f == i);
@@ -4709,21 +4928,17 @@ fn refusal(message: &str, about: &str) -> String {
     let about = about.split_whitespace().collect::<Vec<_>>().join(" ");
     let shown: String = about.chars().take(60).collect();
     let message = message.trim_end_matches('.');
+    let refused = "A compiler would refuse this text";
     match shown.is_empty() || shown.starts_with("function ") {
-        true => message.to_string(),
-        false => format!("{message}, at `{shown}`"),
+        true => format!("{refused}: {message}"),
+        false => format!("{refused}: {message}, at `{shown}`"),
     }
 }
 
 /* A function left as its code is still worth reading. The text it would have had stands
 above it as a comment, with what a compiler would refuse in it. */
 fn noted(why: &str, text: &str) -> String {
-    let mut note = match why == UNCALLED {
-        true => format!("    // Kept as the code it was: {why}.\n"),
-        false => {
-            format!("    // Kept as the code it was. A compiler would refuse this text: {why}.\n")
-        }
-    };
+    let mut note = format!("    // Kept as the code it was. {why}.\n");
     for line in text.trim_end().lines() {
         note.push_str(&format!("    // {line}\n"));
     }
@@ -4756,10 +4971,14 @@ pub fn draft(c: &Contract, name: &str) -> String {
             .filter(|(_, f)| f.kind == FnKind::Orphan)
             .map(|(i, _)| i),
     );
+    /* A function kept as code gets no header of its own. A header makes the compiler
+    decode the arguments its way before the code runs, and where the code decodes them
+    another way the two fail differently. Behind the fallback nothing is decoded. */
     let mut shape = Shape {
         own_version: true,
         names: true,
         events: true,
+        fallback_only: true,
         ..Shape::default()
     };
     let mut relaxed: BTreeMap<usize, Reach> = BTreeMap::new();
@@ -4806,10 +5025,10 @@ pub fn draft(c: &Contract, name: &str) -> String {
             notes: &notes,
         };
         let draft = compose(c, name, &shape, Some(&text));
-        let faults = match c.refused {
-            Refused::KeptAsCode => sema::faults(&draft.text),
-            Refused::LeftAsText => Vec::new(),
-        };
+        if c.refused == Refused::LeftAsText {
+            return draft.text;
+        }
+        let faults = sema::faults(&draft.text);
         let texts = first.get_or_insert_with(|| {
             let own = |(_, _, i): &(usize, usize, usize)| headed(&draft, *i);
             let shown = draft.spans.iter().filter(|span| own(span));
@@ -4817,9 +5036,42 @@ pub fn draft(c: &Contract, name: &str) -> String {
                 .map(|(_, _, i)| (*i, text_of(c, &draft, *i)))
                 .collect()
         });
-        if faults.is_empty() {
+        // A function whose name is known answers the selector of that name only if its
+        // header has the types the name is known with.
+        let misnamed = |(i, f): (usize, &Function)| {
+            let written = plain.contains(&i) && f.kind == FnKind::External && !f.inlined;
+            (written && !read.contains(&i) && !answers_its_selector(f)).then_some(i)
+        };
+        let named = c.functions.iter().enumerate().filter_map(misnamed);
+        let mut unsound: Vec<(usize, String)> =
+            named.map(|i| (i, OTHER_SELECTOR.to_string())).collect();
+        for (from, to, i) in draft.spans.iter().filter(|(_, _, i)| plain.contains(i)) {
+            let text = draft.text.get(*from..*to).unwrap_or_default();
+            let outward = c.functions[*i].kind == FnKind::External;
+            if let Some(why) = kept_another_way(c, &layout.text, text) {
+                unsound.push((*i, why.to_string()));
+                continue;
+            }
+            let renamed = outward && c.functions[*i].signature.is_none();
+            let reads_selector = || {
+                let own = std::iter::once(*i).chain(helpers(c, &plain, vec![*i]));
+                own.into_iter()
+                    .any(|f| reads_its_selector(&text_of(c, &draft, f)))
+            };
+            if renamed && reads_selector() {
+                unsound.push((*i, OWN_SELECTOR.to_string()));
+            } else if renamed && copies_an_argument(text) {
+                unsound.push((*i, COPIED_BY_GUESS.to_string()));
+            } else if let Some(word) = unwritten_word(text) {
+                let why = format!("It reads `{word}`, a word the text never writes");
+                unsound.push((*i, why));
+            } else if outward && tests_an_argument_late(text) {
+                unsound.push((*i, LATE_TEST.to_string()));
+            }
+        }
+        if faults.is_empty() && unsound.is_empty() {
             if !draft.text.contains(CODE_GOES_HERE) {
-                return draft.text;
+                return with_reading_notes(draft.text);
             }
             // A helper only functions kept as code call is no longer written out. What it
             // was given to read is still shown, as theirs is.
@@ -4837,17 +5089,17 @@ pub fn draft(c: &Contract, name: &str) -> String {
             let own = version(c).filter(|_| shape.own_version);
             let code = own_translation(c, own);
             let whole = draft.text.replacen(CODE_GOES_HERE, &code, 1);
-            return with_code_noted(whole, notes.len(), plain.len() + notes.len());
+            let noted = with_code_noted(whole, notes.len(), plain.len() + notes.len());
+            return with_reading_notes(noted);
         }
         let mut failed: Vec<(usize, String)> = Vec::new();
         let mut eased = false;
-        let mut behind: Vec<u32> = Vec::new();
+        failed.extend(unsound);
         for fault in &faults {
             let within = |(from, to, _): &(usize, usize, usize)| {
                 *from <= fault.span.from && fault.span.from < *to
             };
             let Some(at) = draft.spans.iter().position(within) else {
-                behind.extend(stub_at(c, &draft.text, fault.span.from));
                 continue;
             };
             let i = draft.spans[at].2;
@@ -4879,10 +5131,7 @@ pub fn draft(c: &Contract, name: &str) -> String {
             let said: Vec<&str> = faults.iter().take(4).map(|f| f.message.as_str()).collect();
             eprintln!("{} faults, {} plain: {said:?}", faults.len(), plain.len());
         }
-        // A header left to call the code can itself be more than a compiler decodes.
-        // The function then stays behind the fallback, which decodes nothing.
-        let mut moved = eased || !behind.is_empty();
-        shape.outside.extend(behind);
+        let mut moved = eased;
         // The first fault of a function is the one a reader meets first.
         failed.reverse();
         while let Some((i, why)) = failed.pop() {
@@ -4896,7 +5145,7 @@ pub fn draft(c: &Contract, name: &str) -> String {
                 notes.insert(i, noted(&why, &text_of(c, &draft, i)));
             }
             let gone = match own_text {
-                true => format!("it calls {}, which is kept as code", c.functions[i].name),
+                true => format!("It calls {}, which is kept as code", c.functions[i].name),
                 false => why,
             };
             failed.extend(callers(i).map(|caller| (caller, gone.clone())));
@@ -5015,11 +5264,42 @@ fn getter<'a>(c: &'a Contract, f: &Function) -> Option<&'a str> {
         rest = after;
     }
     let plain = c.storage.iter().filter(|v| v.members.is_empty());
-    let mut names = plain.flat_map(|v| {
-        let fields = v.fields.iter().map(|f| f.name.as_str());
-        fields.chain(v.fields.is_empty().then_some(v.name.as_str()))
+    let mut held = plain.flat_map(|v| {
+        let fields = v.fields.iter().map(|f| (f.name.as_str(), f.ty.as_str()));
+        fields.chain(
+            v.fields
+                .is_empty()
+                .then_some((v.name.as_str(), v.ty.as_str())),
+        )
     });
-    names.find(|n| rest.is_empty() && *n == name)
+    /* The compiler works the selector out from the types the variable is read under,
+    and gives the value back in the variable's own type. A variable kept under another
+    type would answer another selector, or give back bytes the function cut off. */
+    let asked: Vec<&str> = f.params.iter().map(|p| p.ty.as_str()).collect();
+    let (found, ty) = held.find(|(n, _)| rest.is_empty() && *n == name)?;
+    let (under, value) = read_under(ty);
+    (under == asked && f.returns == [value]).then_some(found)
+}
+
+// The types a public variable takes before it gives its value, which are the keys of
+// its mappings and a number for each list, and then the type of the value.
+fn read_under(ty: &str) -> (Vec<&str>, &str) {
+    let mut under = Vec::new();
+    let mut rest = ty;
+    loop {
+        let mapping = rest
+            .strip_prefix("mapping(")
+            .and_then(|r| r.strip_suffix(')'));
+        if let Some((key, value)) = mapping.and_then(|inner| inner.split_once(" => ")) {
+            under.push(key);
+            rest = value;
+        } else if let Some(element) = rest.strip_suffix("[]") {
+            under.push("uint256");
+            rest = element;
+        } else {
+            return (under, rest);
+        }
+    }
 }
 
 /* The exact file with every function the printer's own text can stand in for written
@@ -5392,7 +5672,10 @@ mod tests {
     fn a_function_left_as_code_keeps_its_text_above_it() {
         let text = "    function f() external {\n        mem[0] = 1;\n    }\n";
         let why = refusal("Undeclared identifier.", "mem");
-        assert_eq!(why, "Undeclared identifier, at `mem`");
+        assert_eq!(
+            why,
+            "A compiler would refuse this text: Undeclared identifier, at `mem`"
+        );
         let note = noted(&why, text);
         let lines: Vec<&str> = note.lines().collect();
         assert!(lines[0].ends_with("refuse this text: Undeclared identifier, at `mem`."));
@@ -5441,6 +5724,29 @@ mod tests {
         assert!(noted.contains("without the optimizer"), "{noted}");
         assert!(noted.ends_with("\ncontract Contract {\n}\n"), "{noted}");
         assert_eq!(sema::faults(&noted), Vec::new());
+    }
+
+    #[test]
+    fn a_file_says_at_its_top_what_was_worked_out_and_not_read() {
+        let file = "// SPDX-License-Identifier: UNLICENSED\npragma solidity 0.8.26;\n\ncontract \
+                    Contract {\n    uint256 stor_3;\n    address public owner;\n    event \
+                    Event_01b7c780(bytes32 indexed, uint256) anonymous;\n\n    // selector \
+                    0x12345678 (unknown signature, argument types worked out from use)\n    \
+                    function func_12345678(uint256 arg0) external returns (uint256) {\n        \
+                    return stor_3 + arg0;\n    }\n}\n";
+        let noted = with_reading_notes(file.to_string());
+        for said in [
+            "// - Functions with no known signature (1) go by their selectors",
+            "// - A type a function gives back is the one its code cuts the value to",
+            "// - A variable named `stor_N` is the one at slot N.",
+            "// - Events known only by their first topic (1) go by it",
+        ] {
+            assert!(noted.contains(said), "{said}: {noted}");
+        }
+        assert_eq!(sema::faults(&noted), Vec::new());
+        let known = "// SPDX-License-Identifier: UNLICENSED\npragma solidity 0.8.26;\n\ncontract \
+                     Contract {\n    address public owner;\n}\n";
+        assert_eq!(with_reading_notes(known.to_string()), known);
     }
 
     #[test]

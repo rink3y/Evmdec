@@ -33,9 +33,11 @@ with `DIR=sample ./corpus/verify_all.sh` and `python3 corpus/bench.py --dir samp
 `testdata/logic` holds contracts written to be decompiled, one feature to a function, each built
 with solc 0.4.26 to 0.8.39. `python3 corpus/logic.py run` decompiles every build, with and
 without names, and runs the printed file beside the bytecode. `report` then says for each
-function whether it was equal, different, or refused by the compiler, and `report --why`
-groups the reasons. `own` asks the same of the checked file. `build` compiles the sources
-again and fetches the compilers it needs.
+function whether its text was equal, whether it was kept as code and equal, different, or
+refused by the compiler, and `report --why` groups the reasons. `agree` asks solc and the
+program what each would refuse in the text every function is first given, and `report --of
+agree` shows where they part. `own` asks the same as `run` of the checked file. `build`
+compiles the sources again and fetches the compilers it needs.
 
 `testdata/logic/min` holds one small contract for each fault that was found there. The
 tests in `crates/cli/tests/logic.rs` decompile each and run the whole printed file beside

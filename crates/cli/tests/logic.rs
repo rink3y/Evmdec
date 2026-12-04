@@ -88,3 +88,13 @@ fn a_call_that_names_no_function_does_what_the_fallback_does() {
 fn a_value_built_in_memory_is_handed_back_as_it_was_built() {
     printed_file_does_what_old_code_does("MemBuild");
 }
+
+#[test]
+fn a_function_that_takes_no_ether_still_reads_the_value_sent() {
+    printed_file_does_what_the_code_does("Unpaid");
+}
+
+#[test]
+fn a_function_left_as_code_does_what_the_code_does_beside_one_that_is_text() {
+    printed_file_does_what_the_code_does("Coded");
+}

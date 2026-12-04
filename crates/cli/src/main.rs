@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use evmdec::decompile::{Contract, Options};
+use evmdec::decompile::{Contract, Options, Refused};
 use evmdec::fetch::{CodeCache, Policy, MAX_DEPTH};
 use evmdec::rpc::Client;
 use std::collections::BTreeMap;
@@ -48,6 +48,12 @@ struct Asked {
         help = "Name nothing by its signature: use no index and ask no service"
     )]
     no_sigs: bool,
+    #[arg(
+        long,
+        hide = true,
+        help = "For this project's tests: leave a function a compiler would refuse as the text it was given"
+    )]
+    plain: bool,
 }
 
 enum Shown {
@@ -254,8 +260,17 @@ fn decompiled(asked: Asked, shown: &Shown) -> Result<()> {
         depth,
         embedded,
         no_sigs,
+        plain,
     } = asked;
-    let mut opts = Options { embedded, no_sigs };
+    let refused = match plain {
+        true => Refused::LeftAsText,
+        false => Refused::KeptAsCode,
+    };
+    let mut opts = Options {
+        embedded,
+        no_sigs,
+        refused,
+    };
     let is_addr = evmdec::rpc::is_address(&input);
     let code = if is_addr {
         None

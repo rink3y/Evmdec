@@ -1,7 +1,7 @@
 use crate::compiler::Kind;
-use crate::decompile::{Contract, Function};
+use crate::decompile::{Contract, Function, Refused};
 use crate::function::{FnKind, Mutability};
-use crate::{abi, exact, keccak};
+use crate::{abi, exact, keccak, sema, syntax};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -471,6 +471,10 @@ pub struct Plain<'a> {
     called: &'a Called,
     // Helpers kept as the code they are, for the functions written out to call.
     bridged: &'a BTreeMap<usize, Bridge>,
+    // Functions that read the ether sent with a call the code itself refuses.
+    paid: &'a BTreeSet<usize>,
+    // What stands above a function left as its code: the text it would have had.
+    notes: &'a BTreeMap<usize, String>,
 }
 
 /* A helper whose text the compiler refuses is still the code it was. That code is kept,
@@ -638,6 +642,21 @@ fn widened(head: String, reach: Option<&Reach>) -> String {
         Some(Reach::Writes) => head.replacen(" pure", "", 1).replacen(" view", "", 1),
         None => head,
     }
+}
+
+/* A function the code lets no ether into can still read how much was sent, and a
+compiler lets only a function that takes ether do that. So it is declared as taking
+some and turns a call away itself, as the code does. */
+fn taking_value(head: String, text: String, paid: bool) -> (String, String) {
+    if !paid || head.contains(" payable") {
+        return (head, text);
+    }
+    let stated = [" external view", " external pure", " external"];
+    let Some(word) = stated.iter().find(|word| head.contains(**word)) else {
+        return (head, text);
+    };
+    let head = head.replacen(word, " external payable", 1);
+    (head, format!("        require(msg.value == 0);\n{text}"))
 }
 
 fn reach_asked(message: &str) -> Option<Reach> {
@@ -4331,19 +4350,34 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
             continue;
         }
         let external = f.kind == FnKind::External && !f.inlined;
-        if let Some(plain) = plain.filter(|p| p.drafted && external) {
+        let drafted = |p: &&Plain<'_>| p.drafted && external && p.functions.contains(&i);
+        if let Some(plain) = plain.filter(drafted) {
             let head = crate::decompile::fmt_function_header(f);
+            let head = widened(head, plain.relaxed.get(&i));
+            let (head, text) = taking_value(head, body(c, f, plain), plain.paid.contains(&i));
             let start = out.len();
-            out.push_str(&format!("{head}{}    }}\n\n", body(c, f, plain)));
+            out.push_str(&format!("{head}{text}    }}\n\n"));
             spans.push((start, out.len(), i));
             continue;
         }
+        let note = plain.and_then(|p| p.notes.get(&i));
         let kept = selector(f).filter(|s| !shape.outside.contains(s) && !shape.fallback_only);
-        let Some(head) = kept.and_then(|_| header(f, shape, false)) else {
-            continue;
-        };
-        if written.insert(head.clone()) {
-            out.push_str(&format!("    {head} {{\n        _original();\n    }}\n\n"));
+        let head = kept.and_then(|_| header(f, shape, false));
+        let stub = head.filter(|head| written.insert(head.clone()));
+        if let Some(note) = note.filter(|_| f.kind != FnKind::Internal) {
+            out.push_str(note);
+        }
+        match stub {
+            Some(head) => out.push_str(&format!("    {head} {{\n        _original();\n    }}\n\n")),
+            None if note.is_some() && f.kind != FnKind::Internal => out.push('\n'),
+            None => {}
+        }
+    }
+    if let Some(plain) = plain {
+        let inside = |(i, _): &(&usize, &String)| c.functions[**i].kind == FnKind::Internal;
+        let coded = |(i, _): &(&usize, &String)| plain.bridged.contains_key(*i);
+        for (_, note) in plain.notes.iter().filter(inside).filter(|n| !coded(n)) {
+            out.push_str(&format!("{note}\n"));
         }
     }
     let clean = plain.is_some_and(|p| p.clean);
@@ -4360,7 +4394,9 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
         /* Code that no function reaches is still code the contract holds. The file that is
         not built shows it. The one that is built leaves out what could never run. */
         if plain.drafted {
-            let unreached = |(i, f): (usize, &Function)| (f.kind == FnKind::Orphan).then_some(i);
+            let unreached = |(i, f): (usize, &Function)| {
+                (f.kind == FnKind::Orphan && plain.functions.contains(&i)).then_some(i)
+            };
             let all = c.functions.iter().enumerate();
             let orphans: Vec<usize> = all.filter_map(unreached).collect();
             let theirs = helpers(c, plain.functions, orphans.clone());
@@ -4374,6 +4410,7 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
             let head = crate::decompile::fmt_function_header(f);
             let head = widened(head, plain.relaxed.get(&i));
             let (kept, text) = packed_body(c, f, i, plain);
+            let (head, text) = taking_value(head, text, plain.paid.contains(&i));
             out.push_str(&format!("{kept}{head}{text}    }}\n\n"));
             spans.push((start, out.len(), i));
         }
@@ -4404,6 +4441,9 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
             exact::machine(code, end, renamed, &starts, shift).filter(|_| !kept.is_empty())
         {
             for (i, b) in kept {
+                if let Some(note) = plain.notes.get(&i) {
+                    out.push_str(note);
+                }
                 out.push_str(&bridged(&c.functions[i], b));
             }
             out.push_str(&format!(
@@ -4439,15 +4479,21 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
         return Draft { text: out, spans };
     }
     out.push_str("    function _original() private {\n        assembly {\n");
-    let code = &c.info.runtime;
-    let end = c.info.metadata.as_ref().map_or(code.len(), |m| m.offset);
-    out.push_str(&exact::translate(
-        code,
-        end,
-        own.is_none_or(|v| v >= RENAMED),
-    ));
+    // A file made again and again to be read here has its code written in once, at the end.
+    match plain.is_some_and(|p| p.drafted) {
+        true => out.push_str(CODE_GOES_HERE),
+        false => out.push_str(&own_translation(c, own)),
+    }
     out.push_str("        }\n    }\n}\n");
     Draft { text: out, spans }
+}
+
+const CODE_GOES_HERE: &str = "            // the code of the contract\n";
+
+fn own_translation(c: &Contract, own: Option<(u64, u64, u64)>) -> String {
+    let code = &c.info.runtime;
+    let end = c.info.metadata.as_ref().map_or(code.len(), |m| m.offset);
+    exact::translate(code, end, own.is_none_or(|v| v >= RENAMED))
 }
 
 #[must_use]
@@ -4510,34 +4556,8 @@ fn attempt(c: &Contract, mut shape: Shape, runs: usize) -> Result<Output, String
 
 #[cfg(feature = "rpc")]
 pub fn exact_file(c: &Contract, runs: usize) -> Result<Output, String> {
-    let full = Shape {
-        names: true,
-        events: true,
-        ..Shape::default()
-    };
-    let few = Shape {
-        few_arguments: true,
-        ..Shape::default()
-    };
-    let bare = Shape {
-        fallback_only: true,
-        ..Shape::default()
-    };
-    let details = [full, Shape::default(), few];
-    let versions: &[bool] = match version(c) {
-        Some(_) => &[true, false],
-        None => &[false],
-    };
-    let mut shapes = Vec::new();
-    for own_version in versions {
-        shapes.extend(details.iter().map(|d| Shape {
-            own_version: *own_version,
-            ..d.clone()
-        }));
-    }
-    shapes.push(bare);
     let mut refused = Vec::new();
-    for shape in shapes {
+    for shape in shapes(c) {
         match attempt(c, shape, runs) {
             Ok(output) => return Ok(Output { refused, ..output }),
             Err(why) => refused.push(why),
@@ -4586,40 +4606,315 @@ fn printable(c: &Contract) -> BTreeSet<usize> {
     all.filter(|(_, f)| shown(f)).map(|(i, _)| i).collect()
 }
 
-/* The Solidity file as it is first written: every function in its plain form, with no
-compiler asked and nothing run beside the bytecode. It reads as the checked file does,
-and what a compiler would refuse or the check would find different is still in it. */
+fn shapes(c: &Contract) -> Vec<Shape> {
+    let full = Shape {
+        names: true,
+        events: true,
+        ..Shape::default()
+    };
+    let few = Shape {
+        few_arguments: true,
+        ..Shape::default()
+    };
+    let bare = Shape {
+        fallback_only: true,
+        ..Shape::default()
+    };
+    let details = [full, Shape::default(), few];
+    let versions: &[bool] = match version(c) {
+        Some(_) => &[true, false],
+        None => &[false],
+    };
+    let mut shapes = Vec::new();
+    for own_version in versions {
+        shapes.extend(details.iter().map(|d| Shape {
+            own_version: *own_version,
+            ..d.clone()
+        }));
+    }
+    shapes.push(bare);
+    shapes
+}
+
+// The header that calls the code for a function, where a place in the text lies in one.
+fn stub_at(c: &Contract, text: &str, at: usize) -> Option<u32> {
+    let before = text.get(..at)?;
+    let line = before.rfind("\n    function ").map_or(0, |start| start + 1);
+    let head = text.get(line..)?.strip_prefix("    function ")?;
+    let (name, rest) = head.split_once('(')?;
+    let (header, body) = rest.split_once(" {\n")?;
+    let inside = at <= line + "    function ".len() + name.len() + header.len();
+    let calls_the_code = body.starts_with("        _original();\n    }");
+    let named = |f: &&Function| f.kind == FnKind::External && f.name == name;
+    let found = c.functions.iter().find(named);
+    found
+        .filter(|_| inside && calls_the_code)
+        .and_then(selector)
+}
+
+/* The text a function has in a draft. A helper only one function calls is written into
+that function: the caller's own part is then its header alone and the helper's is the
+body, so each is given back whole. */
+fn text_of(c: &Contract, draft: &Draft, i: usize) -> String {
+    let Some(at) = draft.spans.iter().position(|(_, _, f)| *f == i) else {
+        return String::new();
+    };
+    let part = |at: usize| {
+        let span = draft.spans.get(at)?;
+        draft.text.get(span.0..span.1)
+    };
+    let own = part(at).unwrap_or_default();
+    let open = own.trim_end().ends_with('{');
+    match (headed(draft, i), open, part(at + 1)) {
+        (true, true, Some(body)) => format!("{own}{body}    }}\n"),
+        (false, ..) => {
+            let head = crate::decompile::fmt_function_header(&c.functions[i]);
+            format!("{head}{own}    }}\n")
+        }
+        _ => own.to_string(),
+    }
+}
+
+/* A reader is told at the top how much of the file is code, and a builder how to build
+it: the optimizer works on a block that long for minutes and then refuses it. */
+fn with_code_noted(text: String, kept: usize, of: usize) -> String {
+    let Some(at) = text.find("\ncontract ") else {
+        return text;
+    };
+    let which = match kept {
+        0 => "A function that has no header a compiler takes is".to_string(),
+        _ => format!("{kept} of {of} functions are"),
+    };
+    let note = format!(
+        "// {which} kept as the code of the contract, in `_original`.\n// Above each stands \
+         the text it would have had, which a compiler would refuse.\n// Build this file \
+         without the optimizer, which gives up on a block that long.\n"
+    );
+    format!("{}\n{note}{}", &text[..at], &text[at..])
+}
+
+const UNCALLED: &str = "only functions kept as code call it";
+
+fn headed(draft: &Draft, i: usize) -> bool {
+    let span = draft.spans.iter().find(|(_, _, f)| *f == i);
+    let text = span.and_then(|(from, to, _)| draft.text.get(*from..*to));
+    let text = text.unwrap_or_default().trim_start();
+    text.starts_with("function ")
+        || text.starts_with("//")
+        || text.starts_with("fallback()")
+        || text.starts_with("receive()")
+}
+
+fn refusal(message: &str, about: &str) -> String {
+    let about = about.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown: String = about.chars().take(60).collect();
+    let message = message.trim_end_matches('.');
+    match shown.is_empty() || shown.starts_with("function ") {
+        true => message.to_string(),
+        false => format!("{message}, at `{shown}`"),
+    }
+}
+
+/* A function left as its code is still worth reading. The text it would have had stands
+above it as a comment, with what a compiler would refuse in it. */
+fn noted(why: &str, text: &str) -> String {
+    let mut note = match why == UNCALLED {
+        true => format!("    // Kept as the code it was: {why}.\n"),
+        false => {
+            format!("    // Kept as the code it was. A compiler would refuse this text: {why}.\n")
+        }
+    };
+    for line in text.trim_end().lines() {
+        note.push_str(&format!("    // {line}\n"));
+    }
+    note
+}
+
+// The file with every function left as its code, in the fullest form that reads as Solidity.
+fn all_as_code(c: &Contract, name: &str) -> String {
+    let mut last = String::new();
+    for shape in shapes(c) {
+        last = compose(c, name, &shape, None).text;
+        if sema::faults(&last).is_empty() {
+            break;
+        }
+    }
+    last
+}
+
+/* The Solidity file with no compiler asked and nothing run beside the bytecode. Every
+function is first written in its plain form. What a compiler would refuse in that text
+is found by reading it as a compiler does, and a function it would refuse is left as
+the code it was, which says the same thing in a form that is always taken. */
 #[must_use]
 pub fn draft(c: &Contract, name: &str) -> String {
-    let public = getters(c);
-    let read: BTreeSet<usize> = public.iter().map(|(i, _)| *i).collect();
-    let written = c
-        .functions
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !read.contains(i));
-    let names = written.map(|(_, f)| f.name.as_str());
-    let events = c.events.iter().filter_map(|e| e.split('(').next());
-    let taken: BTreeSet<&str> = names.chain(events).collect();
-    let layout = layout(c, &taken, &public);
-    let shape = Shape {
+    let mut public = getters(c);
+    let mut plain = printable(c);
+    let orphans = c.functions.iter().enumerate();
+    plain.extend(
+        orphans
+            .filter(|(_, f)| f.kind == FnKind::Orphan)
+            .map(|(i, _)| i),
+    );
+    let mut shape = Shape {
         own_version: true,
         names: true,
         events: true,
         ..Shape::default()
     };
-    let plain = Plain {
-        functions: &printable(c),
-        layout: &layout,
-        public: &read,
-        clean: true,
-        relaxed: &BTreeMap::new(),
-        drafted: true,
-        packed: &BTreeSet::new(),
-        called: &Called::default(),
-        bridged: &BTreeMap::new(),
+    let mut relaxed: BTreeMap<usize, Reach> = BTreeMap::new();
+    let mut paid: BTreeSet<usize> = BTreeSet::new();
+    let mut notes: BTreeMap<usize, String> = BTreeMap::new();
+    // The text each helper was first given, for one that is left with no caller to read.
+    let mut first: Option<BTreeMap<usize, String>> = None;
+    let callers = |of: usize| {
+        let pc = c.functions[of].pc;
+        let all = c.functions.iter().enumerate();
+        all.filter(move |(_, f)| f.calls.contains(&pc))
+            .map(|(i, _)| i)
     };
-    compose(c, name, &shape, Some(&plain)).text
+    let trace = std::env::var_os("EVMDEC_RAISE_TRACE").is_some();
+    // Each time round a function is given more room or leaves the plain ones.
+    for _ in 0..4 * c.functions.len() + 8 {
+        crate::clock::check();
+        let read: BTreeSet<usize> = public.iter().map(|(i, _)| *i).collect();
+        let all = c.functions.iter().enumerate();
+        let written = all.filter(|(i, _)| !read.contains(i));
+        let names = written.map(|(_, f)| f.name.as_str());
+        let events = c.events.iter().filter_map(|e| e.split('(').next());
+        let taken: BTreeSet<&str> = names.chain(events).chain(["_original"]).collect();
+        let layout = layout(c, &taken, &public);
+        let stands = |i: &usize| {
+            let inside = matches!(c.functions[*i].kind, FnKind::Internal | FnKind::Orphan);
+            inside || plain.contains(i) || read.contains(i)
+        };
+        /* No helper is kept as code behind a header here, as the checked file keeps
+        them. The machine that runs such a helper lays its stack far up in memory,
+        which costs more gas than a block holds. A helper that cannot stay text takes
+        its callers with it into the code of the whole contract, which runs as it did. */
+        let text = Plain {
+            functions: &plain,
+            layout: &layout,
+            public: &read,
+            clean: printable(c).iter().all(stands),
+            relaxed: &relaxed,
+            drafted: true,
+            packed: &BTreeSet::new(),
+            called: &Called::default(),
+            bridged: &BTreeMap::new(),
+            paid: &paid,
+            notes: &notes,
+        };
+        let draft = compose(c, name, &shape, Some(&text));
+        let faults = match c.refused {
+            Refused::KeptAsCode => sema::faults(&draft.text),
+            Refused::LeftAsText => Vec::new(),
+        };
+        let texts = first.get_or_insert_with(|| {
+            let own = |(_, _, i): &(usize, usize, usize)| headed(&draft, *i);
+            let shown = draft.spans.iter().filter(|span| own(span));
+            shown
+                .map(|(_, _, i)| (*i, text_of(c, &draft, *i)))
+                .collect()
+        });
+        if faults.is_empty() {
+            if !draft.text.contains(CODE_GOES_HERE) {
+                return draft.text;
+            }
+            // A helper only functions kept as code call is no longer written out. What it
+            // was given to read is still shown, as theirs is.
+            let written = |i: &usize| draft.spans.iter().any(|(_, _, at)| at == i);
+            let inside = |i: &usize| c.functions[*i].kind == FnKind::Internal;
+            let lost = texts.iter().filter(|(i, _)| inside(i) && !written(i));
+            let lost: Vec<(usize, String)> = lost
+                .filter(|(i, _)| !notes.contains_key(*i))
+                .map(|(i, text)| (*i, noted(UNCALLED, text)))
+                .collect();
+            if !lost.is_empty() {
+                notes.extend(lost);
+                continue;
+            }
+            let own = version(c).filter(|_| shape.own_version);
+            let code = own_translation(c, own);
+            let whole = draft.text.replacen(CODE_GOES_HERE, &code, 1);
+            return with_code_noted(whole, notes.len(), plain.len() + notes.len());
+        }
+        let mut failed: Vec<(usize, String)> = Vec::new();
+        let mut eased = false;
+        let mut behind: Vec<u32> = Vec::new();
+        for fault in &faults {
+            let within = |(from, to, _): &(usize, usize, usize)| {
+                *from <= fault.span.from && fault.span.from < *to
+            };
+            let Some(at) = draft.spans.iter().position(within) else {
+                behind.extend(stub_at(c, &draft.text, fault.span.from));
+                continue;
+            };
+            let i = draft.spans[at].2;
+            // What a header has to say is said by the function the header belongs to,
+            // which for a helper written into its caller is the caller.
+            let owner = match headed(&draft, i) || at == 0 {
+                true => i,
+                false => draft.spans[at - 1].2,
+            };
+            let more = match fault.needs {
+                Some(syntax::Mutability::Payable) => paid.insert(owner),
+                Some(syntax::Mutability::View) => {
+                    let new = !relaxed.contains_key(&owner);
+                    if new {
+                        relaxed.insert(owner, Reach::Reads);
+                    }
+                    new
+                }
+                Some(_) => relaxed.insert(owner, Reach::Writes) != Some(Reach::Writes),
+                None => false,
+            };
+            eased |= more;
+            if !more {
+                let about = draft.text.get(fault.span.from..fault.span.to);
+                failed.push((i, refusal(&fault.message, about.unwrap_or_default())));
+            }
+        }
+        if trace {
+            let said: Vec<&str> = faults.iter().take(4).map(|f| f.message.as_str()).collect();
+            eprintln!("{} faults, {} plain: {said:?}", faults.len(), plain.len());
+        }
+        // A header left to call the code can itself be more than a compiler decodes.
+        // The function then stays behind the fallback, which decodes nothing.
+        let mut moved = eased || !behind.is_empty();
+        shape.outside.extend(behind);
+        // The first fault of a function is the one a reader meets first.
+        failed.reverse();
+        while let Some((i, why)) = failed.pop() {
+            if !plain.remove(&i) {
+                continue;
+            }
+            moved = true;
+            // A helper written into its one caller fails as part of that caller.
+            let own_text = headed(&draft, i);
+            if own_text {
+                notes.insert(i, noted(&why, &text_of(c, &draft, i)));
+            }
+            let gone = match own_text {
+                true => format!("it calls {}, which is kept as code", c.functions[i].name),
+                false => why,
+            };
+            failed.extend(callers(i).map(|caller| (caller, gone.clone())));
+        }
+        // A fault that is in no function is in what they share: first the variables
+        // that were declared public, then the events.
+        if moved {
+            continue;
+        }
+        if !public.is_empty() {
+            public.clear();
+        } else if shape.events {
+            shape.events = false;
+        } else {
+            break;
+        }
+    }
+    all_as_code(c, name)
 }
 
 fn unwrapped(text: &str) -> &str {
@@ -4800,6 +5095,8 @@ fn raised_as(
             packed: &packed,
             called: &Called::default(),
             bridged: &bridges,
+            paid: &BTreeSet::new(),
+            notes: &BTreeMap::new(),
         };
         let mut draft = mended(compose(c, NAME, &shape, Some(&written)), &mends);
         if draft.spans.is_empty() && read.is_empty() {
@@ -4878,6 +5175,8 @@ fn raised_as(
                             packed: &packed,
                             called: &Called::default(),
                             bridged: &bridges,
+                            paid: &BTreeSet::new(),
+                            notes: &BTreeMap::new(),
                         };
                         let text = mended(compose(c, NAME, &shape, Some(&trial)), &mends).text;
                         let unplaced = |r: &crate::solc::Refusal| r.places.is_empty();
@@ -5028,6 +5327,8 @@ fn raised_as(
                         packed: &packed,
                         called: &Called::default(),
                         bridged: &bridges,
+                        paid: &BTreeSet::new(),
+                        notes: &BTreeMap::new(),
                     };
                     let clean =
                         every.then(|| mended(compose(c, NAME, &shape, Some(&whole)), &mends));
@@ -5086,6 +5387,61 @@ fn raised_as(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_function_left_as_code_keeps_its_text_above_it() {
+        let text = "    function f() external {\n        mem[0] = 1;\n    }\n";
+        let why = refusal("Undeclared identifier.", "mem");
+        assert_eq!(why, "Undeclared identifier, at `mem`");
+        let note = noted(&why, text);
+        let lines: Vec<&str> = note.lines().collect();
+        assert!(lines[0].ends_with("refuse this text: Undeclared identifier, at `mem`."));
+        assert_eq!(lines[1], "    //     function f() external {");
+        assert_eq!(lines[3], "    //     }");
+        assert!(
+            lines.iter().all(|line| line.starts_with("    // ")),
+            "{note}"
+        );
+        assert_eq!(
+            sema::faults(&format!("contract C {{\n{note}}}\n")),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn a_function_that_reads_ether_it_refuses_says_so_itself() {
+        let head = "    function f(uint256 a) external view returns (uint256) {\n".to_string();
+        let body = "        return msg.value + a;\n".to_string();
+        let (paid, text) = taking_value(head.clone(), body.clone(), true);
+        assert_eq!(
+            paid,
+            "    function f(uint256 a) external payable returns (uint256) {\n"
+        );
+        assert_eq!(text, format!("        require(msg.value == 0);\n{body}"));
+        assert_eq!(
+            taking_value(head.clone(), body.clone(), false),
+            (head, body.clone())
+        );
+        let takes = "    function g() external payable {\n".to_string();
+        assert_eq!(
+            taking_value(takes.clone(), body.clone(), true),
+            (takes, body)
+        );
+    }
+
+    #[test]
+    fn a_file_that_keeps_code_says_so_at_its_top() {
+        let file = "// SPDX-License-Identifier: UNLICENSED\npragma solidity 0.8.26;\n\ncontract \
+                    Contract {\n}\n";
+        let noted = with_code_noted(file.to_string(), 2, 9);
+        assert!(
+            noted.contains("\n// 2 of 9 functions are kept as the code"),
+            "{noted}"
+        );
+        assert!(noted.contains("without the optimizer"), "{noted}");
+        assert!(noted.ends_with("\ncontract Contract {\n}\n"), "{noted}");
+        assert_eq!(sema::faults(&noted), Vec::new());
+    }
 
     #[test]
     fn a_slot_worked_out_as_the_code_runs_is_read_and_written_as_the_code_does() {

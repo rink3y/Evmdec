@@ -43,6 +43,7 @@ The decompiler is `crates/decompiler`, the command-line tool `crates/cli` and th
 | `structure`, `emit`, `function`, `sigs`, `sigdb`, `naming` | loops, conditionals and short-circuits; printing; the signature index and the online fallback; names inferred from roles |
 | `compiler` | compiler version and feature fingerprints when the metadata is missing |
 | `interp`, `verify` | reference EVM interpreter and the block oracle |
+| `syntax`, `sema`, `depth` | reads the printed file as a compiler does, with no compiler: what would be refused in it, and which functions would reach too deep into the stack |
 | `check`, `solc` | runs the original bytecode beside a compiled Solidity source and compares what they do; fetches the compiler a pragma asks for |
 | `exact`, `solidity` | bytecode as an assembly block, instruction by instruction; the Solidity file around it |
 | `rpc`, `fetch`, `decompile`, `slots`, `clock` | chain access, proxy and diamond resolution, the walk over call targets, composition, well-known storage slots, the time limit one dependency is given |
@@ -305,9 +306,9 @@ the four source fixtures every one of 20 single changes to an operator or a chec
 The WETH contract on mainnet, built with solc 0.4.19, compares equal to its published source
 built with 0.4.26 on all 12 functions with every branch reached.
 
-This is the test the decompiler's own output has to pass. What `evmdec decompile` prints has
-not taken it: it is the Solidity file as it is first written, with no compiler asked. The
-checked form of that file, which the tests build and which is described below, has.
+This is the test the decompiler's own output has to pass. What `evmdec decompile` prints is
+a file a compiler takes, written with no compiler asked and nothing run beside the bytecode.
+The tests build that file and put it through this check, as described below.
 
 A source still running at many times the steps the original took to end is a difference,
 not a run left unsettled. A run of the original longer than 50,000 steps is left out: it is
@@ -325,9 +326,20 @@ licence line, a `pragma` (the contract's own compiler version when it was built 
 0.8, a current one otherwise), the state variables, the events and every function in its
 plain form. A function whose signature is known is declared by name, and any other under the
 name of its selector. Where the pragma is not the contract's own, a comment under it names
-the compiler the contract was built with. No compiler is asked and nothing is run beside the
-bytecode, so this takes no longer than decompiling does. What a compiler would refuse, or
-the check would find different, is still in that text.
+the compiler the contract was built with.
+
+No compiler is asked. The program reads its own text as a compiler does: names, types, casts,
+what a header lets a function touch, and how deep the stack has to be reached. A function a
+compiler would refuse is printed as a call to `_original`, a private function that holds
+the bytecode translated instruction by instruction, and the text the function would have
+had stands above it as a comment with what would be refused in it. So the file builds, and
+each function either reads as plain Solidity or runs as the code it was. A file that keeps
+code says so at its top, and is built without the optimizer, which gives up on a block that
+long. `python3 corpus/logic.py agree` holds that reading against solc: on the 12,389 functions
+of the fixtures the two refuse the same ones.
+
+Nothing is run beside the bytecode, so what the plain text of a function does is not tested
+here. That is the source check, which the tests make on the same file.
 
 The tests hold the same file to more. `evmdec checked my.hex`, a test command the help does
 not list, compiles the file and puts it through the source check before it prints it, and

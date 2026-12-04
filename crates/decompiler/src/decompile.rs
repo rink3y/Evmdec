@@ -19,6 +19,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub struct Options {
     pub embedded: bool,
     pub no_sigs: bool,
+    pub refused: Refused,
+}
+
+// What becomes of a function whose text a compiler would refuse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Refused {
+    #[default]
+    KeptAsCode,
+    LeftAsText,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -167,6 +176,11 @@ pub struct Contract {
     pub selectors_called: Vec<String>,
     pub stats: Stats,
     pub source: String,
+    // The file without the contracts that follow it, kept so that it is written once.
+    #[serde(skip)]
+    pub own_text: String,
+    #[serde(skip)]
+    pub refused: Refused,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub embedded: Vec<Contract>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -612,7 +626,8 @@ pub fn decompile(code: &[u8], opts: &Options) -> Contract {
         c.constructor = Some(Box::new(ctor));
     }
     c.stats.time_ms = t0.elapsed().as_millis();
-    c.source = render(&c, "Contract");
+    let own = std::mem::take(&mut c.own_text);
+    c.source = followed(&c, own);
     c
 }
 
@@ -1462,6 +1477,8 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
         selectors_called,
         stats,
         source: String::new(),
+        own_text: String::new(),
+        refused: opts.refused,
         embedded,
         region: None,
         constructor: None,
@@ -1485,7 +1502,8 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
         diamond_lookup,
         graph: Some(std::rc::Rc::new((prog, rec))),
     };
-    c.source = render(&c, "Contract");
+    c.own_text = crate::solidity::draft(&c, "Contract");
+    c.source = followed(&c, c.own_text.clone());
     c
 }
 
@@ -3417,7 +3435,10 @@ fn mutability_str(m: Mutability) -> &'static str {
 ones its code deploys, its constructor, and for a proxy shown by itself the code it runs.
 Each of those follows as a contract of its own under a line that says what it is. */
 pub fn render(c: &Contract, name: &str) -> String {
-    let mut out = crate::solidity::draft(c, name);
+    followed(c, crate::solidity::draft(c, name))
+}
+
+fn followed(c: &Contract, mut out: String) -> String {
     let mut follows = |what: String, source: &str| {
         let own = source.split_once("\n\n").map_or(source, |(_, own)| own);
         out.push_str(&format!("\n// {what}\n{own}"));
@@ -3447,6 +3468,15 @@ fn calls_by_name(code: &str, name: &str) -> bool {
     })
 }
 
+// A type whose values lie somewhere is written with where: a compiler takes no other.
+fn placed(ty: &str, place: &str) -> String {
+    let lies_somewhere = ty == "bytes" || ty == "string" || ty.ends_with(']');
+    match lies_somewhere && !ty.contains(' ') {
+        true => format!("{ty} {place}"),
+        false => ty.to_string(),
+    }
+}
+
 pub fn fmt_function_header(f: &Function) -> String {
     let mut s = String::new();
     match f.kind {
@@ -3454,7 +3484,7 @@ pub fn fmt_function_header(f: &Function) -> String {
             let params: Vec<String> = f
                 .params
                 .iter()
-                .map(|p| format!("{} {}", p.ty, p.name))
+                .map(|p| format!("{} {}", placed(&p.ty, "calldata"), p.name))
                 .collect();
             s.push_str(&format!(
                 "    // selector {}{}\n",
@@ -3472,7 +3502,8 @@ pub fn fmt_function_header(f: &Function) -> String {
                 mutability_str(f.mutability)
             ));
             if !f.returns.is_empty() {
-                s.push_str(&format!(" returns ({})", f.returns.join(", ")));
+                let given: Vec<String> = f.returns.iter().map(|ty| placed(ty, "memory")).collect();
+                s.push_str(&format!(" returns ({})", given.join(", ")));
             }
             s.push_str(" {\n");
         }

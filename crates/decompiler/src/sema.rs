@@ -316,6 +316,7 @@ struct Context {
     modifier: bool,
     unchecked: bool,
     loops: usize,
+    own_code: bool,
 }
 
 struct Checker<'a> {
@@ -374,6 +375,8 @@ fn integer(ty: &Ty) -> bool {
     matches!(ty, Ty::Uint(_) | Ty::Int(_))
 }
 
+// The functions that hold the contract's code as this program translates it.
+const OWN_CODE: [&str; 2] = ["_original", "_machine"];
 const COMPARISONS: [&str; 6] = ["<", ">", "<=", ">=", "==", "!="];
 const SHIFTS: [&str; 2] = ["<<", ">>"];
 
@@ -1907,6 +1910,8 @@ impl Checker<'_> {
             StmtKind::Revert(error) => {
                 self.raised(error, false);
             }
+            // The code of the contract itself, as this program writes it, is not read again.
+            StmtKind::Assembly if self.context.own_code => {}
             StmtKind::Assembly => self.assembly(span),
             StmtKind::Placeholder => {
                 if !self.context.modifier {
@@ -1982,6 +1987,7 @@ impl Checker<'_> {
             modifier: f.kind == FunctionKind::Modifier,
             unchecked: false,
             loops: 0,
+            own_code: OWN_CODE.contains(&f.name.as_str()),
         };
         self.reach = Mutability::Pure;
         self.scopes = vec![HashMap::new()];
@@ -2291,6 +2297,7 @@ pub fn faults(source: &str) -> Vec<Fault> {
             modifier: false,
             unchecked: false,
             loops: 0,
+            own_code: false,
         },
         reach: Mutability::Pure,
     };

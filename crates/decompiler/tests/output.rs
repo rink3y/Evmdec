@@ -1,15 +1,23 @@
-use evmdec::decompile::{decompile, Options};
+use evmdec::decompile::{decompile, Options, Refused};
+
+// These tests read the text each function is given, also where a compiler would refuse it.
+fn as_text() -> Options {
+    Options {
+        refused: Refused::LeftAsText,
+        ..Options::default()
+    }
+}
 
 fn text(code_hex: &str) -> String {
     let code = evmdec::hex::decode(code_hex).expect("valid hex");
-    decompile(&code, &Options::default()).source
+    decompile(&code, &as_text()).source
 }
 
 /* The file leaves out a write to memory that none of its lines reads. What the printer made
 of each function still has it. */
 fn bodies(code_hex: &str) -> String {
     let code = evmdec::hex::decode(code_hex).expect("valid hex");
-    let made = decompile(&code, &Options::default());
+    let made = decompile(&code, &as_text());
     made.functions.iter().map(|f| f.code.as_str()).collect()
 }
 
@@ -120,7 +128,7 @@ fn a_loop_that_needs_many_rounds_does_not_keep_what_early_rounds_believed() {
         0x57,
     ]);
     code.extend([0x50, 0x60, 0x20, 0x61, 0x03, 0xc0, 0xf3]);
-    let out = decompile(&code, &Options::default()).source;
+    let out = decompile(&code, &as_text()).source;
     assert!(!out.contains("return msg.sender;"), "{out}");
 }
 

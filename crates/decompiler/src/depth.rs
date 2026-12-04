@@ -562,7 +562,8 @@ pub fn too_deep(file: &File, source: &str) -> Vec<Span> {
         }
     }
     let mut found = Vec::new();
-    for f in functions(file).filter(|f| f.body.is_some()) {
+    let own_code = |f: &&Function| f.name == "_original" || f.name == "_machine";
+    for f in functions(file).filter(|f| f.body.is_some() && !own_code(f)) {
         let outward = matches!(
             f.visibility,
             Some(Visibility::External | Visibility::Public)

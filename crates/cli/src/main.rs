@@ -218,10 +218,10 @@ fn fetch_and_decompile(
 
 fn print_check(report: &evmdec::check::Report) {
     for f in &report.functions {
-        let verdict = match (&f.differs, f.returned) {
+        let verdict = match (&f.differs, f.unproven) {
             (Some(why), _) => format!("DIFFERS: {why}"),
-            (None, 0) => "equal, never returned".to_string(),
-            (None, _) => "equal".to_string(),
+            (None, Some(why)) => format!("unproven, {why}"),
+            (None, None) => "equal".to_string(),
         };
         let unsettled = match f.unsettled {
             0 => String::new(),
@@ -233,8 +233,12 @@ fn print_check(report: &evmdec::check::Report) {
         );
     }
     let equal = report.functions.iter().filter(|f| f.differs.is_none());
+    let unproven = match report.unproven_count() {
+        0 => String::new(),
+        n => format!(" ({n} of them unproven)"),
+    };
     println!(
-        "{} of {} equal, branch outcomes reached in the original: {} of {}",
+        "{} of {} equal{unproven}, branch outcomes reached in the original: {} of {}",
         equal.count(),
         report.functions.len(),
         report.branches_reached,

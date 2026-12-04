@@ -472,6 +472,39 @@ fn text_end(rest: &str, quote: char) -> usize {
     rest.len()
 }
 
+// The words and signs of a block of assembly, each with where it starts.
+#[must_use]
+pub fn assembly_words(text: &str) -> Vec<(usize, &str)> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        let c = rest.chars().next().unwrap_or(' ');
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.';
+        let len = if rest.starts_with("//") {
+            rest.find('\n').unwrap_or(rest.len())
+        } else if let Some(inside) = rest.strip_prefix("/*") {
+            inside.find("*/").map_or(rest.len(), |end| end + 4)
+        } else if c == '"' {
+            rest[1..].find('"').map_or(rest.len(), |end| end + 2)
+        } else if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
+            let len = rest.find(|c| !word(c)).unwrap_or(rest.len());
+            found.push((at, &rest[..len]));
+            len
+        } else if rest.starts_with(":=") || rest.starts_with("->") {
+            found.push((at, &rest[..2]));
+            2
+        } else {
+            if "(){},:".contains(c) {
+                found.push((at, &rest[..1]));
+            }
+            c.len_utf8()
+        };
+        at += len;
+    }
+    found
+}
+
 type Parsed<T> = Result<T, Fault>;
 
 struct Parser<'a> {

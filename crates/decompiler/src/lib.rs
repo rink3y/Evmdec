@@ -15,6 +15,7 @@ pub mod check;
 pub mod clock;
 pub mod compiler;
 pub mod decompile;
+pub mod depth;
 pub mod emit;
 pub mod exact;
 pub mod expr;

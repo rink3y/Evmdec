@@ -42,6 +42,12 @@ tests in `crates/cli/tests/logic.rs` decompile each and run the whole printed fi
 its code, so a fault that comes back fails a test. A new fault gets a contract there
 first, built with `python3 corpus/logic.py min`, and a test that fails until it is fixed.
 
+`evmdec decompile` asks no compiler. What a compiler would refuse in the file it prints is
+found by the program itself, in `syntax.rs`, `sema.rs` and `depth.rs`, and a function found
+that way is printed as its exact code. The rules there are solc's, and where the two could
+part they are measured: `python3 corpus/stack.py` finds how many locals solc reaches under
+each kind of statement and fails if the program lets through one more.
+
 ## Style
 
 Google's Rust style guide, `rustfmt.toml` as committed. Named-field structs over tuples of more

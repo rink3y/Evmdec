@@ -2,7 +2,7 @@ use crate::syntax::{
     self, Expr, ExprKind, File, Function, FunctionKind, Member, Mutability, Param, Place, Span,
     Stmt, StmtKind, TextKind, TypeName, UnitKind, Visibility,
 };
-use crate::{keccak, U256};
+use crate::{depth, keccak, U256};
 use std::collections::HashMap;
 
 /* What a compiler would refuse in a Solidity file, found without one. The rules are the
@@ -1655,43 +1655,12 @@ fn outward(visibility: Visibility) -> bool {
     matches!(visibility, Visibility::External | Visibility::Public)
 }
 
-fn yul_words(text: &str) -> Vec<(usize, &str)> {
-    let mut found = Vec::new();
-    let mut at = 0;
-    while at < text.len() {
-        let rest = &text[at..];
-        let c = rest.chars().next().unwrap_or(' ');
-        let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.';
-        let len = if rest.starts_with("//") {
-            rest.find('\n').unwrap_or(rest.len())
-        } else if let Some(inside) = rest.strip_prefix("/*") {
-            inside.find("*/").map_or(rest.len(), |end| end + 4)
-        } else if c == '"' {
-            rest[1..].find('"').map_or(rest.len(), |end| end + 2)
-        } else if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
-            let len = rest.find(|c| !word(c)).unwrap_or(rest.len());
-            found.push((at, &rest[..len]));
-            len
-        } else if rest.starts_with(":=") || rest.starts_with("->") {
-            found.push((at, &rest[..2]));
-            2
-        } else {
-            if "(){},:".contains(c) {
-                found.push((at, &rest[..1]));
-            }
-            c.len_utf8()
-        };
-        at += len;
-    }
-    found
-}
-
 impl Checker<'_> {
     fn assembly(&mut self, span: Span) {
         let Some(text) = self.source.get(span.from..span.to) else {
             return;
         };
-        let words = yul_words(text);
+        let words = syntax::assembly_words(text);
         let at = |i: usize| words.get(i).map_or("", |(_, w)| *w);
         let mut own: Vec<&str> = Vec::new();
         for i in 0..words.len() {
@@ -2331,6 +2300,13 @@ pub fn faults(source: &str) -> Vec<Fault> {
     }
     checker.file(&file);
     let mut found = checker.faults;
+    for span in depth::too_deep(&file, source) {
+        found.push(Fault {
+            span,
+            message: "Stack too deep.".to_string(),
+            needs: None,
+        });
+    }
     found.sort_by_key(|fault| (fault.span.from, fault.span.to));
     found.dedup();
     found

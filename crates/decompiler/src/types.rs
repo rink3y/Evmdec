@@ -148,10 +148,8 @@ struct Flags {
     word32: bool,
     wide: u32,
     modular: bool,
-    // The decoder turns away a word that does not fit the type.
     validated: bool,
-    // The word is used whole somewhere, not cut to a type first.
-    bare: bool,
+    used_whole: bool,
 }
 
 fn cast_checked(cast: u32, bits: u32) -> bool {
@@ -174,7 +172,7 @@ impl Flags {
         self.word32 |= other.word32;
         self.wide = self.wide.max(other.wide);
         self.modular |= other.modular;
-        self.bare |= other.bare;
+        self.used_whole |= other.used_whole;
     }
 }
 
@@ -205,11 +203,8 @@ struct Class {
     masked: Vec<usize>,
     from_defs: Ty,
     resolved: Ty,
-    // An argument of a function whose signature is not known, and whether the function
-    // was built with a decoder that turns away what does not fit.
     guessed: bool,
-    strict: bool,
-    // The type a decoder holds the word to, which is the one a header may give it.
+    decoder: Decoder,
     proved: Ty,
     key: bool,
     merged: bool,
@@ -236,10 +231,24 @@ pub struct TypeEnv {
     // Sequence numbers are per lifted graph, so the function scopes them.
     callee_of: HashMap<(usize, u32), usize>,
     results_len: HashMap<usize, Option<usize>>,
-    strict: bool,
-    // For each helper, the words of the call data it turns away when they do not fit
-    // their type, each as the argument its place is counted from and how far past it.
-    decoders: HashMap<usize, HashSet<(u32, U256)>>,
+    decoder: Decoder,
+    decoders: HashMap<usize, HashSet<Place>>,
+}
+
+/* Code built before 0.8 cuts an argument to its type and goes on. Code built since
+turns the call away, so only there does a test of an argument say what its type is. */
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Decoder {
+    #[default]
+    Cutting,
+    Validating,
+}
+
+// A helper is handed where a word of the call data is and reads it there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Place {
+    slot: u32,
+    past: U256,
 }
 
 pub type Declared = (usize, u32, Ty);
@@ -311,7 +320,7 @@ pub fn solve(
     layout: MappingLayout,
     declared: &[Declared],
     named: &HashSet<usize>,
-    validating: bool,
+    decoder: Decoder,
 ) -> TypeEnv {
     let mut env = TypeEnv {
         layout,
@@ -320,7 +329,7 @@ pub fn solve(
         classes: Vec::new(),
         callee_of: HashMap::new(),
         results_len: HashMap::new(),
-        strict: validating,
+        decoder,
         decoders: HashMap::new(),
     };
     let units: HashMap<usize, &Lifted> = functions.iter().copied().collect();
@@ -406,16 +415,13 @@ impl TypeEnv {
             .filter(|(l, _)| own(l))
             .map(|(_, i)| *i)
             .collect();
-        self.strict |= guessed.iter().any(|i| self.classes[*i].flags.validated);
+        if guessed.iter().any(|i| self.classes[*i].flags.validated) {
+            self.decoder = Decoder::Validating;
+        }
         for i in guessed {
             self.classes[i].guessed = true;
-            self.classes[i].strict = self.strict;
+            self.classes[i].decoder = self.decoder;
         }
-    }
-
-    #[must_use]
-    pub fn old_decoder(&self) -> bool {
-        !self.strict && !self.vyper
     }
 
     #[must_use]
@@ -493,12 +499,12 @@ impl TypeEnv {
                 let (wide, modular) = (c.flags.wide, c.flags.modular);
                 c.flags.absorb(flags);
                 if c.storage {
-                    c.flags.bare = before.2.bare;
+                    c.flags.used_whole = before.2.used_whole;
                 }
                 if masked.contains(&j) {
                     c.flags.wide = wide;
                     c.flags.modular = modular;
-                    c.flags.bare = before.2.bare;
+                    c.flags.used_whole = before.2.used_whole;
                 } else if interface {
                     // A decoder is a helper, and what it turns away its caller turns away.
                     c.flags.validated |= flags.validated;
@@ -802,18 +808,17 @@ impl TypeEnv {
                 // The difference of a word and its cut is the same test, failing when set.
                 op::EQ | op::SUB | op::XOR => {
                     for (word, cut) in [(v[0], v[1]), (v[1], v[0])] {
-                        if !cuts(cut, word) {
+                        if !is_cut_of(cut, word) {
                             continue;
                         }
-                        let loc = self.location(word, scope);
-                        if let (None, Some((slot, past))) = (&loc, read_through_argument(word)) {
-                            self.decoders.entry(scope).or_default().insert((slot, past));
-                        }
-                        if let Some(loc) = loc.clone() {
-                            let i = self.intern(loc);
-                            self.classes[i].proved = self.classes[i].proved.join(cut_to(cut));
-                        }
-                        self.flag(loc, |f| f.validated = true);
+                        let Some(loc) = self.location(word, scope) else {
+                            let read = read_through_argument(word);
+                            self.decoders.entry(scope).or_default().extend(read);
+                            continue;
+                        };
+                        let i = self.intern(loc);
+                        self.classes[i].proved = self.classes[i].proved.join(cut_to(cut));
+                        self.classes[i].flags.validated = true;
                     }
                 }
                 op::ISZERO | op::AND | op::OR => pending.extend(v),
@@ -835,17 +840,19 @@ impl TypeEnv {
                         continue;
                     };
                     for (idx, val) in &site.args {
-                        let slot = (k - 1).wrapping_sub(*idx as usize) as u32;
-                        for (_, past) in read.iter().filter(|(s, _)| *s == slot) {
+                        let Some(slot) = k.checked_sub(1 + *idx as usize) else {
+                            continue;
+                        };
+                        for place in read.iter().filter(|p| p.slot as usize == slot) {
                             let (base, at) = expr::split_offset(*val);
-                            let at = at.wrapping_add(*past);
+                            let past = at.wrapping_add(place.past);
                             match base.map(expr::node) {
                                 None => {
-                                    let word = calldata_word_index(expr::konst(at));
-                                    found.extend(word.map(|w| (*pc, Decoded::Word(w))));
+                                    let index = calldata_word_index(expr::konst(past));
+                                    found.extend(index.map(|index| (*pc, Decoded::Word { index })));
                                 }
-                                Some(Node::Arg(own)) => {
-                                    found.push((*pc, Decoded::Through(own, at)))
+                                Some(Node::Arg(slot)) => {
+                                    found.push((*pc, Decoded::Through(Place { slot, past })));
                                 }
                                 Some(_) => {}
                             }
@@ -856,12 +863,15 @@ impl TypeEnv {
             let mut grew = false;
             for (pc, what) in found {
                 match what {
-                    Decoded::Word(word) => {
-                        let i = self.intern(Loc::Param { scope: pc, word });
+                    Decoded::Word { index } => {
+                        let i = self.intern(Loc::Param {
+                            scope: pc,
+                            word: index,
+                        });
                         self.classes[i].flags.validated = true;
                     }
-                    Decoded::Through(slot, past) => {
-                        grew |= self.decoders.entry(pc).or_default().insert((slot, past));
+                    Decoded::Through(place) => {
+                        grew |= self.decoders.entry(pc).or_default().insert(place);
                     }
                 }
             }
@@ -927,7 +937,7 @@ impl TypeEnv {
             }
             let n = expr::node(x);
             for part in expr::children(x) {
-                if !cuts(x, part) && !tests(&n, part) {
+                if !is_cut_of(x, part) && !tests(&n, part) {
                     self.whole(part, scope);
                 }
             }
@@ -956,7 +966,7 @@ impl TypeEnv {
             Node::CallDataLoad(_) | Node::Arg(_) | Node::Var(_)
         ) {
             let loc = self.location(e, scope);
-            self.flag(loc, |f| f.bare = true);
+            self.flag(loc, |f| f.used_whole = true);
         }
     }
 
@@ -1384,7 +1394,6 @@ impl TypeEnv {
         self.solidity(&Loc::Ret { unit: pc, index })
     }
 
-    // A word nothing cut was stored here, so the slot holds a whole word.
     #[must_use]
     pub fn slot_filled(&self, root: U256, steps: &[ShapeStep]) -> bool {
         let class = self.ids.get(&Loc::Slot(persistent(root, steps)));
@@ -1524,10 +1533,9 @@ fn persistent(root: U256, steps: &[ShapeStep]) -> Shape {
 }
 
 fn proven(c: &Class) -> bool {
-    !c.guessed || c.flags.validated || (!c.strict && !c.flags.bare)
+    !c.guessed || c.flags.validated || (c.decoder == Decoder::Cutting && !c.flags.used_whole)
 }
 
-// The whole word a type is cut from.
 fn widened(t: Ty) -> Ty {
     match t {
         Ty::Int(_) => Ty::Int(256),
@@ -1537,8 +1545,7 @@ fn widened(t: Ty) -> Ty {
     }
 }
 
-// `cut` is `word` cut to a type: its low bits, its high bytes, its sign or its truth.
-fn cuts(cut: ExprId, word: ExprId) -> bool {
+fn is_cut_of(cut: ExprId, word: ExprId) -> bool {
     let mask = |m: ExprId| {
         expr::as_const(m).is_some_and(|m| m.is_low_mask() || high_mask_bytes(m).is_some())
     };
@@ -1556,7 +1563,7 @@ fn cuts(cut: ExprId, word: ExprId) -> bool {
 fn tests(n: &Node, part: ExprId) -> bool {
     match n {
         Node::Op(op::ISZERO, _) => true,
-        Node::Op(op::EQ | op::SUB | op::XOR, v) => cuts(v[0], part) || cuts(v[1], part),
+        Node::Op(op::EQ | op::SUB | op::XOR, v) => is_cut_of(v[0], part) || is_cut_of(v[1], part),
         _ => false,
     }
 }
@@ -1573,7 +1580,6 @@ fn resolve(c: &Class, evidence: Evidence) -> Ty {
     }
 }
 
-// The type a cut of a word holds the word to.
 fn cut_to(cut: ExprId) -> Ty {
     match expr::node(cut) {
         Node::Op(op::AND, v) => {
@@ -1642,20 +1648,19 @@ fn resolve_as_used(c: &Class, evidence: Evidence) -> Ty {
     }
 }
 
-// What a call to a decoder turns away: an argument of the caller, or a word at a place
-// the caller was handed in turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Decoded {
-    Word(u32),
-    Through(u32, U256),
+    Word { index: u32 },
+    Through(Place),
 }
 
-fn read_through_argument(word: ExprId) -> Option<(u32, U256)> {
+fn read_through_argument(word: ExprId) -> Option<Place> {
     let Node::CallDataLoad(at) = expr::node(word) else {
         return None;
     };
     let (base, past) = expr::split_offset(at);
     match expr::node(base?) {
-        Node::Arg(slot) => Some((slot, past)),
+        Node::Arg(slot) => Some(Place { slot, past }),
         _ => None,
     }
 }
@@ -1772,6 +1777,7 @@ fn high_mask_bytes(m: U256) -> Option<u32> {
     ((m >> tz).is_low_mask() && m.bits() == 256).then(|| (256 - tz) / 8)
 }
 
+#[must_use]
 pub(crate) fn signed_bound(c: U256) -> Option<u32> {
     let pos = c.wrapping_add(U256::ONE);
     if pos.is_power_of_two() && pos.trailing_zeros() >= 7 && pos.trailing_zeros() < 256 {
@@ -1841,7 +1847,13 @@ mod tests {
         std::thread::spawn(move || {
             let helper = recursive_helper();
             let units = [(100, &helper)];
-            solve(&units, MappingLayout::default(), &[], &HashSet::new(), true);
+            solve(
+                &units,
+                MappingLayout::default(),
+                &[],
+                &HashSet::new(),
+                Decoder::Validating,
+            );
             let _ = done.send(());
         });
         let within = std::time::Duration::from_secs(20);

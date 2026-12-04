@@ -10,7 +10,7 @@ use crate::naming;
 use crate::opcode as op;
 use crate::sigs;
 use crate::ssa::{self, Shape, ShapeStep, Step};
-use crate::types::{self, TypeEnv};
+use crate::types::{self, Decoder, Ty, TypeEnv};
 use crate::u256::U256;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1145,7 +1145,11 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
             .filter(|f| f.signature.is_some())
             .map(|f| f.pc)
             .collect();
-        types::solve(&units, layout, &declared, &named, solc08)
+        let decoder = match solc08 {
+            true => Decoder::Validating,
+            false => Decoder::Cutting,
+        };
+        types::solve(&units, layout, &declared, &named, decoder)
     };
     refine_types(&mut functions, &env);
     tick("types", &mut tt);
@@ -2288,8 +2292,8 @@ fn refine_returns(returns: &mut [String], l: &Lifted, pc: usize, env: &TypeEnv) 
     for (i, ty) in returns.iter_mut().enumerate() {
         let t = rets
             .iter()
-            .fold(types::Ty::Unknown, |t, w| t.join(env.type_of(w[i], pc)));
-        if ty == "address" && t == types::Ty::Uint(160) {
+            .fold(Ty::Unknown, |t, w| t.join(env.type_of(w[i], pc)));
+        if ty == "address" && t == Ty::Uint(160) {
             *ty = "uint160".into();
         }
         if ty != "uint256" {
@@ -2384,7 +2388,7 @@ fn refine_storage_types(storage: &mut [StorageVar], env: &TypeEnv, parts: &Parts
         };
         let above = |fields: &BTreeSet<(u32, u32)>| fields.iter().any(|(at, _)| *at > 0);
         let packed = parts.get(&shape).is_some_and(above);
-        if packed && types::Ty::declared(ty).is_some_and(|t| t != types::Ty::Uint(256)) {
+        if packed && Ty::declared(ty).is_some_and(|t| t != Ty::Uint(256)) {
             return "uint256".to_string();
         }
         if ty == "uint256" && !packed {
@@ -2393,10 +2397,7 @@ fn refine_storage_types(storage: &mut [StorageVar], env: &TypeEnv, parts: &Parts
             }
         }
         // A flag or a short number one write suggests, where another stores a word.
-        let short = matches!(
-            types::Ty::declared(ty),
-            Some(types::Ty::Bool | types::Ty::Uint(_))
-        );
+        let short = matches!(Ty::declared(ty), Some(Ty::Bool | Ty::Uint(_)));
         if short && ty != "uint256" && env.slot_filled(root, steps) {
             return "uint256".to_string();
         }

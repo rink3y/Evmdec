@@ -867,8 +867,8 @@ pub struct Analysis<'a> {
     level: Cell<i64>,
     // The blocks walked on the way to the next one asked for.
     way: RefCell<Vec<usize>>,
-    // How many times a summary has changed so far, and that count when each summary
-    // that waits on another was last worked out.
+    // A summary that waits on another is worked out again only once one has changed.
+    // In cells because summary() takes &self and calls itself while these are read.
     changes: Cell<u64>,
     worked_out_at: RefCell<Vec<u64>>,
 }

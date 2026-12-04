@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const RELEASES: &str = "https://binaries.soliditylang.org";
 
@@ -109,20 +110,35 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
 /* Several runs can want the same file at once, and one that finds it there uses it. So a
 file is written under a name of its own and moved into place whole: found half written it
 would not parse, and a compiler still open for writing cannot be run. */
-fn put(path: &Path, bytes: &[u8], runs: bool) -> Result<(), String> {
+fn put(path: &Path, bytes: &[u8], fetched: Fetched) -> Result<(), String> {
+    static PUTS: AtomicUsize = AtomicUsize::new(0);
+    let nth = PUTS.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.part", std::process::id()));
+    name.push(format!(".{}.{nth}.part", std::process::id()));
     let part = path.with_file_name(name);
-    std::fs::write(&part, bytes).map_err(|e| e.to_string())?;
+    let moved = write_whole(&part, bytes, fetched).and_then(|()| std::fs::rename(&part, path));
+    if moved.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    moved.map_err(|e| e.to_string())
+}
+
+fn write_whole(part: &Path, bytes: &[u8], fetched: Fetched) -> std::io::Result<()> {
+    std::fs::write(part, bytes)?;
     #[cfg(unix)]
-    if runs {
+    if fetched == Fetched::Compiler {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(&part, mode).map_err(|e| e.to_string())?;
+        std::fs::set_permissions(part, std::fs::Permissions::from_mode(0o755))?;
     }
     #[cfg(not(unix))]
-    let _ = runs;
-    std::fs::rename(&part, path).map_err(|e| e.to_string())
+    let _ = fetched;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fetched {
+    List,
+    Compiler,
 }
 
 struct Releases {
@@ -138,7 +154,7 @@ fn releases() -> Result<Releases, String> {
     if !listed.exists() {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let bytes = fetch(&format!("{RELEASES}/{platform}/list.json"))?;
-        put(&listed, &bytes, false)?;
+        put(&listed, &bytes, Fetched::List)?;
     }
     let text = std::fs::read_to_string(&listed).map_err(|e| e.to_string())?;
     let list: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
@@ -181,7 +197,7 @@ fn compiler(pragmas: &[String]) -> Result<(PathBuf, String), String> {
         if known.hashes.get(path) != Some(&hash) {
             return Err(format!("{path} is not the file the compiler list names"));
         }
-        put(&local, &bytes, true)?;
+        put(&local, &bytes, Fetched::Compiler)?;
     }
     Ok((local, format!("{}.{}.{}", version.0, version.1, version.2)))
 }

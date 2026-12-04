@@ -26,6 +26,7 @@ pub mod interp;
 pub mod lift;
 #[cfg(feature = "rpc")]
 pub mod rpc;
+pub mod sema;
 pub mod sigdb;
 pub mod sigs;
 pub mod slots;
@@ -34,6 +35,7 @@ pub mod solc;
 pub mod solidity;
 pub mod ssa;
 pub mod structure;
+pub mod syntax;
 pub mod types;
 pub mod verify;
 pub mod walk;

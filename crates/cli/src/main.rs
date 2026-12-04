@@ -79,6 +79,14 @@ enum Cmd {
     )]
     Facts(Asked),
     #[command(
+        hide = true,
+        about = "For this project's tests: what a compiler would refuse in a Solidity file, found without one, as JSON"
+    )]
+    Refused {
+        #[arg(help = "A Solidity file")]
+        source: PathBuf,
+    },
+    #[command(
         about = "Block-level oracle: execute every basic block concretely and through the lifted IR"
     )]
     Verify {
@@ -406,6 +414,22 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Decompile(asked) => decompiled(asked, &Shown::File)?,
         Cmd::Checked(asked) => decompiled(asked, &Shown::Checked)?,
         Cmd::Facts(asked) => decompiled(asked, &Shown::Facts)?,
+        Cmd::Refused { source } => {
+            let text = std::fs::read_to_string(&source)
+                .with_context(|| format!("reading {}", source.display()))?;
+            let found: Vec<serde_json::Value> = evmdec::sema::faults(&text)
+                .iter()
+                .map(|fault| {
+                    serde_json::json!({
+                        "from": fault.span.from,
+                        "to": fault.span.to,
+                        "message": fault.message,
+                        "relaxed": fault.needs.is_some(),
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&found)?);
+        }
         Cmd::Verify {
             file,
             runs,

@@ -1435,7 +1435,7 @@ fn a_read_made_before_a_write_is_not_printed_as_one_made_after() {
         "the caller is compared with the pool read before the slot was cleared: {callback}"
     );
     // The code fails only for the smallest signed number, as a signed negative does.
-    assert!(router.contains("-int256(prev_tstor_0xcf25"));
+    assert!(router.contains("-int256(prev_tstor_0xcf25"), "{router}");
     assert_eq!(undeclared_old_values(&ramp), Vec::<String>::new());
     assert_eq!(undeclared_old_values(&router), Vec::<String>::new());
 }

@@ -7,7 +7,6 @@ fn evmdec(args: &[&str]) -> Output {
         .expect("the binary runs")
 }
 
-// Decompiles a fixture and runs the printed file beside the code it was made from.
 fn printed_file_does_what_the_code_does(name: &str) {
     compared(name, &[]);
 }
@@ -22,12 +21,17 @@ fn compared(name: &str, how: &[&str]) {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/logic/min");
     let code = format!("{dir}/{name}.hex");
     let printed = evmdec(&["decompile", &code]);
-    assert!(printed.status.success());
+    assert!(
+        printed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&printed.stderr)
+    );
     let file = std::env::temp_dir().join(format!("evmdec-logic-{}-{name}.sol", std::process::id()));
     std::fs::write(&file, &printed.stdout).expect("a temporary file can be written");
     let mut asked = vec!["check"];
     asked.extend(how);
-    asked.extend([code.as_str(), file.to_str().unwrap()]);
+    let path = file.to_str().expect("the temporary path is UTF-8");
+    asked.extend([code.as_str(), path]);
     let compared = evmdec(&asked);
     let _ = std::fs::remove_file(&file);
     assert!(

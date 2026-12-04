@@ -90,8 +90,7 @@ pub fn discover(main: &Lifted, table: &[(u32, usize)]) -> Dispatch {
     let mut functions: Vec<Discovered> = Vec::new();
     let mut entries: HashSet<usize> = HashSet::new();
     let mut sel_nodes: Vec<usize> = Vec::new();
-    // The edges a selector is matched on, each from the test to the function.
-    let mut matched: HashSet<(usize, usize)> = HashSet::new();
+    let mut matched_edges: HashSet<(usize, usize)> = HashSet::new();
     let reach = lift::reachable(main);
     for &nid in &reach {
         if let Term::Switch { cases, .. } = &main.nodes[nid].term {
@@ -99,7 +98,7 @@ pub fn discover(main: &Lifted, table: &[(u32, usize)]) -> Dispatch {
                 if let Some(&entry) = cases.iter().find(|c| main.nodes[**c].pc == pc) {
                     functions.push(Discovered { selector, entry });
                     entries.insert(entry);
-                    matched.insert((nid, entry));
+                    matched_edges.insert((nid, entry));
                     sel_nodes.push(nid);
                 }
             }
@@ -118,7 +117,7 @@ pub fn discover(main: &Lifted, table: &[(u32, usize)]) -> Dispatch {
                     // Both ways of a test can lead to one place, and then only one of
                     // them is the match.
                     if *t != Some(*f) {
-                        matched.insert((nid, b));
+                        matched_edges.insert((nid, b));
                     }
                     sel_nodes.push(nid);
                 }
@@ -179,7 +178,7 @@ pub fn discover(main: &Lifted, table: &[(u32, usize)]) -> Dispatch {
     that is no match of a selector is the fallback all the same. */
     for &d in &dispatcher {
         for s in &main.nodes[d].succs {
-            let function = entries.contains(s) && matched.contains(&(d, *s));
+            let function = entries.contains(s) && matched_edges.contains(&(d, *s));
             if !dispatcher.contains(s) && !function {
                 exits.push((d, *s));
             }

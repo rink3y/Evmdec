@@ -1,3 +1,4 @@
+use crate::compiler::Kind;
 use crate::decompile::{Contract, Function};
 use crate::function::{FnKind, Mutability};
 use crate::{abi, exact, keccak};
@@ -770,7 +771,7 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
         .iter()
         .any(|sign| text.contains(sign));
     // Code that tests its arithmetic has each untested step marked on its own.
-    let tested = c.compiler.kind == crate::compiler::Kind::Solc && c.compiler.checked_arithmetic;
+    let tested = c.compiler.kind == Kind::Solc && c.compiler.checked_arithmetic;
     if version(c).is_some() || tested || !wraps {
         return format!("{text}\n");
     }
@@ -3068,11 +3069,13 @@ fn wrapping_calls(line: &str) -> String {
         out.push_str(&wrapping(&inner[..end]));
         rest = &inner[end + 1..];
     }
-    out + rest
+    out.push_str(rest);
+    out
 }
 
-// The place of the last of these signs that stands outside every bracket and text.
-fn last_sign<'a>(text: &str, signs: &[&'a str]) -> Option<(usize, &'a str)> {
+type Helper<'a> = (&'a str, &'a str);
+
+fn last_top_level_sign<'a>(text: &str, helpers: &[Helper<'a>]) -> Option<(usize, Helper<'a>)> {
     let (mut depth, mut quoted, mut found) = (0usize, false, None);
     for (i, ch) in text.char_indices() {
         match ch {
@@ -3082,37 +3085,40 @@ fn last_sign<'a>(text: &str, signs: &[&'a str]) -> Option<(usize, &'a str)> {
             _ => {}
         }
         if depth == 0 && !quoted {
-            let here = signs.iter().find(|sign| text[i..].starts_with(**sign));
-            found = here.map(|sign| (i, *sign)).or(found);
+            let here = helpers.iter().find(|(sign, _)| text[i..].starts_with(sign));
+            found = here.map(|helper| (i, *helper)).or(found);
         }
     }
     found
 }
 
 fn wrapping(text: &str) -> String {
+    const POWER: Helper = (" ** ", "_wrapping_exp");
     let text = text.trim();
     let whole = |open: &str| {
         let inner = text.strip_prefix(open)?;
         (close_of(inner) == Some(inner.len().checked_sub(1)?)).then(|| &inner[..inner.len() - 1])
     };
-    let steps: [(&[&str], [&str; 3]); 2] = [
-        (&[" + ", " - "], ["_wrapping_add", "_wrapping_sub", ""]),
-        (&[" * ", " / ", " % "], ["_wrapping_mul", "_div", "_mod"]),
+    let steps: [&[Helper]; 2] = [
+        &[(" + ", "_wrapping_add"), (" - ", "_wrapping_sub")],
+        &[(" * ", "_wrapping_mul"), (" / ", "_div"), (" % ", "_mod")],
     ];
-    for (signs, names) in steps {
-        if let Some((at, sign)) = last_sign(text, signs) {
-            let name = names[signs.iter().position(|s| *s == sign).unwrap_or(0)];
+    for helpers in steps {
+        if let Some((at, (sign, name))) = last_top_level_sign(text, helpers) {
             let (left, right) = (&text[..at], &text[at + sign.len()..]);
             return format!("{name}({}, {})", wrapping(left), wrapping(right));
         }
     }
-    // A power of a power is worked out from the right.
-    if let Some(at) = text
-        .find(" ** ")
-        .filter(|at| last_sign(&text[..at + 4], &[" ** "]).is_some())
-    {
-        let (base, exponent) = (&text[..at], &text[at + 4..]);
-        return format!("_wrapping_exp({}, {})", wrapping(base), wrapping(exponent));
+    // A power of a power is worked out from the right, so the first sign splits it.
+    let outside = |at: &usize| {
+        let upto = &text[..at + POWER.0.len()];
+        last_top_level_sign(upto, &[POWER]).is_some_and(|(found, _)| found == *at)
+    };
+    let mut powers = text.match_indices(POWER.0).map(|(at, _)| at);
+    if let Some(at) = powers.find(outside) {
+        let (base, exponent) = (&text[..at], &text[at + POWER.0.len()..]);
+        let (base, exponent) = (wrapping(base), wrapping(exponent));
+        return format!("{}({base}, {exponent})", POWER.1);
     }
     if let Some(inner) = whole("unchecked(").or_else(|| whole("(")) {
         return wrapping(inner);
@@ -5600,6 +5606,18 @@ mod tests {
         assert_eq!(uncast("address(account)"), "account");
         assert_eq!(uncast("uint8(a) + uint8(b)"), "uint8(a) + uint8(b)");
         assert_eq!(uncast("balanceOf(account)"), "balanceOf(account)");
+    }
+
+    #[test]
+    fn a_power_of_a_power_is_wrapped_at_every_level() {
+        let nested = "_wrapping_exp(_wrapping_exp(a, b), c)";
+        assert_eq!(wrapping("(a ** b) ** c"), nested);
+        assert_eq!(
+            wrapping("a ** b ** c"),
+            "_wrapping_exp(a, _wrapping_exp(b, c))"
+        );
+        let line = "if (unchecked(unchecked(a ** b) ** c) > 0 && x) {";
+        assert_eq!(wrapping_calls(line), format!("if ({nested} > 0 && x) {{"));
     }
 
     #[test]

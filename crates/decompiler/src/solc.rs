@@ -106,6 +106,25 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/* Several runs can want the same file at once, and one that finds it there uses it. So a
+file is written under a name of its own and moved into place whole: found half written it
+would not parse, and a compiler still open for writing cannot be run. */
+fn put(path: &Path, bytes: &[u8], runs: bool) -> Result<(), String> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.part", std::process::id()));
+    let part = path.with_file_name(name);
+    std::fs::write(&part, bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    if runs {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&part, mode).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    let _ = runs;
+    std::fs::rename(&part, path).map_err(|e| e.to_string())
+}
+
 struct Releases {
     platform: &'static str,
     paths: BTreeMap<Version, String>,
@@ -119,7 +138,7 @@ fn releases() -> Result<Releases, String> {
     if !listed.exists() {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let bytes = fetch(&format!("{RELEASES}/{platform}/list.json"))?;
-        std::fs::write(&listed, bytes).map_err(|e| e.to_string())?;
+        put(&listed, &bytes, false)?;
     }
     let text = std::fs::read_to_string(&listed).map_err(|e| e.to_string())?;
     let list: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
@@ -162,13 +181,7 @@ fn compiler(pragmas: &[String]) -> Result<(PathBuf, String), String> {
         if known.hashes.get(path) != Some(&hash) {
             return Err(format!("{path} is not the file the compiler list names"));
         }
-        std::fs::write(&local, bytes).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::Permissions::from_mode(0o755);
-            std::fs::set_permissions(&local, mode).map_err(|e| e.to_string())?;
-        }
+        put(&local, &bytes, true)?;
     }
     Ok((local, format!("{}.{}.{}", version.0, version.1, version.2)))
 }

@@ -654,6 +654,17 @@ impl Checker<'_> {
         let comparison = COMPARISONS.contains(&op);
         let shift = SHIFTS.contains(&op);
         let logical = op == "&&" || op == "||";
+        // Up to 0.8.25 a compiler refuses to divide by a zero it can read, whatever
+        // is divided. Later ones leave the failure to the code.
+        let by_nothing = matches!(right, Ty::Number(number) if number.size.is_zero());
+        let divided = matches!(left, Ty::Uint(_) | Ty::Int(_));
+        if by_nothing && divided && !self.since((0, 8, 26)) {
+            match op {
+                "/" => return self.refuse(span, "Division by zero."),
+                "%" => return self.refuse(span, "Modulo zero."),
+                _ => {}
+            }
+        }
         let found = match (left, right) {
             (Ty::Number(a), Ty::Number(b)) if !logical => return self.folded(op, *a, *b, span),
             (Ty::Number(a), Ty::Uint(_) | Ty::Int(_)) if shift || op == "**" => {
@@ -2425,6 +2436,21 @@ mod tests {
         );
         refused("total = 1 / 0;", "Division by zero.");
         taken("total = a / 0;");
+    }
+
+    #[test]
+    fn an_older_compiler_refuses_to_divide_anything_by_a_written_zero() {
+        let said = |body: &str| {
+            let head = HEAD.replace("0.8.26", "0.8.25");
+            let source = format!("{head}    function f(uint256 a) external {{ {body} }}\n}}\n");
+            faults(&source)
+                .into_iter()
+                .map(|f| f.message)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(said("total = a / 0;"), ["Division by zero."]);
+        assert_eq!(said("total = a % 0;"), ["Modulo zero."]);
+        assert_eq!(said("total = a / 1;"), Vec::<String>::new());
     }
 
     #[test]

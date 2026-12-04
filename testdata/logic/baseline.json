@@ -1,0 +1,360 @@
+{
+ "agree": {
+  "bare": {
+   "Abi": {
+    "both": 169,
+    "here": 1,
+    "neither": 596
+   },
+   "Arith256": {
+    "neither": 536
+   },
+   "ArithLegacy": {
+    "neither": 72
+   },
+   "ArithUnchecked": {
+    "both": 16,
+    "neither": 173
+   },
+   "Bits": {
+    "both": 24,
+    "neither": 476
+   },
+   "Calls": {
+    "both": 180,
+    "neither": 539
+   },
+   "Dyn": {
+    "both": 198,
+    "neither": 300
+   },
+   "ErrArgs": {
+    "both": 7,
+    "neither": 133
+   },
+   "Errors08": {
+    "both": 121,
+    "neither": 296
+   },
+   "Fixed": {
+    "both": 22,
+    "neither": 281
+   },
+   "Flow": {
+    "both": 43,
+    "neither": 355
+   },
+   "Guard": {
+    "both": 22,
+    "neither": 576
+   },
+   "Mods": {
+    "neither": 183
+   },
+   "Narrow": {
+    "both": 10,
+    "neither": 865
+   },
+   "Old04": {
+    "both": 5,
+    "neither": 45
+   },
+   "Old05": {
+    "both": 4,
+    "neither": 30
+   },
+   "Store": {
+    "both": 230,
+    "neither": 665
+   },
+   "Structs": {
+    "both": 44,
+    "neither": 243
+   },
+   "Try": {
+    "both": 102,
+    "neither": 174
+   },
+   "Unchecked08": {
+    "both": 8,
+    "neither": 494
+   },
+   "Vault": {
+    "both": 13,
+    "neither": 7
+   }
+  },
+  "named": {
+   "Abi": {
+    "both": 169,
+    "here": 1,
+    "neither": 552
+   },
+   "Arith256": {
+    "neither": 514
+   },
+   "ArithLegacy": {
+    "neither": 45
+   },
+   "ArithUnchecked": {
+    "both": 16,
+    "neither": 133
+   },
+   "Bits": {
+    "both": 24,
+    "neither": 432
+   },
+   "Calls": {
+    "both": 180,
+    "neither": 472
+   },
+   "Dyn": {
+    "both": 198,
+    "neither": 283
+   },
+   "ErrArgs": {
+    "both": 7,
+    "neither": 112
+   },
+   "Errors08": {
+    "both": 121,
+    "neither": 270
+   },
+   "Fixed": {
+    "both": 22,
+    "neither": 259
+   },
+   "Flow": {
+    "both": 43,
+    "neither": 333
+   },
+   "Guard": {
+    "both": 22,
+    "neither": 470
+   },
+   "Mods": {
+    "neither": 128
+   },
+   "Narrow": {
+    "both": 25,
+    "neither": 759
+   },
+   "Old04": {
+    "both": 5,
+    "neither": 37
+   },
+   "Old05": {
+    "both": 4,
+    "neither": 22
+   },
+   "Store": {
+    "both": 230,
+    "neither": 617
+   },
+   "Structs": {
+    "both": 44,
+    "neither": 232
+   },
+   "Try": {
+    "both": 108,
+    "neither": 140
+   },
+   "Unchecked08": {
+    "both": 8,
+    "neither": 448
+   },
+   "Vault": {
+    "both": 13,
+    "neither": 4
+   }
+  }
+ },
+ "run": {
+  "bare": {
+   "Abi": {
+    "code": 193,
+    "equal": 214
+   },
+   "Arith256": {
+    "equal": 484
+   },
+   "ArithLegacy": {
+    "equal": 60
+   },
+   "ArithUnchecked": {
+    "code": 16,
+    "equal": 136
+   },
+   "Bits": {
+    "code": 24,
+    "equal": 460
+   },
+   "Calls": {
+    "code": 104,
+    "equal": 255,
+    "unproven": 15
+   },
+   "Dyn": {
+    "code": 163,
+    "equal": 125,
+    "unproven": 9
+   },
+   "ErrArgs": {
+    "code": 7,
+    "equal": 75,
+    "unproven": 2
+   },
+   "Errors08": {
+    "code": 56,
+    "equal": 166,
+    "unproven": 2
+   },
+   "Fixed": {
+    "code": 22,
+    "equal": 130,
+    "unproven": 2
+   },
+   "Flow": {
+    "code": 36,
+    "equal": 305
+   },
+   "Guard": {
+    "code": 22,
+    "equal": 500,
+    "unproven": 6
+   },
+   "Mods": {
+    "equal": 154
+   },
+   "Narrow": {
+    "code": 34,
+    "equal": 758
+   },
+   "Old04": {
+    "code": 4,
+    "equal": 26,
+    "unproven": 1
+   },
+   "Old05": {
+    "code": 2,
+    "equal": 23,
+    "unproven": 1
+   },
+   "Store": {
+    "code": 212,
+    "equal": 462,
+    "unproven": 8
+   },
+   "Structs": {
+    "code": 88,
+    "equal": 143
+   },
+   "Try": {
+    "code": 40,
+    "equal": 42,
+    "unproven": 6
+   },
+   "Unchecked08": {
+    "code": 20,
+    "equal": 420
+   },
+   "Vault": {
+    "code": 10,
+    "equal": 7
+   }
+  },
+  "named": {
+   "Abi": {
+    "code": 182,
+    "equal": 225
+   },
+   "Arith256": {
+    "equal": 484
+   },
+   "ArithLegacy": {
+    "equal": 60
+   },
+   "ArithUnchecked": {
+    "code": 16,
+    "equal": 136
+   },
+   "Bits": {
+    "code": 24,
+    "equal": 460
+   },
+   "Calls": {
+    "code": 87,
+    "equal": 267,
+    "unproven": 20
+   },
+   "Dyn": {
+    "code": 163,
+    "equal": 125,
+    "unproven": 9
+   },
+   "ErrArgs": {
+    "code": 7,
+    "equal": 75,
+    "unproven": 2
+   },
+   "Errors08": {
+    "code": 56,
+    "equal": 166,
+    "unproven": 2
+   },
+   "Fixed": {
+    "code": 16,
+    "equal": 136,
+    "unproven": 2
+   },
+   "Flow": {
+    "code": 36,
+    "equal": 305
+   },
+   "Guard": {
+    "code": 22,
+    "equal": 500,
+    "unproven": 6
+   },
+   "Mods": {
+    "equal": 154
+   },
+   "Narrow": {
+    "code": 49,
+    "equal": 743
+   },
+   "Old04": {
+    "code": 2,
+    "equal": 28,
+    "unproven": 1
+   },
+   "Old05": {
+    "code": 1,
+    "equal": 24,
+    "unproven": 1
+   },
+   "Store": {
+    "code": 212,
+    "equal": 462,
+    "unproven": 8
+   },
+   "Structs": {
+    "code": 88,
+    "equal": 143
+   },
+   "Try": {
+    "code": 49,
+    "equal": 33,
+    "unproven": 6
+   },
+   "Unchecked08": {
+    "code": 20,
+    "equal": 420
+   },
+   "Vault": {
+    "code": 14,
+    "equal": 3
+   }
+  }
+ }
+}

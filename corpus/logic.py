@@ -54,9 +54,30 @@ def newest(asked):
     return max((v for v in releases() if fits(v, asked)), key=ver)
 
 def sources():
-    return sorted(f[:-4] for f in os.listdir(DIR) if f.endswith(".sol"))
+    return sorted(os.path.splitext(f)[0] for f in os.listdir(DIR) if f.endswith((".sol", ".vy")))
+
+def in_vyper(name):
+    return os.path.exists(os.path.join(DIR, name + ".vy"))
+
+# A Vyper fixture is built by the one compiler its pragma names. What that compiler said
+# of it is kept beside the code, so that a run needs no Vyper.
+def vyper_version(name):
+    return re.search(r"^# pragma version (\S+)", open(os.path.join(DIR, name + ".vy")).read(), re.M).group(1)
+
+def vyper_built(name):
+    path = os.path.join(DIR, name + ".vy")
+    run = subprocess.run(["vyper", "-f", "combined_json", path], capture_output=True, text=True)
+    if run.returncode != 0:
+        sys.exit(f"{name} with vyper:\n{run.stderr}\nVyper is installed with: pip install vyper=={vyper_version(name)}")
+    made = json.loads(run.stdout)
+    made = next(v for k, v in made.items() if k != "version")
+    hashes = {sig: sel[2:].rjust(8, "0") for sig, sel in made["method_identifiers"].items()}
+    return {"bin-runtime": made["bytecode_runtime"][2:], "hashes": hashes, "abi": made["abi"]}
 
 def builds(name):
+    if in_vyper(name):
+        yield "vyper" + vyper_version(name), ""
+        return
     asked = pragma(open(os.path.join(DIR, name + ".sol")).read())
     for v in COMPILERS:
         if not fits(v, asked): continue
@@ -65,6 +86,8 @@ def builds(name):
         if v in IR: yield v, "ir"
 
 def compiled(name, version, kind):
+    if in_vyper(name):
+        return json.load(open(os.path.join(DIR, f"{name}.{version}.json")))
     flags = [] if kind == "noopt" else ["--optimize", "--optimize-runs", "200"]
     flags += ["--via-ir"] if kind == "ir" else []
     path = os.path.join(DIR, name + ".sol")
@@ -102,8 +125,10 @@ def build():
     functions, events, errors = set(), set(), set()
     for name in sources():
         for version, kind in builds(name):
-            c = compiled(name, version, kind)
             tag = ".".join(x for x in [name, version, kind] if x)
+            if in_vyper(name):
+                json.dump(vyper_built(name), open(os.path.join(DIR, tag + ".json"), "w"), indent=1, sort_keys=True)
+            c = compiled(name, version, kind)
             open(os.path.join(DIR, tag + ".hex"), "w").write(c["bin-runtime"] + "\n")
             functions.update(c["hashes"])
             events.update(abi_names(c["abi"], "event"))
@@ -198,7 +223,7 @@ def stubbed(text, version):
 
 # The functions the program left as their code, each with why: the first line of the
 # comment it wrote above the text the function would have had.
-NOTE = "    // Kept as the code it was. A compiler would refuse this text: "
+NOTE = "    // Kept as the code it was. "
 def kept_as_code(text):
     lines, found = text.split("\n"), {}
     for i, line in enumerate(lines):
@@ -279,26 +304,6 @@ def declared_types(text, wanted, real):
             off[sig] = {"params": params, "returns": back, "real_returns": want_back}
     return off
 
-# A contract built before 0.8 takes a call with bits set above a narrow argument and cuts
-# them off, where a file built now refuses the call. The old decoder is asked for, so that
-# difference does not stand in front of the others. A function under its selector's name
-# takes its own name where the types allow, as check is only loose with those.
-def as_the_old_decoder(stub, wanted, target, structs):
-    lines = stub.split("\n")
-    for f in functions_of(lines):
-        unnamed = re.fullmatch(r"func_([0-9a-f]{8})", f["name"])
-        if not unnamed or unnamed.group(1) not in wanted: continue
-        sig = wanted[unnamed.group(1)]
-        own = sig.split("(")[0]
-        if header_types(lines[f["from"]])[0] != sig[sig.index("(") + 1:-1]: continue
-        if re.search(rf"\b{re.escape(own)}\b", stub): continue
-        renamed = re.sub(rf"\b{f['name']}\b", own, stub)
-        if not errors_of(renamed, target): stub = renamed
-    if not structs:
-        coded = re.sub(r"^(pragma solidity [^;]+;)$", r"\1\npragma abicoder v1;", stub, count=1, flags=re.M)
-        if not errors_of(coded, target): stub = coded
-    return stub
-
 def triage(job):
     name, version, kind, named = job
     tag = ".".join(x for x in [name, version, kind] if x)
@@ -321,17 +326,14 @@ def triage(job):
         result["refused"] = refused
         return result
     wanted = selectors(name)
-    old = ver(version) < (0, 8, 0)
+    old = not in_vyper(name) and ver(version) < (0, 8, 0)
     result["types"] = declared_types(text, wanted, abis(name))
-    if old:
-        stub = as_the_old_decoder(stub, wanted, target, "ABIEncoderV2" in open(os.path.join(DIR, name + ".sol")).read())
     path = os.path.join(OUT, f"{tag}.{mode}.stub.sol")
     open(path, "w").write(stub)
+    # A contract built before 0.8 cuts an argument wider than its type, where a file built
+    # now refuses the call. Such a build is compared on calls a caller would make.
     loose = ["--loose"] if old else []
-    # With an index check takes func_<selector> for the name the index has, which the file
-    # compiled under the selector's own name does not answer to.
-    quiet = dict(os.environ, EVMDEC_SIGS="")
-    run = subprocess.run([BIN, "check", "--json", *loose, code, path], capture_output=True, text=True, env=quiet)
+    run = subprocess.run([BIN, "check", "--json", *loose, code, path], capture_output=True, text=True, env=env)
     start = run.stdout.find("{")
     if start < 0:
         result["failed"] = "check: " + (run.stderr.strip() or run.stdout.strip())[-400:]
@@ -363,6 +365,8 @@ def triage(job):
         elif coded.keys() & {shown, sig.split("(")[0], "func_" + sel}:
             noted = [coded[n] for n in (shown, sig.split("(")[0], "func_" + sel) if n in coded]
             status = {"is": "code", "why": noted[:1]}
+        elif entry.get("unproven"):
+            status = {"is": "unproven", "why": [entry["unproven"]]}
         else:
             status = {"is": "equal", "returned": entry["returned"], "runs": entry["runs"]}
         result["functions"][sig] = status
@@ -468,7 +472,7 @@ def run(args):
             print(f"{r['build']:34} {r['mode']:5} {said[:150]}", flush=True)
     json.dump(results, open(os.path.join(OUT, args.step + ".json"), "w"), indent=1)
 
-MARK = {"equal": ".", "differs": "D", "refused": "R", "helper": "r", "absent": "-", "plain": ".", "code": "c",
+MARK = {"equal": ".", "differs": "D", "refused": "R", "helper": "r", "absent": "-", "plain": ".", "code": "c", "unproven": "u",
         "both": ".", "neither": ".", "solc": "S", "here": "h"}
 
 def short(reason):
@@ -511,9 +515,51 @@ def report(args):
         for (kind, reason), places in sorted(seen.items(), key=lambda kv: -len(kv[1])):
             print(f"\n{len(places):4} {kind}: {reason}\n       e.g. {places[0]}")
 
+BASELINE = os.path.join(DIR, "baseline.json")
+WORSE = {"differs", "refused", "helper", "absent", "unproven", "solc"}
+BETTER = {"equal"}
+
+def tallies(step):
+    found = {}
+    for r in json.load(open(os.path.join(OUT, step + ".json"))):
+        row = found.setdefault(r["mode"], {}).setdefault(r["contract"], {})
+        if r.get("failed"): row["failed"] = row.get("failed", 0) + 1
+        for status in r["functions"].values():
+            row[status["is"]] = row.get(status["is"], 0) + 1
+    return found
+
+# The counts of the last run beside the ones kept in the repository. A contract with
+# more functions that differ, are refused or are unproven, or with fewer that are equal
+# as text, has got worse, and that fails. `--write` keeps the counts of this run.
+def ratchet(args):
+    now = {step: tallies(step) for step in ("run", "agree") if os.path.exists(os.path.join(OUT, step + ".json"))}
+    if args.write:
+        json.dump(now, open(BASELINE, "w"), indent=1, sort_keys=True)
+        print(f"kept in {os.path.relpath(BASELINE, ROOT)}")
+        return
+    kept, worse = json.load(open(BASELINE)), []
+    for step, modes in now.items():
+        for mode, contracts in modes.items():
+            for contract, row in contracts.items():
+                was = kept.get(step, {}).get(mode, {}).get(contract)
+                if was is None: continue
+                for status in sorted(set(row) | set(was)):
+                    a, b = was.get(status, 0), row.get(status, 0)
+                    bad = (status in WORSE or status == "failed") and b > a or status in BETTER and b < a
+                    if bad: worse.append(f"{step} {mode} {contract}: {status} was {a}, is {b}")
+    for step, modes in now.items():
+        for mode, contracts in modes.items():
+            total = {}
+            for row in contracts.values():
+                for status, n in row.items(): total[status] = total.get(status, 0) + n
+            print(f"{step:5} {mode:5} " + "  ".join(f"{k}={v}" for k, v in sorted(total.items())))
+    for line in worse: print("WORSE", line)
+    sys.exit(1 if worse else 0)
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("step", choices=["build", "min", "run", "own", "agree", "report"])
+    p.add_argument("step", choices=["build", "min", "run", "own", "agree", "report", "ratchet"])
+    p.add_argument("--write", action="store_true")
     p.add_argument("--of", default="run")
     p.add_argument("--only", nargs="*")
     p.add_argument("--named", action="store_true")
@@ -524,6 +570,7 @@ def main():
     if args.step == "build": build(); build_min()
     elif args.step == "min": build_min()
     elif args.step == "report": report(args)
+    elif args.step == "ratchet": ratchet(args)
     else: run(args)
 
 if __name__ == "__main__":

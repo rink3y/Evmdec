@@ -202,7 +202,7 @@ verified source.
 | state mutability | 509 / 515 |
 | parameter count | 513 / 515 |
 | return count | 514 / 515 |
-| parameter types, exact Solidity type | 922 / 955 |
+| parameter types, exact Solidity type | 915 / 955 |
 | parameters passed by pointer read as the right kind: byte string, array, struct | 108 / 108 |
 | arrays and structs with the right layout of members and elements | 40 / 43 |
 | arrays and structs with every member and element type exact | 24 / 43 |
@@ -216,7 +216,9 @@ The mutability misses are `view` functions that make external calls on a pre-0.5
 proxy getters that fall through to `delegatecall`. Most type misses are `bytes32` mapping keys,
 which the bytecode handles exactly like a number. A `bytes32` is recovered where the code shows
 it: a hash or signature half passed to `ecrecover`, a block or code hash, a hash-like constant,
-or a comparison with a text literal.
+or a comparison with a text literal. Seven are the address parts of a struct left in the call
+data, which the code holds to their type only where it reads them: a header that named them
+addresses would turn a call away before the code does, so they stay whole words.
 
 A return type is narrower than a word only where the code is seen to cut the value to that
 type on every way out. Most of the 15 misses are values the code hands back as they lie, a
@@ -370,8 +372,8 @@ here. That is the source check, which the tests make on the same file.
 `testdata/logic` holds 21 contracts written for that test, one feature to a function, in
 179 builds: solc 0.4.26 to 0.8.39 with and without the optimizer and through the IR, and
 Vyper 0.4.0. Each build is decompiled with names and without and its file run beside its
-code, 6,050 functions either way. With names 4,949 are plain text that compares equal,
-1,044 are kept as code and 57 are unproven. Without names it is 4,945, 1,053 and 52. None
+code, 6,050 functions either way. With names 5,296 are plain text that compares equal,
+686 are kept as code and 68 are unproven. Without names it is 5,161, 838 and 51. None
 differs. `corpus/gen.py` writes contracts at random and puts them through the same
 comparison: over 1,500 of them, about 49,000 functions, none differs either. Every change
 is held to the counts of the fixtures, kept in `testdata/logic/baseline.json`, and to the
@@ -455,9 +457,41 @@ free memory and taken as the call is made, and only where nothing between the fi
 and the call could make the compiler use that memory. An argument of type `bytes`, `string`
 or array that an older compiler copies into memory before the function's own code runs is
 declared as held in memory, so the compiler makes the copy, and the place the code knows it
-by is the argument's own. The file is checked for all this: a block named on some way that
-does not pass its taking, or data laid out with anything in between, is put back in a
-notation no compiler reads, so the function fails to build and stays exact.
+by is the argument's own. A block the code writes in free memory and never takes, to hash
+it, log it or make a contract from it, is named where it is first written, and one the code
+takes only once it has written it is named there too and taken where the code takes it. Both
+hold only where every line in between leaves free memory alone, a helper of the contract
+included, and where no memory was taken before without a block to name it by. The file is
+checked for all this: a block named on some way that does not pass its taking, or data laid
+out with anything in between, is put back in a notation no compiler reads, so the function
+fails to build and stays exact.
+
+Code a contract copies out of itself is the same in every call, and a file built from the
+text has other code at that place. So the bytes are written out a word at a time: the
+creation code of a contract the code makes is laid in memory that way, the values it is
+made with are put after it, and the contract is made from where it lies. Code that tells one
+failure of a call from another reads the first four bytes of what came back through the
+first word of memory, which a compiler uses for its own work. The copy and the read are one
+call there that nothing can come between.
+
+A compiler that knows where free memory starts folds that start into its sums, and the code
+it writes through the IR names places in memory by number: `160` for the first word of an
+array, `(i << 5) + 160` for an item. No block can be named in such code. A function refused
+for that is written once more with the numbers kept as they are. That says what the code
+says only in a file whose memory holds the same as the code's at every line, and that is
+checked without a compiler: the function is entered from outside with nothing in memory,
+its header copies no argument into memory and makes room for nothing it gives back, and
+every line only takes, writes and reads memory through calls that do just that, with no
+encoding, no call out and no value of its own in memory. A function that fails any of it is
+kept as code.
+
+An argument that is a tuple gets a struct declared for it, `Tuple1`, and the header takes the
+struct from the call data. The body reads the parts where the code reads them. A header
+holds every argument to its type before anything else happens, so a function nobody named
+gets a narrow type for an argument only where it holds the argument to that type itself, or
+through a helper that does nothing but decode. A part of a struct in the call data is tested
+where the code first reads it, after the function may have failed for something else, and
+stays a whole word in the header.
 
 Where the code tests that a new block fits before it takes it, or writes a block before it
 takes it, the file takes the block first and makes the test and the writes after. That is
@@ -544,17 +578,17 @@ compare equal on every function, solc 0.4 to 0.8 and Vyper, and so do the 17 reg
 vulnerable and 5 source fixtures in `testdata`: 74 of 74. Those contracts answer 1,972
 functions between them. With the short list of names the tests use
 (`testdata/signatures.txt`, about 1,300 signatures) and no index installed,
-the files declare 984 of them by name, and 961 of the 984 are plain Solidity: all 11 of
+the files declare 981 of them by name, and 954 of the 981 are plain Solidity: all 11 of
 WETH, 29 of 29 in USDT, 26 of 26 in the Uniswap V2 pair, 24 of 24 in the Uniswap V2
 router, 5 of 5 in the USDC proxy, 48 of 48 in USDC, 45 of 45 in Compound cETH. Another
-787 functions that no signature of that list names are plain Solidity under the name of
-their selector. That is 1,748 of the 1,972 written out and compared equal, and 36 of the
+804 functions that no signature of that list names are plain Solidity under the name of
+their selector. That is 1,758 of the 1,972 written out and compared equal, and 38 of the
 74 files have every function written out. In many of the files the functions written out
 call helpers that are kept as code. The comparison shows that a function's own text is
 right, not the text of such a helper. The rest answer in their exact
 form: some take a struct, some are decoded differently by a current compiler than by the
 original, and some use memory in a way the file does not yet write.
-Over all 74 contracts the comparison reaches 19,801 of 33,748 branch outcomes, 58.7%.
+Over all 74 contracts the comparison reaches 19,798 of 33,748 branch outcomes, 58.7%.
 
 With the full signature index installed (see below) a run declared 1,617 of the 1,972 by
 name and 1,030 of those were plain Solidity. That run was made before calls by name,

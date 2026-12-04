@@ -4477,9 +4477,10 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
             ));
         }
     }
+    let declared = declared_names(&out);
     for (used, helper) in HELPERS {
         if out.contains(used) {
-            out.push_str(helper);
+            out.push_str(&unshadowed(helper, &declared));
         }
     }
     let kept = accessors(&out, &hashed_variables(c)) + &own_code(&out, &c.info.runtime);
@@ -4507,13 +4508,59 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
     // A file made again and again to be read here has its code written in once, at the end.
     match plain.is_some_and(|p| p.drafted) {
         true => out.push_str(CODE_GOES_HERE),
-        false => out.push_str(&own_translation(c, own)),
+        false => out.push_str(&unshadowed(&own_translation(c, own), &declared)),
     }
     out.push_str("        }\n    }\n}\n");
     Draft { text: out, spans }
 }
 
 const CODE_GOES_HERE: &str = "            // the code of the contract\n";
+
+// What a contract declares by name: its variables, functions, events, errors and structs.
+fn declared_names(text: &str) -> BTreeSet<String> {
+    // The text may still be open at its end, and is read as far as it goes.
+    let closed = format!("{text}\n}}\n");
+    let file = syntax::with_room(|| syntax::parse(&closed));
+    let members = file.units.iter().flat_map(|unit| unit.members.iter());
+    let name = |member: &syntax::Member| match member {
+        syntax::Member::Variable(v) => v.name.clone(),
+        syntax::Member::Struct(s) => s.name.clone(),
+        syntax::Member::Event(e) | syntax::Member::Error(e) => e.name.clone(),
+        syntax::Member::Function(f) => f.name.clone(),
+    };
+    members.map(name).collect()
+}
+
+/* A compiler refuses a name declared in assembly that the contract declares too. The
+assembly written here has names of its own choosing, so where a contract happens to
+declare one of them, the name in the assembly is given a tail. The header of a helper
+stands before its assembly and is left as it is. */
+fn unshadowed(code: &str, declared: &BTreeSet<String>) -> String {
+    let (head, body) = code.split_at(code.find("assembly {").unwrap_or(0));
+    let words = syntax::assembly_words(body);
+    let own: BTreeSet<&str> = syntax::assembly_declared(&words).into_iter().collect();
+    if !own.iter().any(|name| declared.contains(*name)) {
+        return code.to_string();
+    }
+    let fresh = |name: &str| {
+        let mut tailed = format!("{name}_");
+        while declared.contains(&tailed) || own.contains(tailed.as_str()) {
+            tailed.push('_');
+        }
+        tailed
+    };
+    let mut out = head.to_string();
+    let mut copied = 0;
+    for (at, word) in words {
+        if own.contains(word) && declared.contains(word) {
+            out.push_str(&body[copied..at]);
+            out.push_str(&fresh(word));
+            copied = at + word.len();
+        }
+    }
+    out.push_str(&body[copied..]);
+    out
+}
 
 fn own_translation(c: &Contract, own: Option<(u64, u64, u64)>) -> String {
     let code = &c.info.runtime;
@@ -5087,7 +5134,7 @@ pub fn draft(c: &Contract, name: &str) -> String {
                 continue;
             }
             let own = version(c).filter(|_| shape.own_version);
-            let code = own_translation(c, own);
+            let code = unshadowed(&own_translation(c, own), &declared_names(&draft.text));
             let whole = draft.text.replacen(CODE_GOES_HERE, &code, 1);
             let noted = with_code_noted(whole, notes.len(), plain.len() + notes.len());
             return with_reading_notes(noted);
@@ -5724,6 +5771,22 @@ mod tests {
         assert!(noted.contains("without the optimizer"), "{noted}");
         assert!(noted.ends_with("\ncontract Contract {\n}\n"), "{noted}");
         assert_eq!(sema::faults(&noted), Vec::new());
+    }
+
+    #[test]
+    fn a_name_of_the_assembly_gives_way_to_one_the_contract_declares() {
+        let helper =
+            "    function _copy(uint256 to) private pure {\n        assembly {\n            \
+                      let last := to\n            mstore(last, 1)\n        }\n    }\n";
+        let contract = "contract C {\n    uint256 public last;\n    function last_() external {}\n";
+        let declared = declared_names(contract);
+        assert!(declared.contains("last") && declared.contains("last_"));
+        let written = unshadowed(helper, &declared);
+        assert!(written.contains("let last__ := to") && written.contains("mstore(last__, 1)"));
+        assert!(written.starts_with("    function _copy(uint256 to) private pure {"));
+        let file = format!("pragma solidity 0.8.26;\n{contract}{written}}}\n");
+        assert_eq!(sema::faults(&file), Vec::new());
+        assert_eq!(unshadowed(helper, &BTreeSet::new()), helper);
     }
 
     #[test]

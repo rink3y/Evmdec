@@ -474,6 +474,35 @@ fn text_end(rest: &str, quote: char) -> usize {
 
 // The words and signs of a block of assembly, each with where it starts.
 #[must_use]
+/* The names an assembly block declares itself: its variables, its functions and what
+those take and give back. A compiler refuses one that the file around the block declares
+too, so both the reader of a file and its writer ask for them. */
+pub fn assembly_declared<'a>(words: &[(usize, &'a str)]) -> Vec<&'a str> {
+    let at = |i: usize| words.get(i).map_or("", |(_, w)| *w);
+    let mut own: Vec<&str> = Vec::new();
+    for i in 0..words.len() {
+        let mut declared = match at(i) {
+            "let" => i + 1,
+            "function" => {
+                own.push(at(i + 1));
+                i + 3
+            }
+            _ => continue,
+        };
+        while !matches!(at(declared), ":=" | "{" | "") && at(declared) != "let" {
+            let plain = at(declared).starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+            if plain && at(declared + 1) != "(" {
+                own.push(at(declared));
+            } else if !matches!(at(declared), "," | ")" | "->") {
+                break;
+            }
+            declared += 1;
+        }
+    }
+    own
+}
+
+#[must_use]
 pub fn assembly_words(text: &str) -> Vec<(usize, &str)> {
     let mut found = Vec::new();
     let mut at = 0;
@@ -514,6 +543,29 @@ struct Parser<'a> {
     // Where the member being read ends, so a fault in it cannot run into the next.
     end: usize,
     faults: Vec<Fault>,
+    // How many statements and values are being read inside one another.
+    nested: usize,
+}
+
+/* A compiler gives up on text nested deeper than this, and says so. This reader follows
+nesting on its stack as a compiler does, so it stops at the same depth, and a function
+refused for it is kept as its code. */
+const DEEPEST: usize = 1200;
+
+/* Nesting that deep takes more stack than a thread is given by default, in this reader
+and in everything that then walks what it read. Such work is done on a stack of its own
+with room for the deepest text the reader takes. */
+const ROOM: usize = 256 << 20;
+
+pub fn with_room<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new().stack_size(ROOM);
+        let worker = worker.spawn_scoped(scope, work);
+        match worker.expect("a thread can be started").join() {
+            Ok(done) => done,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
 }
 
 const ASSIGNMENTS: [&str; 11] = [
@@ -892,6 +944,10 @@ impl Parser<'_> {
     }
 
     fn unary(&mut self) -> Parsed<Expr> {
+        self.inside(Parser::unary_inside)
+    }
+
+    fn unary_inside(&mut self) -> Parsed<Expr> {
         let from = self.here().from;
         let prefix = ["++", "--", "-", "!", "~"];
         let op = prefix.into_iter().find(|op| self.sign(op));
@@ -1047,11 +1103,21 @@ impl Parser<'_> {
 
     fn statement(&mut self) -> Parsed<Stmt> {
         let from = self.here().from;
-        let kind = self.statement_kind()?;
+        let kind = self.inside(Parser::statement_kind)?;
         Ok(Stmt {
             kind,
             span: self.since(from),
         })
+    }
+
+    fn inside<T>(&mut self, read: impl FnOnce(&mut Self) -> Parsed<T>) -> Parsed<T> {
+        if self.nested >= DEEPEST {
+            return self.fault("Maximum recursion depth reached during parsing.");
+        }
+        self.nested += 1;
+        let found = read(self);
+        self.nested -= 1;
+        found
     }
 
     fn statement_kind(&mut self) -> Parsed<StmtKind> {
@@ -1422,6 +1488,7 @@ pub fn parse(source: &str) -> File {
         at: 0,
         end,
         faults: Vec::new(),
+        nested: 0,
     };
     let mut file = File::default();
     while let Some(token) = p.peek().cloned() {

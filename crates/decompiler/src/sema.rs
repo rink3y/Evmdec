@@ -1676,25 +1676,21 @@ impl Checker<'_> {
         };
         let words = syntax::assembly_words(text);
         let at = |i: usize| words.get(i).map_or("", |(_, w)| *w);
-        let mut own: Vec<&str> = Vec::new();
-        for i in 0..words.len() {
-            let mut declared = match at(i) {
-                "let" => i + 1,
-                "function" => {
-                    own.push(at(i + 1));
-                    i + 3
-                }
-                _ => continue,
-            };
-            while !matches!(at(declared), ":=" | "{" | "") && at(declared) != "let" {
-                let plain = at(declared).starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
-                if plain && at(declared + 1) != "(" {
-                    own.push(at(declared));
-                } else if !matches!(at(declared), "," | ")" | "->") {
-                    break;
-                }
-                declared += 1;
-            }
+        let own = syntax::assembly_declared(&words);
+        let outside = |name: &&str| {
+            let symbols = &self.symbols;
+            self.local(name).is_some()
+                || symbols.variables.contains_key(*name)
+                || symbols.functions.contains_key(*name)
+                || symbols.events.contains_key(*name)
+                || symbols.errors.contains_key(*name)
+                || symbols.modifiers.contains_key(*name)
+                || symbols.structs.iter().any(|s| s.name == **name)
+        };
+        if own.iter().any(outside) {
+            let message =
+                "This declaration shadows a declaration outside the inline assembly block.";
+            self.fault(span, message);
         }
         let numeric = |w: &str| w.starts_with(|c: char| c.is_ascii_digit());
         for (i, (offset, word)) in words.iter().enumerate() {
@@ -2288,6 +2284,10 @@ fn version_of(pragmas: &[String]) -> Option<(u32, u32, u32)> {
 
 #[must_use]
 pub fn faults(source: &str) -> Vec<Fault> {
+    syntax::with_room(|| faults_of(source))
+}
+
+fn faults_of(source: &str) -> Vec<Fault> {
     let file = syntax::parse(source);
     let parsed = file.faults.iter().map(|fault| Fault {
         span: fault.span,
@@ -2436,6 +2436,23 @@ mod tests {
         );
         refused("total = 1 / 0;", "Division by zero.");
         taken("total = a / 0;");
+    }
+
+    #[test]
+    fn text_nested_deeper_than_a_compiler_follows_is_refused() {
+        let nested = format!("{}{}", "if (flag) { ".repeat(3000), "}".repeat(3000));
+        refused(&nested, "Maximum recursion depth reached during parsing.");
+        let shallow = format!("{}{}", "if (flag) { ".repeat(40), "}".repeat(40));
+        taken(&shallow);
+    }
+
+    #[test]
+    fn a_name_declared_in_assembly_may_not_be_one_the_file_declares() {
+        let shadows = "This declaration shadows a declaration outside the inline assembly block.";
+        refused("assembly { let total := 1 }", shadows);
+        refused("assembly { function helper() -> y { y := 1 } }", shadows);
+        refused("assembly { let a := 1 }", shadows);
+        taken("assembly { let fresh := 1 }");
     }
 
     #[test]

@@ -1901,7 +1901,50 @@ pub struct CalleeSummary {
     pub store_gens: Vec<u32>,
 }
 
+impl CalleeSummary {
+    fn values(&self) -> Vec<ExprId> {
+        let mut all = self.returns.clone();
+        all.extend(self.mstores.iter().flat_map(|(at, value)| [*at, *value]));
+        all.extend(
+            self.copies
+                .iter()
+                .flat_map(|(to, from, len)| [*to, *from, *len]),
+        );
+        all.extend(&self.maybe_mstores);
+        all.extend(self.hashes.iter().map(|(hash, _, _)| *hash));
+        for (test, data, _) in &self.guards {
+            all.push(*test);
+            all.extend(data.iter().flatten());
+        }
+        if let Some((at, len, data)) = &self.reverts {
+            all.extend([*at, *len]);
+            all.extend(data.iter().flatten());
+        }
+        all
+    }
+}
+
+/* What a helper does, in values its caller can be given. A caller knows storage as it
+was before the call and as it is after. What the helper read between two of its own
+stores is neither, so a helper that hands such a read on is left a call. */
 pub fn summarize(l: &Lifted) -> Option<CalleeSummary> {
+    let stores = l.nodes.iter().flat_map(|nd| nd.stmts.iter());
+    let last = stores.filter_map(|s| match s {
+        Stmt::SStore { gen, .. } => Some(*gen),
+        _ => None,
+    });
+    let last = last.max().unwrap_or(0);
+    let between =
+        |n: &Node| matches!(n, Node::SLoad(_, _, version) if (1..=last).contains(version));
+    let summary = summarized(l)?;
+    let told = summary
+        .values()
+        .into_iter()
+        .all(|e| !expr::contains(e, &between));
+    told.then_some(summary)
+}
+
+fn summarized(l: &Lifted) -> Option<CalleeSummary> {
     let mut n = l.entry;
     let mut seen = HashSet::new();
     let mut sum = CalleeSummary::default();
@@ -1953,9 +1996,11 @@ pub fn summarize(l: &Lifted) -> Option<CalleeSummary> {
             }
         }
         match &nd.term {
+            // A helper that tested something first can have failed there, with other
+            // data than it fails with at its end. Only one that tested nothing is its end.
             Term::Revert { off, len, data } if seen.len() <= 4 => {
                 sum.reverts = Some((*off, *len, data.clone()));
-                return Some(sum);
+                return sum.guards.is_empty().then_some(sum);
             }
             Term::InternalReturn(vals) => {
                 sum.returns = vals.clone();
@@ -2052,23 +2097,29 @@ pub fn summarize(l: &Lifted) -> Option<CalleeSummary> {
                     }
                 };
                 let rev = |x: usize| follow(x).is_some();
-                let payload = |x: usize| -> (Option<Vec<ExprId>>, bool) {
+                /* A failure whose data is not known word by word is not one that says
+                nothing. Stated in the caller as a bare test it would lose what it
+                says, so a helper with such a failure is not folded into its callers. */
+                let payload = |x: usize| -> Option<(Option<Vec<ExprId>>, bool)> {
                     match follow(x).map(|y| &l.nodes[y].term) {
-                        Some(Term::Revert { data, .. }) => (data.clone(), false),
-                        Some(Term::Invalid) => (None, true),
-                        _ => (None, false),
+                        Some(Term::Revert {
+                            data: None, len, ..
+                        }) => (expr::as_const(*len) == Some(U256::ZERO)).then_some((None, false)),
+                        Some(Term::Revert { data, .. }) => Some((data.clone(), false)),
+                        Some(Term::Invalid) => Some((None, true)),
+                        _ => Some((None, false)),
                     }
                 };
                 match t {
                     Some(t) if rev(*t) && !rev(*f) => {
-                        let (d, inv) = payload(*t);
+                        let (d, inv) = payload(*t)?;
                         sum.stores_and_copies_before
                             .push((sum.mstores.len(), sum.copies.len()));
                         sum.guards.push((op1(op::ISZERO, *cond), d, inv));
                         n = *f;
                     }
                     Some(t) if rev(*f) && !rev(*t) => {
-                        let (d, inv) = payload(*f);
+                        let (d, inv) = payload(*f)?;
                         sum.stores_and_copies_before
                             .push((sum.mstores.len(), sum.copies.len()));
                         sum.guards.push((*cond, d, inv));

@@ -21,3 +21,14 @@ jobs:
       - run: python3 corpus/bench.py
       - run: RUNS=8 ./corpus/verify_all.sh
       - run: ./corpus/exact_all.sh
+      # The compilers the next steps build the printed files with, kept between runs.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/evmdec/solc
+          key: solc-${{ hashFiles('corpus/logic.py', 'corpus/gen.py') }}
+      # Every fixture is decompiled and run beside its code, and the counts are held to
+      # the ones kept in testdata/logic/baseline.json: none may get worse.
+      - run: python3 corpus/logic.py run
+      - run: python3 corpus/logic.py ratchet
+      # The contracts written at random that have found a fault before.
+      - run: python3 corpus/gen.py --found

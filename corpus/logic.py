@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, json, os, re, subprocess, sys
+import argparse, json, os, re, subprocess, sys, threading
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -24,13 +24,16 @@ def releases():
         subprocess.run(["curl", "-sSf", "-o", listed, f"{RELEASES}/list.json"], check=True)
     return json.load(open(listed))["releases"]
 
+# Several threads can want one compiler at once, so each fetches under a name of its own
+# and moves the file into place whole.
 def solc(version):
     name = releases()[version]
     path = os.path.join(CACHE, name)
     if not os.path.exists(path):
-        subprocess.run(["curl", "-sSf", "-o", path + ".part", f"{RELEASES}/{name}"], check=True)
-        os.chmod(path + ".part", 0o755)
-        os.rename(path + ".part", path)
+        part = f"{path}.{os.getpid()}.{threading.get_ident()}.part"
+        subprocess.run(["curl", "-sSf", "-o", part, f"{RELEASES}/{name}"], check=True)
+        os.chmod(part, 0o755)
+        os.rename(part, path)
     return path
 
 def pragma(source):
@@ -131,9 +134,11 @@ def functions_of(lines):
         i += 1
     return found
 
+# The code a file keeps as it was is one long block, which the optimizer works on for
+# minutes and then gives up on. Such a file is built without it.
 def errors_of(text, version):
     ask = {"language": "Solidity", "sources": {"contract.sol": {"content": text}},
-           "settings": {"optimizer": {"enabled": True, "runs": 200},
+           "settings": {"optimizer": {"enabled": "function _original() private" not in text, "runs": 200},
                         "outputSelection": {"*": {"*": ["evm.deployedBytecode.object"]}}}}
     run = subprocess.run([solc(version), "--standard-json"], input=json.dumps(ask), capture_output=True, text=True)
     said = json.loads(run.stdout).get("errors", [])
@@ -190,6 +195,18 @@ def stubbed(text, version):
             return None, refused, whole, mended
         text = "\n".join(l for l in lines if l is not None)
     return None, refused, whole, mended
+
+# The functions the program left as their code, each with why: the first line of the
+# comment it wrote above the text the function would have had.
+NOTE = "    // Kept as the code it was. A compiler would refuse this text: "
+def kept_as_code(text):
+    lines, found = text.split("\n"), {}
+    for i, line in enumerate(lines):
+        if not line.startswith(NOTE): continue
+        head = next((l for l in lines[i + 1:i + 6] if re.match(r"    //     (function \w+|fallback|receive)", l)), "")
+        named = re.match(r"    //     (?:function (\w+)|(fallback|receive))", head)
+        if named: found[named.group(1) or named.group(2)] = line[len(NOTE):]
+    return found
 
 def reach(text, refused):
     lines = text.split("\n")
@@ -329,6 +346,7 @@ def triage(job):
         sel = unnamed.group(1) if unnamed else by_name.get(f["name"])
         if sel: declared[sel] = f["name"]
     checked = {f["selector"][2:]: f for f in report["functions"] if "selector" in f}
+    coded = kept_as_code(text)
     for sel, sig in sorted(wanted.items(), key=lambda kv: kv[1]):
         shown = declared.get(sel)
         entry = checked.get(sel)
@@ -342,6 +360,9 @@ def triage(job):
             status = {"is": "absent"}
         elif entry.get("differs"):
             status = {"is": "differs", "why": entry["differs"]}
+        elif coded.keys() & {shown, sig.split("(")[0], "func_" + sel}:
+            noted = [coded[n] for n in (shown, sig.split("(")[0], "func_" + sel) if n in coded]
+            status = {"is": "code", "why": noted[:1]}
         else:
             status = {"is": "equal", "returned": entry["returned"], "runs": entry["runs"]}
         result["functions"][sig] = status
@@ -390,6 +411,44 @@ def own(job):
     result["differs"] = re.findall(r"^(.*) DIFFERS: (.*)$", run.stderr, re.M)
     return result
 
+# What the program finds a compiler would refuse, beside what solc refuses, function by
+# function, in the text every function is first given. A function solc refuses and the
+# program passes is one it would print as text no compiler takes.
+def agree(job):
+    name, version, kind, named = job
+    tag = ".".join(x for x in [name, version, kind] if x)
+    mode = "named" if named else "bare"
+    code = os.path.join(DIR, tag + ".hex")
+    env = dict(os.environ, EVMDEC_SIGS=SIGS)
+    run = subprocess.run([BIN, "decompile", "--plain", code] + ([] if named else ["--no-sigs"]),
+                         capture_output=True, text=True, env=env)
+    result = {"build": tag, "mode": mode, "contract": name, "functions": {}}
+    if run.returncode != 0:
+        result["failed"] = "decompile: " + run.stderr.strip()[-300:]
+        return result
+    text = run.stdout
+    path = os.path.join(OUT, f"{tag}.{mode}.plain.sol")
+    open(path, "w").write(text)
+    _, refused, whole, mended = stubbed(text, newest(pragma(text)))
+    found = json.loads(subprocess.run([BIN, "refused", path], capture_output=True, text=True).stdout)
+    lines, raw = text.split("\n"), text.encode()
+    spans = functions_of(lines)
+    here = {}
+    for fault in found:
+        line = raw[:fault["from"]].count(b"\n")
+        inside = next((f["name"] for f in spans if f["from"] <= line <= f["to"]), "outside every function")
+        here.setdefault(inside, fault["message"])
+    direct = {n for n, why in refused.items() if not all(w.startswith("calls ") for w in why)} | set(mended)
+    by_solc = direct | ({"outside every function"} if whole else set())
+    # What called a function solc refused was emptied with it, so solc said nothing of it.
+    unasked = set(refused) - direct
+    for f in sorted(({f["name"] for f in spans} | set(here) | by_solc) - unasked):
+        a, b = f in by_solc, f in here
+        why = here.get(f) or (refused.get(f) or whole or ["a data location was missing"])[0]
+        status = "both" if a and b else "solc" if a else "here" if b else "neither"
+        result["functions"][f] = {"is": status, "why": [why] if a != b else []}
+    return result
+
 def counts(result):
     tally = {}
     for status in result["functions"].values():
@@ -403,13 +462,14 @@ def run(args):
     for name in {j[0] for j in jobs}: selectors(name)
     results = []
     with ThreadPoolExecutor(args.jobs) as pool:
-        for r in pool.map(triage if args.step == "run" else own, jobs):
+        for r in pool.map({"run": triage, "own": own, "agree": agree}[args.step], jobs):
             results.append(r)
             said = r.get("failed") or " ".join(f"{k}={v}" for k, v in sorted(counts(r).items()))
             print(f"{r['build']:34} {r['mode']:5} {said[:150]}", flush=True)
     json.dump(results, open(os.path.join(OUT, args.step + ".json"), "w"), indent=1)
 
-MARK = {"equal": ".", "differs": "D", "refused": "R", "helper": "r", "absent": "-", "plain": ".", "code": "C"}
+MARK = {"equal": ".", "differs": "D", "refused": "R", "helper": "r", "absent": "-", "plain": ".", "code": "c",
+        "both": ".", "neither": ".", "solc": "S", "here": "h"}
 
 def short(reason):
     reason = re.sub(r"0x[0-9a-f]+", "0x..", reason)
@@ -453,7 +513,7 @@ def report(args):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("step", choices=["build", "min", "run", "own", "report"])
+    p.add_argument("step", choices=["build", "min", "run", "own", "agree", "report"])
     p.add_argument("--of", default="run")
     p.add_argument("--only", nargs="*")
     p.add_argument("--named", action="store_true")

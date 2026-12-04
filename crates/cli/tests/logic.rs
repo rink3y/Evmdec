@@ -128,3 +128,23 @@ fn a_selector_kept_as_a_number_and_a_byte_that_is_no_flag_keep_their_values() {
 fn a_helper_that_stores_twice_hands_back_what_it_worked_out_between() {
     printed_file_does_what_the_code_does("Twice");
 }
+
+#[test]
+fn a_contract_made_from_carried_code_is_the_one_the_code_makes() {
+    printed_file_does_what_the_code_does("Spawn");
+}
+
+#[test]
+fn each_way_a_call_fails_is_told_from_the_others_as_the_code_tells_it() {
+    printed_file_does_what_the_code_does("Caught");
+}
+
+#[test]
+fn memory_named_by_number_holds_what_the_code_put_there() {
+    printed_file_does_what_the_code_does("Laid");
+}
+
+#[test]
+fn a_part_of_a_struct_tested_where_it_is_read_is_not_tested_by_the_header() {
+    printed_file_does_what_the_code_does("Lazy");
+}

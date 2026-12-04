@@ -111,6 +111,7 @@ def build_min():
         name, path = f[:-4], os.path.join(MIN, f)
         text = open(path).read()
         flags = [] if "// build: no optimizer" in text else ["--optimize", "--optimize-runs", "200"]
+        flags += ["--via-ir"] if "// build: through IR" in text else []
         version = newest(pragma(text))
         run = subprocess.run([solc(version), "--combined-json", "bin-runtime", *flags, path],
                              capture_output=True, text=True)

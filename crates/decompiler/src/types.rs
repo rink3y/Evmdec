@@ -485,7 +485,7 @@ impl TypeEnv {
             let masked = self.classes[i].masked.clone();
             for j in sources {
                 let c = &mut self.classes[j];
-                let before = (c.hints, c.weak, c.flags);
+                let before = (c.hints, c.weak, c.flags, c.proved);
                 c.hints = c.hints.join(hints);
                 if !c.storage {
                     c.weak = c.weak.join(weak);
@@ -504,7 +504,7 @@ impl TypeEnv {
                     c.flags.validated |= flags.validated;
                     c.proved = c.proved.join(proved);
                 }
-                if (c.hints, c.weak, c.flags) != before || c.proved != proved && interface {
+                if (c.hints, c.weak, c.flags, c.proved) != before {
                     work.push(j);
                 }
             }
@@ -1784,4 +1784,70 @@ pub(crate) fn signed_bound(c: U256) -> Option<u32> {
         return n.is_multiple_of(8).then_some(n);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lift::LNode;
+
+    // A helper that tests its first argument and calls itself with the second one cut.
+    fn recursive_helper() -> Lifted {
+        let (first, second) = (expr::arg(0), expr::arg(1));
+        let mask = expr::konst(expr::mask_bits(8));
+        let tested = Stmt::Require {
+            cond: expr::op2(op::EQ, first, expr::op2(op::AND, first, mask)),
+            data: None,
+            invalid: false,
+        };
+        let again = Stmt::Internal {
+            seq: 0,
+            callee: 100,
+            args: vec![first, expr::op2(op::AND, second, mask)],
+            results: vec![],
+            gen: None,
+        };
+        let node = LNode {
+            id: 0,
+            block: 0,
+            pc: 100,
+            stmts: vec![tested, again],
+            term: Term::InternalReturn(vec![]),
+            preds: vec![],
+            succs: vec![],
+            entry_stack: vec![],
+            exit_stack: vec![],
+            sgen: 0,
+            mgen: 0,
+        };
+        Lifted {
+            nodes: vec![node],
+            entry: 0,
+            edge_assigns: HashMap::new(),
+            n_args: 2,
+            reprocess_count: 0,
+            ret_slot: Some(2),
+            entry_states: vec![],
+            node_map: HashMap::new(),
+            entry_loads: Default::default(),
+            mem_writes: Default::default(),
+            frame: None,
+        }
+    }
+
+    #[test]
+    fn types_are_worked_out_for_a_helper_that_calls_itself() {
+        let (done, waited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let helper = recursive_helper();
+            let units = [(100, &helper)];
+            solve(&units, MappingLayout::default(), &[], &HashSet::new(), true);
+            let _ = done.send(());
+        });
+        let within = std::time::Duration::from_secs(20);
+        assert!(
+            waited.recv_timeout(within).is_ok(),
+            "the solver did not end"
+        );
+    }
 }

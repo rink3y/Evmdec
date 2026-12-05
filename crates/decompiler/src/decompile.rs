@@ -22,11 +22,13 @@ pub struct Options {
     pub refused: Refused,
 }
 
-// What becomes of a function whose text a compiler would refuse.
+/* What becomes of a function whose text a compiler would refuse. Left as text, every
+function reads as Solidity and the file may not build. Kept as code, the file always
+builds, and such a function is the bytecode translated instruction by instruction. */
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Refused {
-    #[default]
     KeptAsCode,
+    #[default]
     LeftAsText,
 }
 

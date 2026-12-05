@@ -64,9 +64,11 @@ run beside itself, which shows nothing of the text, so each test also says how m
 functions of the named file may be kept that way. A new fault gets a contract there first,
 built with `python3 corpus/logic.py min`, and a test that fails until it is fixed.
 
-`evmdec decompile` asks no compiler. What a compiler would refuse in the file it prints is
+`evmdec decompile` prints text to be read and asks no compiler. `evmdec decompile --exact`
+prints the file that always builds, and asks none either: what a compiler would refuse is
 found by the program itself, in `syntax.rs`, `sema.rs` and `depth.rs`, and a function found
-that way is printed as its exact code. The rules there are solc's, and where the two could
+that way is printed as its exact code. The tests and the tools in `corpus/` use that form,
+since only a file that builds can be run beside the bytecode. The rules there are solc's, and where the two could
 part they are measured: `python3 corpus/stack.py` finds how many locals solc reaches under
 each kind of statement and fails if the program lets through one more.
 

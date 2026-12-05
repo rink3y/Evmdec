@@ -50,10 +50,9 @@ struct Asked {
     no_sigs: bool,
     #[arg(
         long,
-        hide = true,
-        help = "For this project's tests: leave a function a compiler would refuse as the text it was given"
+        help = "Print a file that always builds: a function whose text a compiler would refuse is kept as its code"
     )]
-    plain: bool,
+    exact: bool,
 }
 
 enum Shown {
@@ -270,11 +269,12 @@ fn decompiled(asked: Asked, shown: &Shown) -> Result<()> {
         depth,
         embedded,
         no_sigs,
-        plain,
+        exact,
     } = asked;
-    let refused = match plain {
-        true => Refused::LeftAsText,
-        false => Refused::KeptAsCode,
+    // The forms the tests ask for are built on the file that always builds.
+    let refused = match exact || !matches!(shown, Shown::File) {
+        true => Refused::KeptAsCode,
+        false => Refused::LeftAsText,
     };
     let mut opts = Options {
         embedded,

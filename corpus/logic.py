@@ -337,7 +337,7 @@ def triage(job):
     mode = "named" if named else "bare"
     code = os.path.join(DIR, tag + ".hex")
     env = dict(os.environ, EVMDEC_SIGS=SIGS)
-    run = ran([BIN, "decompile", code] + ([] if named else ["--no-sigs"]), env)
+    run = ran([BIN, "decompile", "--exact", code] + ([] if named else ["--no-sigs"]), env)
     result = {"build": tag, "mode": mode, "contract": name, "functions": {}}
     if run.returncode != 0:
         result["failed"] = "decompile: " + run.stderr.strip()[-300:]
@@ -450,7 +450,7 @@ def agree(job):
     mode = "named" if named else "bare"
     code = os.path.join(DIR, tag + ".hex")
     env = dict(os.environ, EVMDEC_SIGS=SIGS)
-    run = subprocess.run([BIN, "decompile", "--plain", code] + ([] if named else ["--no-sigs"]),
+    run = subprocess.run([BIN, "decompile", code] + ([] if named else ["--no-sigs"]),
                          capture_output=True, text=True, env=env)
     result = {"build": tag, "mode": mode, "contract": name, "functions": {}}
     if run.returncode != 0:

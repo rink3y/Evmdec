@@ -222,10 +222,15 @@ fn run(solc: &Path, input: &Value) -> Result<Value, String> {
         .map_err(|e| format!("the compiler's answer was not read: {e}"))
 }
 
-// The optimizer refuses a source that reads the size of memory, so a refusal is tried
-// again without it.
+/* The optimizer refuses a source that reads the size of memory, so a refusal is tried
+again without it. A source that keeps a contract's code as it was holds one long block,
+which the optimizer works on for minutes before it gives up. That one is built without
+it from the start. */
 pub fn compile(source: &str) -> Result<Vec<Built>, String> {
-    let built = compile_with(source, true).or_else(|_| compile_with(source, false));
+    let built = match source.contains("function _original() private") {
+        true => compile_with(source, false),
+        false => compile_with(source, true).or_else(|_| compile_with(source, false)),
+    };
     built.map_err(|refused| refused.message)
 }
 

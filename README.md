@@ -43,6 +43,7 @@ The decompiler is `crates/decompiler`, the command-line tool `crates/cli` and th
 | `structure`, `emit`, `function`, `sigs`, `sigdb`, `naming` | loops, conditionals and short-circuits; printing; the signature index and the online fallback; names inferred from roles |
 | `compiler` | compiler version and feature fingerprints when the metadata is missing |
 | `interp`, `verify` | reference EVM interpreter and the block oracle |
+| `syntax`, `sema`, `depth` | reads the printed file as a compiler does, with no compiler: what would be refused in it, and which functions would reach too deep into the stack |
 | `check`, `solc` | runs the original bytecode beside a compiled Solidity source and compares what they do; fetches the compiler a pragma asks for |
 | `exact`, `solidity` | bytecode as an assembly block, instruction by instruction; the Solidity file around it |
 | `rpc`, `fetch`, `decompile`, `slots`, `clock` | chain access, proxy and diamond resolution, the walk over call targets, composition, well-known storage slots, the time limit one dependency is given |
@@ -201,11 +202,11 @@ verified source.
 | state mutability | 509 / 515 |
 | parameter count | 513 / 515 |
 | return count | 514 / 515 |
-| parameter types, exact Solidity type | 922 / 955 |
+| parameter types, exact Solidity type | 916 / 955 |
 | parameters passed by pointer read as the right kind: byte string, array, struct | 108 / 108 |
 | arrays and structs with the right layout of members and elements | 40 / 43 |
 | arrays and structs with every member and element type exact | 24 / 43 |
-| return types | 369 / 380 |
+| return types | 365 / 380 |
 | events | 119 / 121 |
 | code blocks covered by some function | 10,810 / 10,810 |
 | unresolved jumps | 0 |
@@ -215,7 +216,14 @@ The mutability misses are `view` functions that make external calls on a pre-0.5
 proxy getters that fall through to `delegatecall`. Most type misses are `bytes32` mapping keys,
 which the bytecode handles exactly like a number. A `bytes32` is recovered where the code shows
 it: a hash or signature half passed to `ecrecover`, a block or code hash, a hash-like constant,
-or a comparison with a text literal.
+or a comparison with a text literal. Six are the address parts of a struct left in the call
+data, which the code holds to their type only where it reads them: a header that named them
+addresses would turn a call away before the code does, so they stay whole words.
+
+A return type is narrower than a word only where the code is seen to cut the value to that
+type on every way out. Most of the 15 misses are values the code hands back as they lie, a
+Vyper getter of an address among them: the file gives `uint256` there, because a narrower
+type would cut a word that the code returns whole.
 
 A parameter passed by pointer is typed by how the code decodes it. A struct is checked for
 a fixed number of bytes after its pointer and read at fixed places after it, an array has
@@ -300,23 +308,30 @@ since two builds of one source differ in both.
 Where a run compared two values, the call is made again with the two made equal, so the edge
 between `<` and `<=` is tried and a function open to one account is run as that account.
 A value another contract answered is made equal the same way, so code that goes on only
-when a balance is high enough is reached. On
+when a balance is high enough is reached. A compared value that lies a short way from an
+argument is taken for that argument with a constant added, and the argument is moved by as
+much. Numbers are also drawn at the limits of their types and at the numbers the bytecode
+itself is written with, with the one on each side of them. One call in four is made after
+one or two other calls to the contract, on storage nobody had written before those, so that
+a function is also run on what the contract's own functions leave behind. On
 the four source fixtures every one of 20 single changes to an operator or a check is caught.
 The WETH contract on mainnet, built with solc 0.4.19, compares equal to its published source
 built with 0.4.26 on all 12 functions with every branch reached.
 
-This is the test the decompiler's own output has to pass. What `evmdec decompile` prints has
-not taken it: it is the Solidity file as it is first written, with no compiler asked. The
-checked form of that file, which the tests build and which is described below, has.
+This is the test the decompiler's own output has to pass. What `evmdec decompile` prints is
+a file a compiler takes, written with no compiler asked and nothing run beside the bytecode.
+The tests build that file and put it through this check, as described below.
 
 A source still running at many times the steps the original took to end is a difference,
 not a run left unsettled. A run of the original longer than 50,000 steps is left out: it is
 a loop over a length the drawn state made up.
 
 It is evidence and not a proof. The last line of the output says how many branch outcomes of
-the original the calls reached, and a function no call got to the end of is marked. With no
-source, `evmdec check original.hex` reports that reach alone: 76 of 76 on WETH, 255 of 268 on
-USDT, 414 of 984 on Compound cETH, whose paths depend on what other contracts answer.
+the original the calls reached. A function is marked `unproven` in place of `equal` where no
+call got the original to return, or where most calls could not be compared: no difference
+found on such calls shows little. With no
+source, `evmdec check original.hex` reports that reach alone: 76 of 76 on WETH, 259 of 268 on
+USDT, 442 of 984 on Compound cETH, whose paths depend on what other contracts answer.
 
 ### Solidity file
 
@@ -325,9 +340,44 @@ licence line, a `pragma` (the contract's own compiler version when it was built 
 0.8, a current one otherwise), the state variables, the events and every function in its
 plain form. A function whose signature is known is declared by name, and any other under the
 name of its selector. Where the pragma is not the contract's own, a comment under it names
-the compiler the contract was built with. No compiler is asked and nothing is run beside the
-bytecode, so this takes no longer than decompiling does. What a compiler would refuse, or
-the check would find different, is still in that text.
+the compiler the contract was built with.
+
+No compiler is asked. The program reads its own text as a compiler does: names, types, casts,
+what a header lets a function touch, and how deep the stack has to be reached. A function a
+compiler would refuse is printed as a call to `_original`, a private function that holds
+the bytecode translated instruction by instruction, and the text the function would have
+had stands above it as a comment with what would be refused in it. So the file builds, and
+each function either reads as plain Solidity or runs as the code it was. A file that keeps
+code says so at its top, and is built without the optimizer, which gives up on a block that
+long. `python3 corpus/logic.py agree` holds that reading against solc: over the 16,308
+function texts of the fixtures the program lets nothing through that solc refuses, and
+refuses two that solc takes, where it counts the stack one place deeper than solc does.
+
+The top of the file also says what in it was worked out and is not in the bytecode: how
+many functions have no known signature and so carry argument types worked out from use
+(each is marked where it stands), that a type given back is the one the code cuts its value
+to and a whole word otherwise, that a variable named `stor_N` has a type worked out from
+use, and how many events are known only by their first topic. What a function does is none
+of these. It is read from the code.
+
+An event with a known signature is declared by its name with the values that are topics
+marked `indexed`. A signature does not say which those are, so they are worked out from
+every place the code logs the event: each topic and each word of the data has to be a value
+of the type it would be given. Where no choice of indexed values fits, the event is logged
+in the anonymous form, which is exact whatever the author declared.
+
+Nothing is run beside the bytecode, so what the plain text of a function does is not tested
+here. That is the source check, which the tests make on the same file.
+
+`testdata/logic` holds 21 contracts written for that test, one feature to a function, in
+179 builds: solc 0.4.26 to 0.8.39 with and without the optimizer and through the IR, and
+Vyper 0.4.0. Each build is decompiled with names and without and its file run beside its
+code, 6,050 functions either way. With names 5,312 are plain text that compares equal,
+684 are kept as code and 54 are unproven. Without names it is 5,147, 854 and 49. None
+differs. `corpus/gen.py` writes contracts at random and puts them through the same
+comparison: of 1,500 seeds 1,361 build, about 49,000 functions, and none differs either. Every change
+is held to the counts of the fixtures, kept in `testdata/logic/baseline.json`, and to the
+random contracts that have found a fault before.
 
 The tests hold the same file to more. `evmdec checked my.hex`, a test command the help does
 not list, compiles the file and puts it through the source check before it prints it, and
@@ -407,9 +457,84 @@ free memory and taken as the call is made, and only where nothing between the fi
 and the call could make the compiler use that memory. An argument of type `bytes`, `string`
 or array that an older compiler copies into memory before the function's own code runs is
 declared as held in memory, so the compiler makes the copy, and the place the code knows it
-by is the argument's own. The file is checked for all this: a block named on some way that
-does not pass its taking, or data laid out with anything in between, is put back in a
-notation no compiler reads, so the function fails to build and stays exact.
+by is the argument's own. A block the code writes in free memory and never takes, to hash
+it, log it or make a contract from it, is named where it is first written, and one the code
+takes only once it has written it is named there too and taken where the code takes it. Both
+hold only where every line in between leaves free memory alone, a helper of the contract
+included, and where no memory was taken before without a block to name it by. The file is
+checked for all this: a block named on some way that does not pass its taking, or data laid
+out with anything in between, is put back in a notation no compiler reads, so the function
+fails to build and stays exact.
+
+Code a contract copies out of itself is the same in every call, and a file built from the
+text has other code at that place. So the bytes are written out a word at a time: the
+creation code of a contract the code makes is laid in memory that way, the values it is
+made with are put after it, and the contract is made from where it lies. Code that tells one
+failure of a call from another reads the first four bytes of what came back through the
+first word of memory, which a compiler uses for its own work. The copy and the read are one
+call there that nothing can come between.
+
+A compiler that knows where free memory starts folds that start into its sums, and the code
+it writes through the IR names places in memory by number: `160` for the first word of an
+array, `(i << 5) + 160` for an item. No block can be named in such code. A function refused
+for that is written once more with the numbers kept as they are. That says what the code
+says only in a file whose memory holds the same as the code's at every line, and that is
+checked without a compiler: the function is entered from outside with nothing in memory,
+its header copies no argument into memory and makes room for nothing it gives back, and
+every line only takes, writes and reads memory through calls that do just that, with no
+encoding, no call out and no value of its own in memory. A function that fails any of it is
+kept as code.
+
+Two things keep a block out of the text even where its lines leave free memory alone. A
+place worked out from the call alone, such as `mstore(calldataload(4), x)`, may be any
+place: in a block the text names elsewhere, or among the words a compiler keeps for itself.
+It is printed as `anywhere(...)`, a name no file declares, so the function stays exact
+unless its second text with the numbers kept stands. And a loop that takes memory moves
+free memory on every round, so a place the code read as its start before the loop can lie
+inside what a later round took. A function with such a loop names no block that was never
+taken and drops none of its writes.
+
+A place the code works out from where free memory started is taken to lie apart from
+every block taken later. That holds while free memory still starts there, and for a block
+the code took on every way to the line. Where neither holds, a block taken since may lie
+on the place: the code reads the start, takes a block on one side of a branch only, and
+then writes or reads at the old start. A function that reaches such a place is kept as
+code.
+
+A header holds a call to the length of its arguments and each argument to its type, and
+takes no ether unless it says so, all before the body runs. The text leaves those tests
+out as the compiler's own only where the code makes them the same way: the length among
+its first tests and for the same length, each narrow argument held to its type by the
+code itself or by a helper that does nothing but decode, or held under a number its type
+can hold among the first tests, as an enum is, and the value tested on every
+way through that ends other than by failing with nothing said. A function that does not
+is kept as code, or is `payable` with its own test left in. Code from before 0.8 and
+Vyper do these their own way and are compared on the calls a caller would make.
+
+An event the code logs in two layouts under one first topic, as a contract that is both
+kinds of token logs `Transfer`, cannot be declared twice: the two differ only in which
+values are indexed, which is one event to a compiler. It is declared once, and the
+functions that log it are kept as code.
+
+An argument that is a tuple gets a struct declared for it, `Tuple1`, and the header takes the
+struct from the call data. The body reads the parts where the code reads them. A header
+holds every argument to its type before anything else happens, so a function nobody named
+gets a narrow type for an argument only where it holds the argument to that type itself, or
+through a helper that does nothing but decode. A part of a struct in the call data is tested
+where the code first reads it, after the function may have failed for something else, and
+stays a whole word in the header.
+
+A struct of fixed parts lies in the head of the call part by part, and is one argument all
+the same: taken apart into arguments of their own, the parts would give the header another
+selector. What follows the struct lies that many words further on. A test the code makes
+on a part stays a line of the text, since no header makes it. A header's own test is left
+out only for a word the header gives the type the test holds it to.
+
+A function nobody named goes by a name made from its selector, and built under that name
+it answers another selector. A read of one word of the call data that may reach the first
+four bytes is given the four the code saw: the file knows, for each such function, the
+selector its header answers and the one its code did. A function that reads its selector
+by name, copies the call data or takes it whole is kept as code.
 
 Where the code tests that a new block fits before it takes it, or writes a block before it
 takes it, the file takes the block first and makes the test and the writes after. That is
@@ -496,18 +621,18 @@ compare equal on every function, solc 0.4 to 0.8 and Vyper, and so do the 17 reg
 vulnerable and 5 source fixtures in `testdata`: 74 of 74. Those contracts answer 1,972
 functions between them. With the short list of names the tests use
 (`testdata/signatures.txt`, about 1,300 signatures) and no index installed,
-the files declare 975 of them by name, and 939 of the 975 are plain Solidity: all 11 of
-WETH, 29 of 29 in USDT, 25 of 25 in the Uniswap V2 pair, 21 of 21 in the Uniswap V2
-router, 5 of 5 in the USDC proxy, 43 of 43 in USDC, 45 of 45 in Compound cETH. Another
-768 functions that no signature of that list names are plain Solidity under the name of
-their selector. That is 1,707 of the 1,972 written out and compared equal. The seven Vyper
-contracts among them have 365 of their 375 functions written out that way, and 27 of the
-74 files have every function written out. In 47 of the files the functions written out
-call helpers that are kept as code, 233 helpers in all. The comparison shows that a
-function's own text is right, not the text of such a helper. The rest answer in their exact
+the files declare 981 of them by name, and 953 of the 981 are plain Solidity: all 11 of
+WETH, 29 of 29 in USDT, 26 of 26 in the Uniswap V2 pair, 24 of 24 in the Uniswap V2
+router, 5 of 5 in the USDC proxy, 48 of 48 in USDC, 45 of 45 in Compound cETH. Another
+804 functions that no signature of that list names are plain Solidity under the name of
+their selector. That is 1,757 of the 1,972 written out and compared equal, and 38 of the
+74 files have every function written out. In many of the files the functions written out
+call helpers that are kept as code. The comparison shows that a function's own text is
+right, not the text of such a helper. The rest answer in their exact
 form: some take a struct, some are decoded differently by a current compiler than by the
 original, and some use memory in a way the file does not yet write.
-Over all 74 contracts the comparison reaches 19,868 of 33,748 branch outcomes, 58.9%.
+Over all 74 contracts the comparison reaches 19,477 of 33,748 branch outcomes, 57.7%, and
+589 of the 2,046 results are unproven: equal on every call made, with no call that returned.
 
 With the full signature index installed (see below) a run declared 1,617 of the 1,972 by
 name and 1,030 of those were plain Solidity. That run was made before calls by name,
@@ -771,7 +896,11 @@ comments. `.claude/agents/rust-style-reviewer.md` reviews a change against the g
 
 - Memory accesses through different symbolic bases are assumed not to alias. This holds for
   compiler output; a hand-written contract that relies on aliasing decompiles imprecisely, and
-  the oracle reports such states as inconclusive rather than hiding them.
+  the oracle reports such states as inconclusive rather than hiding them. The printed file
+  keeps as code a function that goes back to an old start of free memory, and takes the
+  code to move that start only upwards.
+- A function nobody named is written under a name made from its selector. It is kept as
+  code where it reads its selector by name, copies the call data or takes it whole.
 - Internal functions the code does not characterise keep the name `func_<pc>`, and parameters
   nothing narrows are `uint256`. Names inferred from roles describe what the code does, not
   what the author called it.

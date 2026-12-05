@@ -1,16 +1,60 @@
-use evmdec::decompile::{decompile, Options};
+use evmdec::decompile::{decompile, Options, Refused};
+
+// These tests read the text each function is given, also where a compiler would refuse it.
+fn as_text() -> Options {
+    Options {
+        refused: Refused::LeftAsText,
+        ..Options::default()
+    }
+}
 
 fn text(code_hex: &str) -> String {
     let code = evmdec::hex::decode(code_hex).expect("valid hex");
-    decompile(&code, &Options::default()).source
+    decompile(&code, &as_text()).source
 }
 
 /* The file leaves out a write to memory that none of its lines reads. What the printer made
 of each function still has it. */
 fn bodies(code_hex: &str) -> String {
     let code = evmdec::hex::decode(code_hex).expect("valid hex");
-    let made = decompile(&code, &Options::default());
+    let made = decompile(&code, &as_text());
     made.functions.iter().map(|f| f.code.as_str()).collect()
+}
+
+/* The code reads where free memory starts, takes memory after, and then goes back to
+the old start. In a loop its write there lands in the block an earlier round took. Past
+a branch that takes a block on one side only, a write there lands in the block taken
+next, and a read there finds what was written to that block. The lifter takes the old
+start and the new block to be apart, so none of the three is given a text. */
+#[test]
+fn a_function_that_reaches_an_old_start_of_free_memory_is_kept_as_code() {
+    let looped = "608060405260043610601a575f3560e01c631122334414601e575b5f5ffd5b6040515f60605f5b6003831015604e57828452604084206040518060400160405290815291510191600101916026565b604051526020604051f3";
+    let branched = "60806040526004361061001d5760003560e01c631122334414610023575b60006000fd5b6024361061001d5760405160043515610040576040516040016040525b6040518060200160405260018152600782525160005260206000f3fea2646970667358221220000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f64736f6c634300081a0033";
+    let read_back = "60806040526004361061001d5760003560e01c631122334414610023575b60006000fd5b6024361061001d576040516005815260043515610044576040516040016040525b60405180602001604052600990525160005260206000f3fea2646970667358221220000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f64736f6c634300081a0033";
+    for code in [looped, branched, read_back] {
+        let code = evmdec::hex::decode(code).expect("valid hex");
+        let out = decompile(&code, &Options::default()).source;
+        let why = "Kept as the code it was. It reaches memory through a place where free \
+                   memory started once";
+        assert!(out.contains(why), "{out}");
+    }
+}
+
+/* A function no name is known for answers another selector once it is built. The first
+reads the call data at a place it takes from storage, which is the start of the call
+until the second has set it, so the read is given the selector the code saw. */
+#[test]
+fn a_read_of_the_call_that_may_reach_the_selector_finds_the_one_the_code_saw() {
+    let code = evmdec::hex::decode(
+        "6080604052600436106100295760003560e01c8063112233441461002f5780635566778814610038575b60006000fd5b60005435600155005b602436106100295760043560005500fea2646970667358221220000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f64736f6c634300081a0033",
+    )
+    .expect("valid hex");
+    let out = decompile(&code, &Options::default()).source;
+    assert!(out.contains("stor_1 = _calldata(stor_0);"), "{out}");
+    assert!(
+        out.contains("if (msg.sig == 0x31113f2b) return 0x11223344;"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -23,7 +67,7 @@ fn a_store_that_a_later_hash_reads_stays_in_the_output() {
     let store = out
         .find("mem[0x0] = 7;")
         .expect("the hashed store is printed");
-    let hash = out.find("keccak256(").expect("the hash is printed");
+    let hash = out.find("_keccak(").expect("the hash is printed");
     assert!(store < hash, "{out}");
 }
 
@@ -88,7 +132,7 @@ fn a_read_is_not_equal_to_itself_across_a_store_that_may_overlap() {
         "{out}"
     );
     assert!(
-        out.contains("return _memory(_calldata(4)) == prev_mem;"),
+        out.contains("return _memory(anywhere(_calldata(4))) == prev_mem;"),
         "{out}"
     );
 }
@@ -120,7 +164,7 @@ fn a_loop_that_needs_many_rounds_does_not_keep_what_early_rounds_believed() {
         0x57,
     ]);
     code.extend([0x50, 0x60, 0x20, 0x61, 0x03, 0xc0, 0xf3]);
-    let out = decompile(&code, &Options::default()).source;
+    let out = decompile(&code, &as_text()).source;
     assert!(!out.contains("return msg.sender;"), "{out}");
 }
 
@@ -288,7 +332,7 @@ fn what_a_call_returns_is_a_write_for_a_later_read_of_the_same_memory() {
     let by_pointer = text("60206080600060006000335af1506000355160005500");
     assert!(!by_pointer.contains("_copy_returned("), "{by_pointer}");
     assert!(
-        by_pointer.contains("stor_0 = _memory(_calldata(0));"),
+        by_pointer.contains("stor_0 = _memory(anywhere(_calldata(0)));"),
         "{by_pointer}"
     );
 }
@@ -560,12 +604,12 @@ fn a_variable_stored_in_a_loop_is_advanced_under_its_own_name() {
 fn a_hash_of_memory_written_again_before_its_use_is_named_where_it_was_taken() {
     let out = bodies("600435806024359052600560205260408120604435825260205260409020545f5260205ff3");
     let chain = [
-        "_store(_calldata(4), _calldata(36));",
+        "_store(anywhere(_calldata(4)), _calldata(36));",
         "mem[0x20] = 5;",
-        "v1 = uint256(keccak256(_range(_calldata(4), 64)));",
-        "_store(_calldata(4), _calldata(68));",
+        "v1 = uint256(_keccak(anywhere(_calldata(4)), 64));",
+        "_store(anywhere(_calldata(4)), _calldata(68));",
         "mem[0x20] = v1;",
-        "return (stor[uint256(keccak256(_range(_calldata(4), 64)))]);",
+        "return (stor[uint256(_keccak(anywhere(_calldata(4)), 64))]);",
     ];
     let mut from = 0;
     for line in chain {
@@ -579,13 +623,10 @@ fn a_store_through_an_index_into_the_fixed_words_reaches_a_later_hash_of_them() 
     let out =
         text("60806040526119015f52602435602052600435602016604435905260405f205f55604051602090f3");
     assert!(
-        out.contains("_store(_calldata(4) & 32, _calldata(68));"),
+        out.contains("_store(anywhere(_calldata(4) & 32), _calldata(68));"),
         "{out}"
     );
-    assert!(
-        out.contains("stor_0 = uint256(keccak256(_range(0x0, 64)));"),
-        "{out}"
-    );
+    assert!(out.contains("stor_0 = uint256(_keccak(0x0, 64));"), "{out}");
     assert!(
         !out.contains("keccak256(abi.encodePacked(6401, _calldata(36)))"),
         "{out}"
@@ -630,10 +671,10 @@ fn the_words_stored_for_a_call_are_its_arguments_or_stay_as_stores() {
          5b602090f3",
     );
     for line in [
-        "_store(_calldata(132), _calldata(4));",
-        "_store(_calldata(132) + 32, _calldata(36));",
-        "_store(_calldata(132) + 64, _calldata(68));",
-        ".staticcall(_range(_calldata(132), _calldata(164)));",
+        "_store(anywhere(_calldata(132)), _calldata(4));",
+        "_store(anywhere(_calldata(132) + 32), _calldata(36));",
+        "_store(anywhere(_calldata(132) + 64), _calldata(68));",
+        ".staticcall(_range(anywhere(_calldata(132)), _calldata(164)));",
     ] {
         assert!(raw.contains(line), "{line} is missing in\n{raw}");
     }
@@ -653,7 +694,7 @@ fn a_read_is_printed_on_the_side_of_a_store_or_a_create_the_code_made_it_on() {
         text("60806040525f5f5ff061001190610021565b5f5561001c33610021565b600155005b3f9056");
     in_order(
         &created,
-        &["deployed_1 = create(", "stor_0 = deployed_1.codehash;"],
+        &["deployed_1 = _create(", "stor_0 = deployed_1.codehash;"],
     );
     assert!(!created.contains("prev_code_hash"), "{created}");
     let tested = text(
@@ -663,10 +704,10 @@ fn a_read_is_printed_on_the_side_of_a_store_or_a_create_the_code_made_it_on() {
     in_order(
         &tested,
         &[
-            "require(_memory(_calldata(4)) != 0);",
-            "_store(_calldata(4), _calldata(36));",
-            "require(_memory(_calldata(68)) != 0);",
-            "_store(_calldata(68), _calldata(100));",
+            "require(_memory(anywhere(_calldata(4))) != 0);",
+            "_store(anywhere(_calldata(4)), _calldata(36));",
+            "require(_memory(anywhere(_calldata(68))) != 0);",
+            "_store(anywhere(_calldata(68)), _calldata(100));",
         ],
     );
     let shortened = text(
@@ -676,9 +717,10 @@ fn a_read_is_printed_on_the_side_of_a_store_or_a_create_the_code_made_it_on() {
     in_order(
         &shortened,
         &[
-            "uint256 prev__memory__calldata_4 = _memory(_calldata(4));",
-            "_store(_calldata(4), _memory(_calldata(4)) - 1);",
-            "require(_memory(prev__memory__calldata_4 + 31 + _calldata(4)) >> 248 != 0);",
+            "uint256 prev__memory_anywhere__calldata_4 = _memory(anywhere(_calldata(4)));",
+            "unchecked { _store(anywhere(_calldata(4)), (_memory(anywhere(_calldata(4))) - 1)); }",
+            "unchecked { require(_memory((prev__memory_anywhere__calldata_4 + 31 + _calldata(4))) >> 248 \
+             != 0); }",
         ],
     );
     let gathered = text(
@@ -705,8 +747,8 @@ fn the_sum_a_folded_helper_hands_back_is_the_sum_it_tested() {
     in_order(
         &out,
         &[
-            "if (_memory(_calldata(4)) > 0xfffffffffffffffe) _panic(0x11);",
-            "unchecked { stor_0 = (_memory(_calldata(4)) + 1); }",
+            "if (_memory(anywhere(_calldata(4))) > 0xfffffffffffffffe) _panic(0x11);",
+            "unchecked { stor_0 = (_memory(anywhere(_calldata(4))) + 1); }",
         ],
     );
     assert!(!out.contains("prev_"), "{out}");
@@ -718,20 +760,20 @@ fn a_word_read_before_a_store_keeps_its_old_value_in_the_blocks_after_it() {
     in_order(
         &branched,
         &[
-            "uint256 prev__memory__calldata_4 = _memory(_calldata(4));",
-            "_store(_calldata(4), 1);",
-            "stor_1 = prev__memory__calldata_4;",
-            "stor_0 = prev__memory__calldata_4;",
+            "uint256 prev__memory_anywhere__calldata_4 = _memory(anywhere(_calldata(4)));",
+            "_store(anywhere(_calldata(4)), 1);",
+            "stor_1 = prev__memory_anywhere__calldata_4;",
+            "stor_0 = prev__memory_anywhere__calldata_4;",
         ],
     );
     let stored_twice = text("6004358051602435600f57600182525b600282525f5500");
     in_order(
         &stored_twice,
         &[
-            "uint256 prev__memory__calldata_4 = _memory(_calldata(4));",
-            "_store(_calldata(4), 1);",
-            "_store(_calldata(4), 2);",
-            "stor_0 = prev__memory__calldata_4;",
+            "uint256 prev__memory_anywhere__calldata_4 = _memory(anywhere(_calldata(4)));",
+            "_store(anywhere(_calldata(4)), 1);",
+            "_store(anywhere(_calldata(4)), 2);",
+            "stor_0 = prev__memory_anywhere__calldata_4;",
         ],
     );
 }
@@ -742,10 +784,10 @@ fn a_store_that_puts_an_old_word_back_is_printed_after_the_hash_taken_before_it(
     in_order(
         &plain,
         &[
-            "uint256 prev__memory__calldata_4 = _memory(_calldata(4));",
-            "_store(_calldata(4), 7);",
-            "v1 = uint256(keccak256(_range(_calldata(4), 64)));",
-            "_store(_calldata(4), prev__memory__calldata_4);",
+            "uint256 prev__memory_anywhere__calldata_4 = _memory(anywhere(_calldata(4)));",
+            "_store(anywhere(_calldata(4)), 7);",
+            "v1 = uint256(_keccak(anywhere(_calldata(4)), 64));",
+            "_store(anywhere(_calldata(4)), prev__memory_anywhere__calldata_4);",
             "stor_0 = v1;",
         ],
     );
@@ -756,13 +798,13 @@ fn a_store_that_puts_an_old_word_back_is_printed_after_the_hash_taken_before_it(
     in_order(
         &folded,
         &[
-            "_store(_calldata(4), 7);",
-            "v1 = uint256(keccak256(_range(_calldata(4), 64)));",
-            "_store(_calldata(4), prev__memory__calldata_4);",
+            "_store(anywhere(_calldata(4)), 7);",
+            "v1 = uint256(_keccak(anywhere(_calldata(4)), 64));",
+            "_store(anywhere(_calldata(4)), prev__memory_anywhere__calldata_4);",
             "stor_0 = v1;",
-            "_store(_calldata(36), 7);",
-            "v2 = uint256(keccak256(_range(_calldata(36), 64)));",
-            "_store(_calldata(36), prev__memory__calldata_36);",
+            "_store(anywhere(_calldata(36)), 7);",
+            "v2 = uint256(_keccak(anywhere(_calldata(36)), 64));",
+            "_store(anywhere(_calldata(36)), prev__memory_anywhere__calldata_36);",
             "stor_1 = v2;",
         ],
     );
@@ -809,7 +851,7 @@ fn a_folded_helper_stores_and_copies_in_the_order_its_code_does() {
     in_order(
         &out,
         &[
-            "mem[ptr1 + 32:+_calldata(36)] = mem[_calldata(4):+_calldata(36)];",
+            "_copy(ptr1 + 32, _calldata(4), _calldata(36));",
             "mem[_calldata(36) + 160] = 0;",
         ],
     );
@@ -832,13 +874,15 @@ fn a_step_that_wraps_in_a_range_test_is_marked_as_untested() {
         "60806040526004358051808201515f55606381036102e29010600155602435602357005b634e487b7160e0\
          1b5f52601160045260245ffd",
     );
-    // The length is also an offset into memory, which is why its sums print bare elsewhere.
+    // A place the caller sent, added to a length, can pass the end of a word as well.
     assert!(
-        out.contains("stor_0 = _memory(_calldata(4) + _memory(_calldata(4)));"),
+        out.contains(
+            "unchecked { stor_0 = _memory((_calldata(4) + _memory(anywhere(_calldata(4))))); }"
+        ),
         "{out}"
     );
     assert!(
-        out.contains("unchecked { stor_1 = (_memory(_calldata(4)) - 99) < 738; }"),
+        out.contains("unchecked { stor_1 = (_memory(anywhere(_calldata(4))) - 99) < 738; }"),
         "{out}"
     );
 }
@@ -891,10 +935,10 @@ fn a_word_read_before_a_store_a_few_bytes_off_it_is_named_before_that_store() {
     in_order(
         &out,
         &[
-            "uint256 prev__memory__calldata_4_4 = _memory(_calldata(4) + 4);",
-            "_store(_calldata(4), 17);",
-            "_store(_calldata(4) + 4, 34);",
-            "mem[0x0] = prev__memory__calldata_4_4;",
+            "uint256 prev__memory_anywhere__calldata_4_4 = _memory(anywhere(_calldata(4) + 4));",
+            "_store(anywhere(_calldata(4)), 17);",
+            "_store(anywhere(_calldata(4) + 4), 34);",
+            "mem[0x0] = prev__memory_anywhere__calldata_4_4;",
         ],
     );
 }
@@ -954,9 +998,9 @@ fn a_folded_helper_that_reads_a_word_it_stored_reads_it_after_the_store() {
     in_order(
         &out,
         &[
-            "_store(_calldata(0) + 32, _memory(_calldata(0)));",
-            "_store(_calldata(0), 5);",
-            "_store(_calldata(0) + 64, _memory(_calldata(0) + 32));",
+            "unchecked { _store(anywhere((_calldata(0) + 32)), _memory(anywhere(_calldata(0)))); }",
+            "_store(anywhere(_calldata(0)), 5);",
+            "unchecked { _store(anywhere((_calldata(0) + 64)), _memory(anywhere((_calldata(0) + 32)))); }",
         ],
     );
 }
@@ -1026,9 +1070,12 @@ fn a_stored_word_tested_at_its_lowest_bit_and_also_shifted_down_is_no_flag() {
 fn the_fields_of_a_struct_parameter_take_the_types_the_signature_gives_them() {
     // exactInputSingle takes one static struct of eight fields, the last a uint160.
     let out = fixture("Swap.hex");
-    assert!(out.contains("uint256 arg6, uint160 arg7)"), "{out}");
+    let fields = "struct Tuple1 { address f0; address f1; uint24 f2; address f3; uint256 f4; \
+                  uint256 f5; uint256 f6; uint160 f7; }";
+    assert!(out.contains(fields), "{out}");
+    // Taken apart into eight arguments the header would answer another selector.
     assert!(
-        out.contains("(address arg0, address arg1, uint24 arg2"),
+        out.contains("function exactInputSingle(Tuple1 calldata arg0)"),
         "{out}"
     );
 }

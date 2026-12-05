@@ -1403,7 +1403,7 @@ fn plan_stale_loads(l: &Lifted, g: &Graph, names: &Names, kept: &mut Kept) -> St
                 let in_block_only = matches!(what, Overwritten::Memory(_));
                 let after = exprs_after(l, nd, i, in_block_only);
                 let forwarded = match st {
-                    Stmt::SStore { val, .. } if !expr::is_const(*val) => Some(*val),
+                    Stmt::SStore { val, .. } if named_by_its_slot(*val) => Some(*val),
                     _ => None,
                 };
                 let skip = match Some(what) == exact.map(|w| w.0) {
@@ -1959,6 +1959,14 @@ fn has_operations(e: ExprId, wanted: usize) -> bool {
     false
 }
 
+/* A value worked out and stored is printed by the name of its slot from then on. The
+plan of which reads to hold in a name of their own leaves such a value alone, so both
+have to ask this one question, or a read inside the value is printed after the store. */
+fn named_by_its_slot(value: ExprId) -> bool {
+    let hashed = matches!(expr::node(value), Node::Keccak(..) | Node::KeccakMem(..));
+    !expr::is_const(value) && (hashed || has_operations(value, 1))
+}
+
 // Memory reads are never bound. A temporary would hide which version of memory they read.
 fn bindable(e: ExprId) -> bool {
     let unbound = kind::MLOAD | kind::KECCAK_MEM | kind::COPIED_WORD | kind::UNKNOWN;
@@ -2503,11 +2511,28 @@ fn ordered(st: &Stmt, names: &Names) -> bool {
     }
 }
 
-/* A test the printer leaves out is told by its operator, and an operator prints where its
-value is used. When a step whose order shows lies between the test and the use, the value
-gets a name where the code tests it. */
-pub fn name_tested(l: &Lifted, names: &Names) -> (Lifted, Bindings) {
-    let g = Graph::new(l);
+pub struct Tested {
+    pub lifted: Lifted,
+    pub bindings: Bindings,
+    // The tests of these values are printed after all.
+    pub untold: Vec<ExprId>,
+}
+
+// A test the printer leaves out, for its operator to tell.
+fn left_out(st: &Stmt, names: &Names) -> bool {
+    matches!(st, Stmt::Require { cond, data, .. }
+        if emit::is_hidden_require(*cond, data.as_deref(), names))
+}
+
+// The values some left-out test tests: where each is used, in what order they were
+// first met, and where each is tested.
+struct TestedValues {
+    uses: HashMap<ExprId, Vec<(usize, Pos)>>,
+    first_seen: HashMap<ExprId, usize>,
+    sites: HashMap<ExprId, Vec<emit::Site>>,
+}
+
+fn tested_values(l: &Lifted, g: &Graph, names: &Names) -> TestedValues {
     let mut uses: HashMap<ExprId, Vec<(usize, Pos)>> = HashMap::new();
     let mut first_seen: HashMap<ExprId, usize> = HashMap::new();
     let mut sites: HashMap<ExprId, Vec<emit::Site>> = HashMap::new();
@@ -2532,9 +2557,7 @@ pub fn name_tested(l: &Lifted, names: &Names) -> (Lifted, Bindings) {
     };
     for nd in l.nodes.iter().filter(|nd| g.reachable[nd.id]) {
         for (i, st) in nd.stmts.iter().enumerate() {
-            let hidden = matches!(st, Stmt::Require { cond, data, .. }
-                if emit::is_hidden_require(*cond, data.as_deref(), names));
-            if !hidden {
+            if !left_out(st, names) {
                 note(lift::stmt_exprs(st), (nd.id, Pos::Stmt(i)));
             }
         }
@@ -2546,6 +2569,53 @@ pub fn name_tested(l: &Lifted, names: &Names) -> (Lifted, Bindings) {
         let read = l.edge_assigns[edge].iter().map(|(_, v)| *v);
         note(read.collect(), (edge.0, Pos::Edge));
     }
+    TestedValues {
+        uses,
+        first_seen,
+        sites,
+    }
+}
+
+/* How far past a test its operator still stands beside it: up to the first step whose
+order shows, through each node that has only the one way in. */
+fn beside_reach(
+    l: &Lifted,
+    g: &Graph,
+    (n, i): emit::Site,
+    shows: impl Fn(emit::Site) -> bool,
+) -> HashMap<usize, Pos> {
+    let mut reach: HashMap<usize, Pos> = HashMap::new();
+    let (mut node, mut from) = (n, i + 1);
+    loop {
+        let count = l.nodes[node].stmts.len();
+        if let Some(k) = (from..count).find(|k| shows((node, *k))) {
+            reach.insert(node, Pos::Stmt(k));
+            break;
+        }
+        reach.insert(node, Pos::Edge);
+        match l.nodes[node].term {
+            Term::Jump(t) if g.preds[t].len() == 1 && !reach.contains_key(&t) => {
+                (node, from) = (t, 0);
+            }
+            _ => break,
+        }
+    }
+    reach
+}
+
+/* A test the printer leaves out is told by its operator, and an operator prints where its
+value is used. When a step whose order shows lies between the test and the use, the value
+gets a name where the code tests it. A test whose operator can be put neither beside it
+nor under a name there is told by nothing on the way the code took, and is handed back
+to be printed. */
+pub fn name_tested(l: &Lifted, names: &Names) -> Tested {
+    let g = Graph::new(l);
+    let TestedValues {
+        uses,
+        first_seen,
+        sites,
+    } = tested_values(l, &g, names);
+    let hidden = |st: &Stmt| left_out(st, names);
     let assigned = |x: usize, reads: &HashSet<ExprId>| {
         let by_stmt = l.nodes[x]
             .stmts
@@ -2554,33 +2624,60 @@ pub fn name_tested(l: &Lifted, names: &Names) -> (Lifted, Bindings) {
         let mut edges = l.edge_assigns.iter().filter(|((from, _), _)| *from == x);
         by_stmt || edges.any(|(_, a)| a.iter().any(|(v, _)| reads.contains(v)))
     };
+    let failure = |(n, i): emit::Site| match &l.nodes[n].stmts[i] {
+        Stmt::Require { data, .. } => emit::arithmetic_failure(data.as_deref()),
+        _ => None,
+    };
+    let mut tested_at: HashMap<emit::Site, Vec<ExprId>> = HashMap::new();
+    for e in uses.keys() {
+        for site in &sites[e] {
+            tested_at.entry(*site).or_default().push(*e);
+        }
+    }
+    let past = |(n, i): emit::Site, (u, p): &(usize, Pos)| {
+        (*u != n && g.dominates(n, *u)) || (*u == n && *p > Pos::Stmt(i))
+    };
+    // The order is the one the text is printed in.
+    let first_use = |e: ExprId, site: emit::Site| {
+        let places = uses[&e].iter().filter(|place| past(site, place));
+        places.map(|(u, p)| (g.rpo_index[*u], *p)).min()
+    };
     let mut plan: Vec<(usize, Pos, ExprId)> = Vec::new();
+    let mut told: HashSet<emit::Site> = HashSet::new();
     for (e, at) in &uses {
         let mut tests = sites[e].clone();
         tests.retain(|(n, _)| g.reachable[*n]);
         tests.sort_by_key(|(n, i)| (g.rpo_index[*n], *i));
         for (n, i) in tests {
-            let after = |(u, p): &&(usize, Pos)| {
-                (*u != n && g.dominates(n, *u)) || (*u == n && *p > Pos::Stmt(i))
-            };
-            let later: Vec<&(usize, Pos)> = at.iter().filter(after).collect();
-            let mut reach: HashMap<usize, Pos> = HashMap::new();
-            let (mut node, mut from) = (n, i + 1);
-            loop {
-                let stmts = &l.nodes[node].stmts[from..];
-                if let Some(k) = stmts.iter().position(|s| ordered(s, names)) {
-                    reach.insert(node, Pos::Stmt(from + k));
-                    break;
-                }
-                reach.insert(node, Pos::Edge);
-                match l.nodes[node].term {
-                    Term::Jump(t) if g.preds[t].len() == 1 && !reach.contains_key(&t) => {
-                        (node, from) = (t, 0);
+            /* A step shows its order where it can be seen from outside. So does another
+            left-out test that fails another way, unless its own operator is printed
+            later than this one or is made from it: of two steps in one statement a
+            compiler is free to make either first. */
+            let made_later = |other: emit::Site| {
+                let mine = first_use(*e, (n, i));
+                let theirs = tested_at.get(&other).into_iter().flatten();
+                let theirs = theirs.filter_map(|x| Some((first_use(*x, other)?, *x)));
+                match (mine, theirs.min_by_key(|(place, _)| *place)) {
+                    (Some(mine), Some((place, x))) => {
+                        let part = expr::node(*e);
+                        let made_from = || expr::contains(x, &|inner| *inner == part);
+                        mine < place || (mine == place && made_from())
                     }
-                    _ => break,
+                    _ => false,
                 }
-            }
+            };
+            let shows = |step: emit::Site| {
+                let s = &l.nodes[step.0].stmts[step.1];
+                let fails = |mine: u64| failure(step).is_some_and(|theirs| theirs != mine);
+                let other = hidden(s) && failure((n, i)).is_some_and(fails);
+                (other && !made_later(step)) || ordered(s, names)
+            };
+            let later: Vec<&(usize, Pos)> = at.iter().filter(|u| past((n, i), u)).collect();
+            let reach = beside_reach(l, &g, (n, i), shows);
             let beside = |(u, p): &(usize, Pos)| reach.get(u).is_some_and(|last| p <= last);
+            if later.iter().any(|u| beside(u)) || made_before(l, &g, at, (n, i), shows) {
+                told.insert((n, i));
+            }
             if later.is_empty() || later.iter().all(|u| beside(u)) {
                 continue;
             }
@@ -2589,11 +2686,60 @@ pub fn name_tested(l: &Lifted, names: &Names) -> (Lifted, Bindings) {
             if !reads.is_empty() && region.into_iter().any(|u| assigned(u, &reads)) {
                 continue;
             }
+            told.insert((n, i));
             plan.push((n, Pos::Stmt(i), *e));
         }
     }
+    let mut untold = Vec::new();
+    for nd in l.nodes.iter().filter(|nd| g.reachable[nd.id]) {
+        for (i, st) in nd.stmts.iter().enumerate() {
+            if let Stmt::Require { cond, .. } = st {
+                if hidden(st) && failure((nd.id, i)).is_some() && !told.contains(&(nd.id, i)) {
+                    untold.push(*cond);
+                }
+            }
+        }
+    }
     plan.sort_by_key(|(f, pos, e)| (g.rpo_index[*f], *pos, first_seen[e]));
-    bind(l, &g, plan, &|e| matches!(expr::node(e), Node::Op(..)))
+    let (lifted, bindings) = bind(l, &g, plan, &|e| matches!(expr::node(e), Node::Op(..)));
+    Tested {
+        lifted,
+        bindings,
+        untold,
+    }
+}
+
+/* Newer code works a result out first and tests it after. The operator then stands
+before its test, and tells it where no step whose order shows lies between the two. */
+fn made_before(
+    l: &Lifted,
+    g: &Graph,
+    uses: &[(usize, Pos)],
+    (n, i): emit::Site,
+    shows: impl Fn(emit::Site) -> bool,
+) -> bool {
+    let (mut node, mut upto) = (n, i);
+    for _ in 0..64 {
+        for k in (0..upto).rev() {
+            if uses.contains(&(node, Pos::Stmt(k))) {
+                return true;
+            }
+            if shows((node, k)) {
+                return false;
+            }
+        }
+        let [before] = g.preds[node].as_slice() else {
+            return false;
+        };
+        if *before == node || !matches!(l.nodes[*before].term, Term::Jump(_)) {
+            return false;
+        }
+        if uses.contains(&(*before, Pos::Edge)) {
+            return true;
+        }
+        (node, upto) = (*before, l.nodes[*before].stmts.len());
+    }
+    false
 }
 
 fn writes_memory(st: &Stmt) -> bool {
@@ -2716,6 +2862,12 @@ impl<'a> Printer<'a> {
     fn line(&mut self, depth: usize, s: &str) {
         if s.is_empty() {
             return;
+        }
+        // Code written out a word at a time is one statement of many lines, and each
+        // is a line of the text like any other.
+        if let Some((first, rest)) = s.split_once('\n') {
+            self.line(depth, first);
+            return self.line(depth, rest);
         }
         // A name declared in a block is gone where the block ends. A label is no end.
         if !s.ends_with(':') {
@@ -2855,7 +3007,7 @@ impl<'a> Printer<'a> {
             let temps = self.names.temp_of.borrow().clone();
             self.assign_lines(&assigns, depth);
             *self.names.temp_of.borrow_mut() = temps;
-            self.names.memo.borrow_mut().clear();
+            self.names.forget_texts();
         }
     }
 
@@ -3029,7 +3181,7 @@ impl<'a> Printer<'a> {
             given.rev().collect()
         });
         if *self.names.stale.borrow() != named {
-            self.names.memo.borrow_mut().clear();
+            self.names.forget_texts();
             self.names.stale.replace(named);
         }
     }
@@ -3272,6 +3424,9 @@ impl<'a> Printer<'a> {
                     continue;
                 }
             }
+            if self.stores_what_is_held(s) {
+                continue;
+            }
             let txt = emit::fmt_stmt(s, self.names);
             self.line(depth, &txt);
             if let Some(out) = self.call_output(n, i, s) {
@@ -3291,14 +3446,23 @@ impl<'a> Printer<'a> {
             } = s
             {
                 let name = emit::fmt_slot(*key, self.names, emit::SlotSpace::Persistent);
-                self.stored.retain(|(_, _, nm, _, _)| *nm != name);
+                // A slot worked out as the code runs may be the one another name stands
+                // for, so what every name was given is no longer known.
+                let any = !expr::is_const(*key);
                 let mut fw = self.names.forwarded.borrow_mut();
+                for (_, _, held, value, _) in &self.stored {
+                    if any || *held == name {
+                        fw.remove(value);
+                    }
+                }
+                self.stored.retain(|(_, _, nm, _, _)| !any && *nm != name);
                 fw.retain(|_, nm| *nm != name);
-                if !expr::is_const(*val) && has_operations(*val, 1) {
+                if named_by_its_slot(*val) {
                     self.stored.push((n, i, name.clone(), *val, *key));
                     fw.insert(*val, name);
                     self.names.forward_places.borrow_mut().insert(*val, *key);
                 }
+                self.names.forget_texts();
             }
         }
         self.names.replace_stale_in_block(replaced);
@@ -3307,6 +3471,23 @@ impl<'a> Printer<'a> {
         }
         self.early((n, self.l.nodes[n].stmts.len()), depth);
         self.left.insert(n, self.names.stale.borrow().clone());
+    }
+
+    /* A store of the word the slot was just given changes nothing. Old code writes one
+    for `x = x`. Printed, it would be taken apart as a write to one variable of the slot
+    and read the others again, after the write that changed them. */
+    fn stores_what_is_held(&self, s: &Stmt) -> bool {
+        let Stmt::SStore {
+            key,
+            val,
+            transient: false,
+            ..
+        } = s
+        else {
+            return false;
+        };
+        let name = emit::fmt_slot(*key, self.names, emit::SlotSpace::Persistent);
+        self.names.forwarded.borrow().get(val) == Some(&name)
     }
 
     // Edge copies are simultaneous.

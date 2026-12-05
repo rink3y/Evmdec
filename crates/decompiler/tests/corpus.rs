@@ -1,5 +1,13 @@
 use std::path::PathBuf;
 
+// These tests read the text each function is given, also where a compiler would refuse it.
+fn as_text() -> evmdec::decompile::Options {
+    evmdec::decompile::Options {
+        refused: evmdec::decompile::Refused::LeftAsText,
+        ..evmdec::decompile::Options::default()
+    }
+}
+
 fn fixture(path: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);
     evmdec::hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap()
@@ -25,7 +33,7 @@ fn corpus() -> Vec<(String, Vec<u8>)> {
 #[test]
 fn every_contract_decompiles_with_full_jump_resolution() {
     for (name, code) in corpus() {
-        let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+        let c = evmdec::decompile::decompile(&code, &as_text());
         assert!(!c.source.is_empty(), "{name}: empty output");
         assert!(
             c.stats.external_functions + c.stats.internal_functions > 0 || code.len() < 100,
@@ -67,7 +75,7 @@ fn selectors_match_verified_abis() {
             &code,
             &evmdec::decompile::Options {
                 no_sigs: true,
-                ..Default::default()
+                ..as_text()
             },
         );
         let ours: std::collections::HashSet<String> = c
@@ -173,7 +181,7 @@ fn creation_code_is_split_and_minimal_proxy_detected() {
         evmdec::rpc::minimal_proxy_target(&code).as_deref(),
         Some("0xbebebebebebebebebebebebebebebebebebebebe")
     );
-    let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let c = evmdec::decompile::decompile(&code, &as_text());
     assert!(c.source.contains("delegatecall"));
     let rt = code.clone();
     let mut creation = vec![
@@ -229,7 +237,7 @@ fn short_circuit_and_is_not_inverted() {
         out
     }
     let code = asm("PUSH1 0x80 PUSH1 0x40 MSTORE PUSH1 0x00 CALLDATALOAD PUSH1 0xe0 SHR PUSH4 0xaaaaaaaa EQ PUSH2 @f JUMPI PUSH1 0x00 DUP1 REVERT :f JUMPDEST PUSH1 0x04 CALLDATALOAD PUSH1 0x00 DUP2 GT DUP1 ISZERO PUSH2 @end JUMPI POP PUSH1 0x65 DUP2 LT :end JUMPDEST SWAP1 POP PUSH2 @ok JUMPI PUSH1 0x00 DUP1 REVERT :ok JUMPDEST STOP");
-    let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let c = evmdec::decompile::decompile(&code, &as_text());
     assert!(
         c.source.contains(" && "),
         "expected a conjunction:\n{}",
@@ -245,7 +253,7 @@ fn short_circuit_and_is_not_inverted() {
 #[test]
 fn solc8_reverts_checked_arithmetic_and_loops_read_as_source() {
     let code = fixture("../../testdata/vuln/bob_pool.hex");
-    let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let c = evmdec::decompile::decompile(&code, &as_text());
     let src = &c.source;
     for s in [
         "\"No stake in game\"",
@@ -339,7 +347,7 @@ fn solc8_reverts_checked_arithmetic_and_loops_read_as_source() {
 #[test]
 fn old_multiowned_wallet_reads_as_source() {
     let code = fixture("../../testdata/regress/parity_wallet_v1.hex");
-    let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let c = evmdec::decompile::decompile(&code, &as_text());
     let src = &c.source;
     for s in [
         "function confirm(bytes32 key)",
@@ -432,7 +440,7 @@ fn old_multiowned_wallet_reads_as_source() {
 #[test]
 fn balancer_bpool_reads_as_source() {
     let code = fixture("../../testdata/regress/balancer_bpool.hex");
-    let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let c = evmdec::decompile::decompile(&code, &as_text());
     let src = &c.source;
     for s in [
         "function joinswapPoolAmountOut(address target, uint256 amount, uint256 arg2)",
@@ -463,7 +471,7 @@ fn balancer_bpool_reads_as_source() {
 #[test]
 fn tribe_reads_as_source() {
     let code = fixture("../../testdata/regress/tribe.hex");
-    let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let c = evmdec::decompile::decompile(&code, &as_text());
     let src = &c.source;
     for s in [
         "mapping(address => bool) stor_3;",
@@ -486,9 +494,9 @@ fn tribe_reads_as_source() {
 #[test]
 fn lobby_calls_into_its_own_deployment() {
     let code = fixture("../../testdata/regress/lobby.hex");
-    let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let c = evmdec::decompile::decompile(&code, &as_text());
     let src = &c.source;
-    assert!(src.contains("deployed_2 = create("), "{src}");
+    assert!(src.contains("deployed_2 = _create("), "{src}");
     // The mapping holds addresses, and the text keeps what a creation gives as a word.
     assert!(
         src.contains("stor_0[stor_1] = address(uint160(deployed_2));"),
@@ -499,7 +507,7 @@ fn lobby_calls_into_its_own_deployment() {
 
 #[test]
 fn a_struct_kept_in_memory_is_local_and_a_word_behind_an_address_is_the_word() {
-    let opts = evmdec::decompile::Options::default();
+    let opts = as_text();
     let code = corpus().into_iter().find(|(n, _)| n == "compound_ceth");
     let (_, code) = code.expect("fixture present");
     let source = evmdec::decompile::decompile(&code, &opts).source;
@@ -511,7 +519,7 @@ fn a_struct_kept_in_memory_is_local_and_a_word_behind_an_address_is_the_word() {
 
 #[test]
 fn a_block_of_memory_is_taken_then_written_and_a_text_handed_on_stays_a_text() {
-    let opts = evmdec::decompile::Options::default();
+    let opts = as_text();
     let source = |name: &str| {
         let code = corpus().into_iter().find(|(n, _)| n == name);
         let (_, code) = code.expect("fixture present");
@@ -538,9 +546,61 @@ fn a_block_of_memory_is_taken_then_written_and_a_text_handed_on_stays_a_text() {
     assert!(!token.contains("s1_0 = 37;"), "{token}");
 }
 
+fn own_file(source: &str) -> &str {
+    let follows = [
+        "\n// Deployed by the code above.",
+        "\n// The creation code, which runs once.",
+    ];
+    let ends = follows.iter().filter_map(|mark| source.find(mark));
+    &source[..ends.min().unwrap_or(source.len())]
+}
+
+#[test]
+fn the_file_given_out_is_one_a_compiler_takes() {
+    let asked = ["weth9", "usdt", "univ2_pair", "maker_vat", "multicall3"];
+    let given = evmdec::decompile::Options::default();
+    for (name, code) in corpus()
+        .into_iter()
+        .filter(|(n, _)| asked.contains(&n.as_str()))
+    {
+        let source = evmdec::decompile::decompile(&code, &given).source;
+        let refused = evmdec::sema::faults(own_file(&source));
+        assert_eq!(refused, Vec::new(), "{name}");
+        let text = evmdec::decompile::decompile(&code, &as_text()).source;
+        let would_refuse = !evmdec::sema::faults(own_file(&text)).is_empty();
+        assert_eq!(source.contains("_original"), would_refuse, "{name}");
+    }
+}
+
+#[test]
+fn a_function_a_compiler_would_refuse_is_its_code_under_its_text() {
+    let code = corpus().into_iter().find(|(name, _)| name == "maker_vat");
+    let (_, code) = code.expect("the contract is in the corpus");
+    let source = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
+    let kept = "    // Kept as the code it was. A compiler would refuse this text: ";
+    let at = source.find(kept).expect("a function is kept as code");
+    let note: Vec<&str> = source[at..]
+        .lines()
+        .take_while(|l| l.starts_with("    //"))
+        .collect();
+    assert!(note[1].starts_with("    //     function "), "{note:?}");
+    assert!(
+        note.iter()
+            .any(|line| line.contains("require(wards[msg.sender] == 1")),
+        "{note:?}"
+    );
+    let calls = source
+        .lines()
+        .filter(|line| line.trim() == "_original();")
+        .count();
+    assert_eq!(calls, 1, "the code is reached through the fallback alone");
+    assert!(source.contains("    fallback() external payable {\n        _original();\n    }"));
+    assert!(source.contains("functions are kept as the code of the contract"));
+}
+
 #[test]
 fn the_solidity_form_is_a_whole_file_written_with_no_compiler() {
-    let opts = evmdec::decompile::Options::default();
+    let opts = as_text();
     let few = ["weth9", "usdt", "univ2_pair"];
     for (name, code) in corpus()
         .into_iter()
@@ -582,7 +642,7 @@ fn the_solidity_form_is_a_whole_file_written_with_no_compiler() {
 fn types_follow_values_through_helpers_and_range_checks() {
     let opts = evmdec::decompile::Options {
         no_sigs: true,
-        ..evmdec::decompile::Options::default()
+        ..as_text()
     };
     let by_name = |name: &str| -> Vec<u8> {
         corpus()
@@ -599,7 +659,7 @@ fn types_follow_values_through_helpers_and_range_checks() {
         "{curve}"
     );
     assert!(curve.contains("function func_6b441a40(address arg0) external"));
-    assert!(curve.contains("function func_8da5cb5b() external view returns (address)"));
+    assert!(curve.contains("function func_8da5cb5b() external view returns (uint256)"));
     let compound = evmdec::decompile::decompile(&by_name("compound_ceth"), &opts).source;
     assert!(
         compound.contains(
@@ -625,7 +685,7 @@ fn types_follow_values_through_helpers_and_range_checks() {
 fn types_use_validators_precompiles_and_literals() {
     let opts = evmdec::decompile::Options {
         no_sigs: true,
-        ..evmdec::decompile::Options::default()
+        ..as_text()
     };
     let source = |name: &str| -> String {
         let code = corpus()
@@ -638,7 +698,7 @@ fn types_use_validators_precompiles_and_literals() {
     let tricrypto = source("curve_tricrypto_ng");
     for header in [
         "function func_a9059cbb(address arg0, uint256 arg1) external returns (bool)",
-        "function func_cab4d3db() external view returns (address)",
+        "function func_cab4d3db() external view returns (uint256)",
         "function func_59189017(uint256 arg0) external view returns (uint256)",
         "function func_ddca3f43() external view returns (uint256)",
     ] {
@@ -712,7 +772,7 @@ fn defaults_give_way_to_names_the_code_implies() {
             .find(|(n, _)| n == name)
             .map(|(_, code)| code)
             .expect("fixture present");
-        evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source
+        evmdec::decompile::decompile(&code, &as_text()).source
     };
     let usdt = source("usdt");
     for line in [
@@ -759,7 +819,7 @@ fn defaults_give_way_to_names_the_code_implies() {
 #[test]
 fn allocations_in_inlined_helpers_are_separate_blocks() {
     let code = fixture("../../testdata/vuln/fence_usdc_pool.hex");
-    let src = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
+    let src = evmdec::decompile::decompile(&code, &as_text()).source;
     for line in [
         "ptr1 = _free(); _take(ptr1 + 288);",
         "ptr4 = _free(); _take(ptr4 + 128);",
@@ -780,7 +840,7 @@ fn payloads_and_literals_read_as_values() {
             .find(|(n, _)| n == name)
             .map(|(_, code)| code)
             .expect("fixture present");
-        evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source
+        evmdec::decompile::decompile(&code, &as_text()).source
     };
     let proxy = source("usdc_proxy");
     assert!(proxy.contains(".delegatecall(msg.data);"), "{proxy}");
@@ -803,7 +863,7 @@ fn payloads_and_literals_read_as_values() {
 fn struct_elements_are_declared_and_read_by_member() {
     let source = |path: &str| {
         let code = fixture(path);
-        evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default())
+        evmdec::decompile::decompile(&code, &as_text())
     };
     let wallet = source("../../testdata/regress/parity_wallet_v1.hex");
     for line in [
@@ -870,7 +930,7 @@ fn struct_elements_are_declared_and_read_by_member() {
 #[test]
 fn vyper_fixed_addresses_read_as_locals() {
     let code = fixture("../../testdata/vuln/curve_peth_impl.hex");
-    let src = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
+    let src = evmdec::decompile::decompile(&code, &as_text()).source;
     for line in [
         "while (true) {\n                require(loc_280 < 2);",
         "loc_240[loc_280] = loc_240[loc_280] + loc_2a0;",
@@ -921,7 +981,11 @@ fn types_join_evidence_across_keys_fields_and_layouts() {
         ),
         (
             "oneinch_v5.hex",
-            "function func_62e238bb((uint256,address,address,address,address,address,uint256,uint256,uint256,bytes) arg0, bytes arg1, bytes arg2, uint256 arg3, uint256 arg4, uint256 arg5)",
+            "struct Tuple3 { uint256 f0; address f1; address f2; address f3; address f4; address f5; uint256 f6; uint256 f7; uint256 f8; bytes f9; }",
+        ),
+        (
+            "oneinch_v5.hex",
+            "function func_62e238bb(Tuple3 calldata arg0, bytes calldata arg1, bytes calldata arg2, uint256 arg3, uint256 arg4, uint256 arg5)",
         ),
     ] {
         assert!(source(file).contains(header), "{file}: missing `{header}`");
@@ -932,7 +996,7 @@ fn types_join_evidence_across_keys_fields_and_layouts() {
 fn a_loop_that_pushes_by_count_ends_once() {
     let read = |path: &str| {
         let code = fixture(path);
-        evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default())
+        evmdec::decompile::decompile(&code, &as_text())
     };
     let pool = read("../../testdata/mainnet/curve_3pool_vyper.hex");
     assert!(
@@ -963,7 +1027,7 @@ fn every_step_of_a_real_run_is_a_step_of_the_graph() {
     ] {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);
         let code = evmdec::hex::decode(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
-        let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+        let c = evmdec::decompile::decompile(&code, &as_text());
         let walked = evmdec::walk::walk(&c, 4);
         assert!(
             walked.steps > 500 && walked.calls > 10,
@@ -979,7 +1043,7 @@ kept with its memory as raw memory, moved up past the words a compiler keeps. */
 #[test]
 fn vyper_memory_is_shown_as_values_and_kept_as_memory() {
     let code = fixture("../../testdata/source/StableSwapNG.hex");
-    let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let c = evmdec::decompile::decompile(&code, &as_text());
     let approve = c.functions.iter().find(|f| f.name == "approve").unwrap();
     assert!(
         approve.code.contains("loc_40 = account;"),
@@ -1005,7 +1069,7 @@ elements one after another. Both are read as the lists they are. */
 #[test]
 fn a_fixed_list_is_read_as_a_list_in_arguments_and_events() {
     let code = fixture("../../testdata/vuln/curve_peth_impl.hex");
-    let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let c = evmdec::decompile::decompile(&code, &as_text());
     let two = |f: &&evmdec::decompile::Function| f.name == "add_liquidity" && f.params.len() == 2;
     let text = &c.functions.iter().find(two).unwrap().code;
     assert!(text.contains("arg0[1]") && !text.contains("arg2"), "{text}");
@@ -1021,7 +1085,7 @@ copy of the first is. */
 #[test]
 fn a_later_bytes_argument_is_the_copy_the_compiler_makes() {
     let code = fixture("../../testdata/vuln/poly_eccm.hex");
-    let c = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let c = evmdec::decompile::decompile(&code, &as_text());
     let draft = evmdec::solidity::draft(&c, "Contract");
     assert!(draft.contains("assembly { ptr2 := arg1 }"), "{draft}");
     assert!(!draft.contains("msg.data[_calldata(36) + 36:+"), "{draft}");
@@ -1034,7 +1098,7 @@ break has to be found. */
 fn a_statement_read_wrong_is_found_by_a_run() {
     use evmdec::lift::{Stmt, Term};
     let code = fixture("../../testdata/mainnet/weth9.hex");
-    let whole = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default());
+    let whole = evmdec::decompile::decompile(&code, &as_text());
     let right = evmdec::walk::walk(&whole, 4);
     assert!(right.off.is_empty() && right.values > 10_000, "{right:?}");
     let one = evmdec::U256::from_u64(1);
@@ -1082,7 +1146,7 @@ fn a_statement_read_wrong_is_found_by_a_run() {
 fn stores_nothing_reads_are_left_out() {
     let source = |path: &str| {
         let code = fixture(path);
-        evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source
+        evmdec::decompile::decompile(&code, &as_text()).source
     };
     let pool = source("../../testdata/vuln/curve_peth_impl.hex");
     let start = pool.find("function get_virtual_price()").expect("the view");
@@ -1095,7 +1159,7 @@ fn stores_nothing_reads_are_left_out() {
         body.contains("(ret_2_0, ret_2_1) = func_0x3349(stor_9, stor_8, stor_16, stor_15);"),
         "the helper hands back the two words of its array: {body}"
     );
-    assert!(body.contains("return ret_3_0 * 1e18 / totalSupply;"));
+    assert!(body.contains("return _div(ret_3_0 * 1e18, totalSupply);"));
 
     assert!(
         pool.contains("loc_220 = loc_220 + 1;\n                if (loc_220 != 2) {"),
@@ -1117,14 +1181,14 @@ fn stores_nothing_reads_are_left_out() {
 fn what_a_helper_writes_and_what_was_read_before_it_stay_in_the_text() {
     let source = |path: &str| {
         let code = fixture(path);
-        evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source
+        evmdec::decompile::decompile(&code, &as_text()).source
     };
     let proxy = source("../../testdata/regress/swap_proxy.hex");
     let start = proxy.find("function func_0x379(").expect("the copy helper");
     let body = &proxy[start..start + proxy[start..].find("\n    }").unwrap()];
     assert!(
         body.contains("_store(arg0, arg1);")
-            && body.contains("_copy_calldata(arg0 + 32, arg2, arg1);"),
+            && body.contains("_copy_calldata((arg0 + 32), arg2, arg1);"),
         "the helper fills memory its caller sends on: {body}"
     );
     let token = source("../../testdata/regress/minime_token.hex");
@@ -1138,7 +1202,7 @@ fn what_a_helper_writes_and_what_was_read_before_it_stay_in_the_text() {
 #[test]
 fn a_field_read_before_its_slot_is_written_keeps_the_old_value() {
     let code = fixture("../../testdata/regress/umbrella_batch_helper.hex");
-    let helper = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
+    let helper = evmdec::decompile::decompile(&code, &as_text()).source;
     assert!(
         helper.contains(
             "uint256 prev_owner = owner;\n        owner = newOwner;\n        \
@@ -1152,11 +1216,11 @@ fn a_field_read_before_its_slot_is_written_keeps_the_old_value() {
 fn a_merged_value_is_assigned_on_every_way_in() {
     let source = |path: &str| {
         let code = fixture(path);
-        evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source
+        evmdec::decompile::decompile(&code, &as_text()).source
     };
     let helper = source("../../testdata/regress/umbrella_batch_helper.hex");
     assert!(
-        helper.contains("if (!ret_1_0) {\n            v1 = arg2;\n        } else {"),
+        helper.contains("if (ret_1_0 == 0) {\n            v1 = arg2;\n        } else {"),
         "the branch that skips the swap still hands its amount to the join"
     );
     let token = source("../../testdata/regress/minime_token.hex");
@@ -1173,7 +1237,7 @@ fn a_merged_value_is_assigned_on_every_way_in() {
 #[test]
 fn a_test_settled_on_one_way_in_is_still_made_after_a_join() {
     let code = fixture("../../testdata/regress/layerzero_dvn.hex");
-    let dvn = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
+    let dvn = evmdec::decompile::decompile(&code, &as_text()).source;
     let start = dvn.find("function func_0x176e(").expect("the batch call");
     let body = &dvn[start..start + dvn[start..].find("\n    }").unwrap()];
     let cleared = body.split("if (ret_5_0) {\n").skip(1);
@@ -1189,7 +1253,7 @@ fn a_test_settled_on_one_way_in_is_still_made_after_a_join() {
 #[test]
 fn both_ways_into_a_join_keep_their_own_call_after_it() {
     let code = fixture("../../testdata/regress/oneinch_v6.hex");
-    let router = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
+    let router = evmdec::decompile::decompile(&code, &as_text()).source;
     let start = router
         .find("function func_0x216b(")
         .expect("the swap callback");
@@ -1206,7 +1270,7 @@ fn both_ways_into_a_join_keep_their_own_call_after_it() {
 #[test]
 fn a_selector_compared_in_place_is_read_from_the_high_bytes() {
     let code = fixture("../../testdata/regress/transparent_proxy.hex");
-    let proxy = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
+    let proxy = evmdec::decompile::decompile(&code, &as_text()).source;
     assert!(
         proxy.contains("if (msg.sig != 0x4f1ef286 /* upgradeToAndCall(address,bytes) */) revert"),
         "the admin may only call the upgrade: {proxy}"
@@ -1217,7 +1281,7 @@ fn a_selector_compared_in_place_is_read_from_the_high_bytes() {
 #[test]
 fn a_call_data_word_read_in_a_helper_is_not_named_like_its_parameters() {
     let code = fixture("../../testdata/regress/oneinch_v6.hex");
-    let router = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
+    let router = evmdec::decompile::decompile(&code, &as_text()).source;
     let start = router
         .find("function func_0x216b(int256 arg0, int256 arg1)")
         .expect("the callback");
@@ -1232,7 +1296,7 @@ fn a_call_data_word_read_in_a_helper_is_not_named_like_its_parameters() {
 #[test]
 fn an_argument_is_bound_to_the_parameter_that_receives_it() {
     let code = fixture("../../testdata/regress/oneinch_v6.hex");
-    let router = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
+    let router = evmdec::decompile::decompile(&code, &as_text()).source;
     let start = router
         .find("function func_0x4e5e(")
         .expect("the call helper");
@@ -1245,7 +1309,7 @@ fn an_argument_is_bound_to_the_parameter_that_receives_it() {
 
 fn regress(name: &str) -> evmdec::decompile::Contract {
     let code = fixture(&format!("../../testdata/regress/{name}"));
-    evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default())
+    evmdec::decompile::decompile(&code, &as_text())
 }
 
 fn selectors(c: &evmdec::decompile::Contract) -> Vec<u32> {
@@ -1410,7 +1474,7 @@ fn an_old_value_is_named_where_every_use_of_it_passes() {
     assert!(named < add.find("if (uint96(").expect("the first facet test"));
     assert!(
         router.contains(
-            "if (stor_5[address(uint160(_calldata(arg4 + 32)))][ret_2_0] != 0) \
+            "if (stor_5[address(uint160(_calldata((arg4 + 32))))][ret_2_0] != 0) \
              _fail(abi.encodeWithSelector(bytes4(0xc5f2be51)));"
         ),
         "the lock is read after the permit ran"
@@ -1457,11 +1521,13 @@ fn a_helper_declares_every_stack_place_it_reads_and_returns_what_it_makes() {
     assert!(head.ends_with("internal returns (uint256, uint256) {"));
     let call = line("= func_0x11e0(").trim();
     assert!(
-        call.starts_with("(ret_10_0, ret_10_1) = func_0x11e0(_calldata(arg2 + 192), ")
-            && call.ends_with(", arg2, target, arg0, arg1, ret_1_0);"),
+        call.starts_with(
+            "unchecked { (ret_10_0, ret_10_1) = func_0x11e0(_calldata((arg2 + 192)), "
+        ) && call.ends_with(", arg2, target, arg0, arg1, ret_1_0); }"),
         "the call passes the seven places the helper reads and binds its two results: {call}"
     );
-    assert!(router.contains("return (_calldata(arg2 + 128), _word(returned_2, 0));"));
+    let both = "unchecked { return (_calldata((arg2 + 128)), _word(returned_2, 0)); }";
+    assert!(router.contains(both));
     let gauge = regress("vyper_gauge.hex").source;
     assert!(gauge.contains("function _transfer(uint256 amount, address to, address from)"));
     assert!(gauge.contains("_transfer(amount, to, msg.sender);"));
@@ -1504,7 +1570,7 @@ fn call_data_is_the_bytes_the_writes_left_under_one_pointer_name() {
     assert!(helper.contains(".deposit(arg2, address(this));"));
     let gauge = regress("vyper_gauge.hex").source;
     assert!(
-        gauge.contains("stor_21.call(abi.encodePacked(bytes4(mem[0x3c8])));"),
+        gauge.contains("address(uint160(stor_21)).call(abi.encodePacked(bytes4(mem[0x3c8])));"),
         "a call of four bytes is not a word"
     );
     let proxy = regress("swap_proxy.hex").source;
@@ -1520,7 +1586,7 @@ fn call_data_is_the_bytes_the_writes_left_under_one_pointer_name() {
     );
     let dvn = regress("layerzero_dvn.hex").source;
     assert!(
-        dvn.contains("_calldata(v3 + _calldata(v3 + 64)), ptr3);")
+        dvn.contains("_calldata((v3 + _calldata((v3 + 64)))), ptr3);")
             && dvn.contains(".call(_range(ptr3, ret_7_0 - ptr3));")
     );
 }
@@ -1618,7 +1684,7 @@ fn a_slot_read_before_an_outside_call_is_not_printed_as_read_after_it() {
         .expect("the supply is kept");
     let called = gauge[read..].find(".call(").expect("the controller") + read;
     let divided = gauge[called..]
-        .find(" / loc_240 >= loc_1c0);")
+        .find(", loc_240) >= loc_1c0);")
         .expect("the division");
     assert!(
         !gauge[read + 1..called + divided].contains("loc_240 = "),

@@ -205,9 +205,19 @@ impl Walk<'_> {
                         /* Bytes copied into a block from the call data or an answer are
                         what the block holds from then on. No store put them there, so
                         the block is memory and not the values stored in it. */
-                        if let Stmt::Copy { kind, dest, .. } = s {
+                        if let Stmt::Copy {
+                            kind, dest, src, ..
+                        } = s
+                        {
                             let own = self.own_block(*dest).filter(|_| *kind != op::MCOPY);
                             if let Some((number, _)) = own {
+                                self.seen.words.insert(Place::Block(pc, number));
+                            }
+                            /* Bytes copied out of a block are read from memory, so the
+                            block has to be there. At a fixed address the place read is a
+                            plain number, which names no block when it is walked. */
+                            let read = self.own_block(*src).filter(|_| *kind == op::MCOPY);
+                            if let Some((number, _)) = read {
                                 self.seen.words.insert(Place::Block(pc, number));
                             }
                         }

@@ -729,6 +729,15 @@ pub fn value_bits(e: ExprId) -> u32 {
     ARENA.with(|a| u32::from(a.borrow().bits[e.0 as usize]))
 }
 
+/* A place in memory the code knows comes out of memory itself, from a helper, or from a
+value a loop carries. A value with none of those in it is worked out from the call
+alone, and nothing says it lies in a block the code laid out, or past the words a
+compiler keeps for itself. */
+#[must_use]
+pub fn holds_no_pointer(e: ExprId) -> bool {
+    !is_const(e) && !holds(e, kind::MLOAD | kind::VAR | kind::ARG | kind::INT_RET)
+}
+
 pub fn holds(e: ExprId, kinds: u16) -> bool {
     ARENA.with(|a| a.borrow().kinds[e.0 as usize] & kinds != 0)
 }

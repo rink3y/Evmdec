@@ -277,7 +277,7 @@ pub fn declared_words(params: &[String]) -> Vec<(u32, Ty)> {
 /* The head words a static ABI type takes, in order, each with the type of the value it
 holds. A struct or a fixed array of static parts lies flat in the head. None for a type
 whose head is only an offset. */
-fn head_words(ty: &str) -> Option<Vec<Option<Ty>>> {
+pub(crate) fn head_words(ty: &str) -> Option<Vec<Option<Ty>>> {
     let ty = ty.trim();
     if let Some(open) = ty.strip_suffix(']').and_then(|_| ty.rfind('[')) {
         let (elem, count) = (&ty[..open], &ty[open + 1..ty.len() - 1]);
@@ -424,10 +424,18 @@ impl TypeEnv {
         }
     }
 
+    // Whether the code itself turns away a word that does not fit the argument's type.
+    #[must_use]
+    pub fn param_validated(&self, pc: usize, word: u32) -> bool {
+        let class = self.ids.get(&Loc::Param { scope: pc, word });
+        class.is_some_and(|i| self.classes[*i].flags.validated)
+    }
+
     #[must_use]
     pub fn param_proven(&self, pc: usize, word: u32) -> bool {
+        // An argument the function's own code never touches is held to no type by it.
         let class = self.ids.get(&Loc::Param { scope: pc, word });
-        class.is_none_or(|i| proven(&self.classes[*i]))
+        class.is_some_and(|i| proven(&self.classes[*i]))
     }
 
     fn hint(&mut self, loc: Option<Loc>, t: Ty) {
@@ -831,11 +839,14 @@ impl TypeEnv {
     word it turns away is the caller's argument at that place, or a word the caller was
     itself handed the place of. */
     fn decoded(&mut self, functions: &[(usize, &Lifted)], arity: impl Fn(usize) -> Option<usize>) {
+        let plain_decoders = functions.iter().filter(|(_, l)| only_decodes(l));
+        let plain_decoders: HashSet<usize> = plain_decoders.map(|(pc, _)| *pc).collect();
         loop {
             let mut found: Vec<(usize, Decoded)> = Vec::new();
             for (pc, l) in functions {
                 for site in ssa::call_sites(l, &arity) {
                     let read = self.decoders.get(&site.callee);
+                    let read = read.filter(|_| plain_decoders.contains(&site.callee));
                     let (Some(read), Some(k)) = (read, arity(site.callee)) else {
                         continue;
                     };
@@ -1104,6 +1115,11 @@ impl TypeEnv {
                 // Under an OR this mask keeps the rest of a packed word while one field is
                 // written. It says nothing about the type of what it is applied to.
                 if parent == Some(op::OR) {
+                    continue;
+                }
+                // A slot keeps short bytes at its low end, so a mask that keeps the
+                // high end of one clears a value there and is no read of bytes.
+                if bytes < 32 && matches!(expr::node(x), Node::SLoad(..)) {
                     continue;
                 }
                 let loc = self.location(x, scope);
@@ -1665,6 +1681,30 @@ fn read_through_argument(word: ExprId) -> Option<Place> {
     }
 }
 
+/* A header holds an argument to its type before anything else happens. A helper that
+does so for its caller stands for a header only where it does nothing else: it changes
+nothing, calls nothing, and fails only the way a decoder does. A helper that does the
+function's own work reads an argument where it first needs it, after it may have failed
+for something else, and what it turns away there a header would turn away too early. */
+fn only_decodes(l: &Lifted) -> bool {
+    let acts = |s: &Stmt| {
+        matches!(
+            s,
+            Stmt::SStore { .. } | Stmt::Call { .. } | Stmt::Create { .. } | Stmt::Log { .. }
+        )
+    };
+    // A decoder into memory also fails with a panic of 36 bytes where memory runs out.
+    let quiet = [U256::ZERO, U256::from_u64(36)];
+    let says = |t: &Term| match t {
+        Term::Revert { len, .. } => !expr::as_const(*len).is_some_and(|l| quiet.contains(&l)),
+        Term::Return { .. } | Term::Stop | Term::SelfDestruct(..) => true,
+        _ => false,
+    };
+    !l.nodes
+        .iter()
+        .any(|nd| nd.stmts.iter().any(acts) || says(&nd.term))
+}
+
 // The way a decoder turns a call away: a revert that says nothing.
 fn fails_with_nothing(l: &Lifted, start: usize) -> bool {
     let mut at = start;
@@ -1769,12 +1809,40 @@ fn is_word32(e: ExprId) -> bool {
     }
 }
 
-fn high_mask_bytes(m: U256) -> Option<u32> {
+pub(crate) fn high_mask_bytes(m: U256) -> Option<u32> {
     let tz = m.trailing_zeros();
     if tz == 0 || !tz.is_multiple_of(8) || tz >= 256 {
         return None;
     }
     ((m >> tz).is_low_mask() && m.bits() == 256).then(|| (256 - tz) / 8)
+}
+
+/* A file that declares a type cuts a value to it. That changes nothing only where the
+value is one of the type as it stands: the code cut it to that type, or wrote it as a
+number that fits. */
+#[must_use]
+pub(crate) fn is_cut_to(e: ExprId, t: Ty) -> bool {
+    let written = expr::as_const(e);
+    let masked_high = |bytes: u32| match expr::node(e) {
+        Node::Op(op::AND, v) => {
+            let masks = v.iter().filter_map(|m| expr::as_const(*m));
+            masks.filter_map(high_mask_bytes).any(|kept| kept <= bytes)
+        }
+        _ => written.is_some_and(|c| (c & expr::mask_bits(256 - 8 * bytes)).is_zero()),
+    };
+    let extended = |bits: u32| match expr::node(e) {
+        Node::Op(op::SIGNEXTEND, v) => expr::as_const(v[0])
+            .is_some_and(|k| k.fits_u64() && 8 * (k.low_u64() + 1) <= u64::from(bits)),
+        _ => written.is_some_and(|c| U256::signextend(U256::from(bits / 8 - 1), c) == c),
+    };
+    match t {
+        Ty::Uint(256) | Ty::Int(256) | Ty::Bytes(32) | Ty::Unknown | Ty::Conflict => true,
+        Ty::Uint(bits) => expr::value_bits(e) <= bits,
+        Ty::Address => expr::value_bits(e) <= 160,
+        Ty::Bool => expr::value_bits(e) <= 1,
+        Ty::Int(bits) => extended(bits) || expr::value_bits(e) < bits,
+        Ty::Bytes(bytes) => masked_high(bytes),
+    }
 }
 
 #[must_use]
@@ -1834,6 +1902,7 @@ mod tests {
             reprocess_count: 0,
             ret_slot: Some(2),
             entry_states: vec![],
+            loose: HashMap::new(),
             node_map: HashMap::new(),
             entry_loads: Default::default(),
             mem_writes: Default::default(),

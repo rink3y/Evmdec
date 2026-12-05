@@ -180,6 +180,8 @@ pub struct Lifted {
     pub node_map: HashMap<usize, usize>,
     pub entry_loads: MemoryReads,
     pub mem_writes: MemoryWrites,
+    // For each node, the places it reaches through an old start of free memory.
+    pub(crate) loose: HashMap<usize, Vec<Reached>>,
     /* Where the code keeps what a helper is given: for each argument by its number, how
     far down the stack it lies as the helper starts, and how far down the address to go
     back to lies. The arguments are numbered anew for the text, and this is what they
@@ -573,12 +575,20 @@ struct Mem {
     written: BTreeSet<(u64, u64)>,
     entry_loads: Rc<RefCell<MemoryReads>>,
     touched: Rc<RefCell<MemoryWrites>>,
+    // The places the node being lifted reaches through an old start of free memory.
+    loose: Rc<RefCell<Vec<Reached>>>,
     pointer_named: bool,
     // Writes made before this version may be missing from the list.
     wiped: u32,
     sized: Vec<(u32, u64)>,
     capped: Vec<(ExprId, u32)>,
     below: Vec<(ExprId, u64)>,
+    // The blocks the code took on every way here: each from its start up to its end.
+    taken: Vec<Reached>,
+    /* What the start of free memory was worked out from at some time since the code
+    last moved it, on every way here. Each still says where free memory starts, though
+    the lifter may since have given the start another name. */
+    starts: Vec<Option<ExprId>>,
 }
 
 const BIG: u64 = 1 << 40;
@@ -622,6 +632,10 @@ fn wild_base(b: ExprId) -> bool {
 
 const FIRST_BLOCK: u64 = 0x80;
 
+// A place in memory as a step from what it is worked out from, which is nothing for a
+// fixed place.
+type Reached = (Option<ExprId>, u64);
+
 /* An address that cannot reach the first allocated block is no pointer into one. It picks
 one of the words at fixed places below, so it is held to the range it can take. */
 fn scratch_index(base: ExprId) -> Option<u64> {
@@ -655,7 +669,8 @@ fn rounded_down(sum: ExprId, low: ExprId) -> Option<Vec<ExprId>> {
 }
 
 /* Sound only because an unknown pointer is unsigned and memory never wraps.
-So p + k lies at or above k. It also never points into the scratch area below 0x80.
+So p + k lies at or above k. It also never points into the scratch area below 0x80,
+unless it is worked out from the call alone, which may point anywhere.
 Code that keeps no free pointer has no blocks of its own to point into. There a computed
 address is an index into the words at fixed places, so it counts as unknown. */
 fn may_alias(
@@ -714,7 +729,8 @@ fn may_alias(
     };
     if w_wild {
         let Some(rbase) = rb else {
-            return (!allocates || roff >= 0x80) && roff + rlen > woff;
+            let anywhere = !allocates || wb.is_some_and(expr::holds_no_pointer);
+            return (anywhere || roff >= 0x80) && roff + rlen > woff;
         };
         if let (false, Some(wbase)) = (r_wild, wb) {
             if let Some(k) = above(wbase, rbase) {
@@ -725,7 +741,8 @@ fn may_alias(
     }
     if r_wild {
         let Some(wbase) = wb else {
-            return (!allocates || woff >= 0x80) && wlen.is_none_or(|l| woff + l > roff);
+            let anywhere = !allocates || rb.is_some_and(expr::holds_no_pointer);
+            return (anywhere || woff >= 0x80) && wlen.is_none_or(|l| woff + l > roff);
         };
         if let Some(rbase) = rb {
             if let Some(k) = above(rbase, wbase) {
@@ -745,6 +762,8 @@ impl Mem {
             sized: Vec::new(),
             capped: Vec::new(),
             below: Vec::new(),
+            taken: Vec::new(),
+            starts: Vec::new(),
             writes: Vec::new(),
             fresh,
             gen: 0,
@@ -752,6 +771,44 @@ impl Mem {
             written: BTreeSet::new(),
             entry_loads: Rc::default(),
             touched: Rc::default(),
+            loose: Rc::default(),
+        }
+    }
+
+    /* A place worked out from where free memory started when the code read that, at a
+    time free memory starts elsewhere. If the code took no block there on every way
+    here, a block it took since may lie on the place, and what is read or written there
+    is then that block's. The lifter takes two such places to be apart, so the place is
+    noted for the function to be refused on. */
+    fn start_names(&self) -> Vec<Option<ExprId>> {
+        let now = norm_offset(self.free_pointer_now()).0;
+        let mut names = self.starts.clone();
+        if !names.contains(&now) {
+            names.push(now);
+        }
+        names
+    }
+
+    // What the lifter knows of memory is about to go, and the name of the start with it.
+    fn remember_start(&mut self) {
+        self.starts = self.start_names();
+    }
+
+    fn note_loose(&self, base: Option<ExprId>, at: u64) {
+        let was_a_start = match base.map(expr::node) {
+            None => at >= FIRST_BLOCK,
+            Some(Node::MLoad(read, _)) => read == konst_u64(FREE_POINTER),
+            Some(_) => false,
+        };
+        if !self.pointer_named || !was_a_start {
+            return;
+        }
+        let place = (base, at);
+        let starts_there = self.start_names().contains(&base);
+        let in_a_block = |(start, end): &Reached| *start == base && at < *end;
+        let apart = starts_there || self.taken.iter().any(in_a_block);
+        if !apart && !self.loose.borrow().contains(&place) {
+            self.loose.borrow_mut().push(place);
         }
     }
 
@@ -1155,6 +1212,29 @@ impl Mem {
         None
     }
 
+    /* The code moves the start of free memory, and so takes what lay between. A block
+    is known by what its start is worked out from. Its end is known where the new start
+    is a step from the old one. Where it is worked out as the code runs, as the end a
+    helper hands back is, every step from the old start is taken to lie in the block. */
+    fn take_block(&mut self, end: ExprId) {
+        let (start, _) = norm_offset(self.free_pointer_now());
+        let (to, at) = norm_offset(end);
+        self.starts.clear();
+        // A start worked out as the code runs that is set to a fixed place is set back.
+        if start.is_some() && to.is_none() {
+            self.loose.borrow_mut().push((start, 0));
+            return;
+        }
+        let block = match to == start {
+            true => (start, at),
+            false => (start, u64::MAX),
+        };
+        // Past this many no more are kept, and a place in one of those counts as loose.
+        if !self.taken.contains(&block) && self.taken.len() < 64 {
+            self.taken.push(block);
+        }
+    }
+
     fn store(&mut self, off: ExprId, len: Option<u64>, val: MVal) {
         self.store_from(off, len, val, None)
     }
@@ -1167,6 +1247,14 @@ impl Mem {
         origin: Option<(usize, usize)>,
     ) {
         let (base, d) = norm_offset(off);
+        self.note_loose(base, d);
+        if let (None, FREE_POINTER, MVal::Word(end)) = (base, d, &val) {
+            self.take_block(*end);
+        }
+        // A write that may land on the word free memory is kept in may have moved it.
+        if base.is_some() && may_alias(base, d, len, None, FREE_POINTER, 32, self.pointer_named) {
+            self.starts.clear();
+        }
         match (base, len) {
             (None, Some(l)) => {
                 let range = (d, d.saturating_add(l));
@@ -1183,6 +1271,7 @@ impl Mem {
             });
         }
         if self.writes.len() > MAX_TRACKED_WRITES {
+            self.remember_start();
             self.writes.drain(..64);
             self.fresh = false;
             self.clobber_gen = self.gen + 1;
@@ -1232,6 +1321,8 @@ impl Mem {
 
     fn clobber(&mut self) {
         self.touched.borrow_mut().anywhere = true;
+        // What wrote anywhere may have taken memory, so no older name of the start holds.
+        self.starts.clear();
         self.writes.clear();
         self.fresh = false;
         self.gen += 1;
@@ -1249,6 +1340,7 @@ impl Mem {
 
     fn stored_bytes(&self, off: ExprId, n: u64) -> Option<ExprId> {
         let (base, d) = norm_offset(off);
+        self.note_loose(base, d);
         let mut pieces: Vec<Option<(ExprId, u64)>> = vec![None; n as usize];
         let mut copy_hit: Option<(u8, ExprId, Option<ExprId>, u64, u32)> = None;
         let mut covered = 0usize;
@@ -1576,6 +1668,7 @@ impl Mem {
     }
 
     fn forget_all(&mut self, stable: u32) {
+        self.remember_start();
         self.writes.clear();
         self.written.clear();
         self.fresh = false;
@@ -1585,6 +1678,10 @@ impl Mem {
     }
 
     fn intersect(&mut self, other: &Mem, stable: u32) -> bool {
+        let named_before = self.starts.clone();
+        self.remember_start();
+        let theirs = other.start_names();
+        self.starts.retain(|name| theirs.contains(name));
         let fresh_before = self.fresh;
         let gen_before = self.gen;
         let same = |a: &MemWrite, b: &MemWrite| {
@@ -1600,6 +1697,7 @@ impl Mem {
             && self.sized == other.sized
             && self.capped == other.capped
             && self.below == other.below
+            && self.taken == other.taken
             && self.clobber_gen == other.clobber_gen
             && self.fresh == other.fresh
             && self.written == other.written
@@ -1719,6 +1817,8 @@ impl Mem {
             theirs.min().map(|m| (*e, m.max(*n)))
         };
         self.below = self.below.iter().filter_map(bounded).collect();
+        let taken_before = self.taken.len();
+        self.taken.retain(|block| other.taken.contains(block));
         let lost = overflow > 0 || other.wiped != self.wiped;
         if lost || other.gen != self.gen || other.clobber_gen != self.clobber_gen {
             self.gen = merged_version(self.gen, other.gen, stable);
@@ -1748,6 +1848,8 @@ impl Mem {
             || wiped_before != self.wiped
             || sized_before != self.sized.len()
             || bounds_before != self.below.len()
+            || taken_before != self.taken.len()
+            || named_before.iter().any(|name| !self.starts.contains(name))
     }
 }
 
@@ -1901,7 +2003,50 @@ pub struct CalleeSummary {
     pub store_gens: Vec<u32>,
 }
 
+impl CalleeSummary {
+    fn values(&self) -> Vec<ExprId> {
+        let mut all = self.returns.clone();
+        all.extend(self.mstores.iter().flat_map(|(at, value)| [*at, *value]));
+        all.extend(
+            self.copies
+                .iter()
+                .flat_map(|(to, from, len)| [*to, *from, *len]),
+        );
+        all.extend(&self.maybe_mstores);
+        all.extend(self.hashes.iter().map(|(hash, _, _)| *hash));
+        for (test, data, _) in &self.guards {
+            all.push(*test);
+            all.extend(data.iter().flatten());
+        }
+        if let Some((at, len, data)) = &self.reverts {
+            all.extend([*at, *len]);
+            all.extend(data.iter().flatten());
+        }
+        all
+    }
+}
+
+/* What a helper does, in values its caller can be given. A caller knows storage as it
+was before the call and as it is after. What the helper read between two of its own
+stores is neither, so a helper that hands such a read on is left a call. */
 pub fn summarize(l: &Lifted) -> Option<CalleeSummary> {
+    let stores = l.nodes.iter().flat_map(|nd| nd.stmts.iter());
+    let last = stores.filter_map(|s| match s {
+        Stmt::SStore { gen, .. } => Some(*gen),
+        _ => None,
+    });
+    let last = last.max().unwrap_or(0);
+    let between =
+        |n: &Node| matches!(n, Node::SLoad(_, _, version) if (1..=last).contains(version));
+    let summary = summarized(l)?;
+    let told = summary
+        .values()
+        .into_iter()
+        .all(|e| !expr::contains(e, &between));
+    told.then_some(summary)
+}
+
+fn summarized(l: &Lifted) -> Option<CalleeSummary> {
     let mut n = l.entry;
     let mut seen = HashSet::new();
     let mut sum = CalleeSummary::default();
@@ -1953,9 +2098,11 @@ pub fn summarize(l: &Lifted) -> Option<CalleeSummary> {
             }
         }
         match &nd.term {
+            // A helper that tested something first can have failed there, with other
+            // data than it fails with at its end. Only one that tested nothing is its end.
             Term::Revert { off, len, data } if seen.len() <= 4 => {
                 sum.reverts = Some((*off, *len, data.clone()));
-                return Some(sum);
+                return sum.guards.is_empty().then_some(sum);
             }
             Term::InternalReturn(vals) => {
                 sum.returns = vals.clone();
@@ -2052,23 +2199,29 @@ pub fn summarize(l: &Lifted) -> Option<CalleeSummary> {
                     }
                 };
                 let rev = |x: usize| follow(x).is_some();
-                let payload = |x: usize| -> (Option<Vec<ExprId>>, bool) {
+                /* A failure whose data is not known word by word is not one that says
+                nothing. Stated in the caller as a bare test it would lose what it
+                says, so a helper with such a failure is not folded into its callers. */
+                let payload = |x: usize| -> Option<(Option<Vec<ExprId>>, bool)> {
                     match follow(x).map(|y| &l.nodes[y].term) {
-                        Some(Term::Revert { data, .. }) => (data.clone(), false),
-                        Some(Term::Invalid) => (None, true),
-                        _ => (None, false),
+                        Some(Term::Revert {
+                            data: None, len, ..
+                        }) => (expr::as_const(*len) == Some(U256::ZERO)).then_some((None, false)),
+                        Some(Term::Revert { data, .. }) => Some((data.clone(), false)),
+                        Some(Term::Invalid) => Some((None, true)),
+                        _ => Some((None, false)),
                     }
                 };
                 match t {
                     Some(t) if rev(*t) && !rev(*f) => {
-                        let (d, inv) = payload(*t);
+                        let (d, inv) = payload(*t)?;
                         sum.stores_and_copies_before
                             .push((sum.mstores.len(), sum.copies.len()));
                         sum.guards.push((op1(op::ISZERO, *cond), d, inv));
                         n = *f;
                     }
                     Some(t) if rev(*f) && !rev(*t) => {
-                        let (d, inv) = payload(*f);
+                        let (d, inv) = payload(*f)?;
                         sum.stores_and_copies_before
                             .push((sum.mstores.len(), sum.copies.len()));
                         sum.guards.push((*cond, d, inv));
@@ -2197,6 +2350,8 @@ impl<'a> Lifter<'a> {
     pub fn lift_from(&self, unit: &Unit, init: State) -> Lifted {
         let entry_loads = init.mem.entry_loads.clone();
         let touched = init.mem.touched.clone();
+        let loose = init.mem.loose.clone();
+        let mut loose_in: HashMap<usize, Vec<Reached>> = HashMap::new();
         let n = unit.nodes.len();
         let mut entries: Vec<Option<Entry>> = vec![None; n];
         let mut lnodes: Vec<Option<LNode>> = vec![None; n];
@@ -2255,7 +2410,10 @@ impl<'a> Lifter<'a> {
             let entry = entries[nid]
                 .clone()
                 .expect("a scheduled node has an entry state");
+            // What an earlier run of the node reached is what that run believed.
+            loose.borrow_mut().clear();
             let (mut lnode, exit) = self.run_node(unit, nid, &entry.state, &hidden);
+            loose_in.insert(nid, loose.take());
             max_args = max_args.max(exit.args_used);
             let loops = self.copy_loops.borrow();
             let mut redirect: Vec<(usize, usize)> = Vec::new();
@@ -2333,6 +2491,8 @@ impl<'a> Lifter<'a> {
                             || e.state.mem.sized != new_state.mem.sized
                             || e.state.mem.capped != new_state.mem.capped
                             || e.state.mem.below != new_state.mem.below
+                            || e.state.mem.taken != new_state.mem.taken
+                            || e.state.mem.starts != new_state.mem.starts
                             || e.state.storage != new_state.storage
                             || e.state.sgen != new_state.sgen
                             || e.state.returned != new_state.returned;
@@ -2529,6 +2689,10 @@ impl<'a> Lifter<'a> {
             reprocess_count,
             ret_slot,
             entry_states,
+            loose: loose_in
+                .into_iter()
+                .filter_map(|(unit_node, places)| Some((*map.get(&unit_node)?, places)))
+                .collect(),
             node_map: map,
             entry_loads,
             mem_writes,
@@ -4362,14 +4526,38 @@ impl Lifted {
         self.entry_loads.open_from.is_some()
     }
 
-    #[must_use]
-    pub fn entry_free_pointer(&self) -> Option<ExprId> {
-        let unit_entry = self
+    fn entry_state(&self) -> Option<&State> {
+        let entered = self
             .node_map
             .iter()
-            .find(|(_, lifted)| **lifted == self.entry)
-            .map(|(unit, _)| *unit)?;
-        let state = self.entry_states.get(unit_entry)?.as_ref()?;
+            .find(|(_, lifted)| **lifted == self.entry);
+        entered.and_then(|(unit, _)| self.entry_states.get(*unit)?.as_ref())
+    }
+
+    /* A function of a file is entered with nothing in memory but the start of free
+    memory, so only code entered that way finds in memory what the same function finds
+    in a file. */
+    #[must_use]
+    pub fn enters_on_clear_memory(&self) -> bool {
+        self.entry_state().is_some_and(|state| {
+            let pointer =
+                |w: &MemWrite| w.base.is_none() && w.off == FREE_POINTER && w.len == Some(32);
+            state.mem.fresh && state.mem.writes.iter().all(pointer)
+        })
+    }
+
+    /* Whether the code reaches memory through a place where free memory started once
+    and no longer does, and where it took no block. The text is made on the word that
+    such a place lies apart from every block, which a block taken since may not. */
+    #[must_use]
+    pub fn reaches_stale_memory(&self) -> bool {
+        let reached = self.nodes.iter().filter_map(|nd| self.loose.get(&nd.id));
+        reached.flatten().next().is_some()
+    }
+
+    #[must_use]
+    pub fn entry_free_pointer(&self) -> Option<ExprId> {
+        let state = self.entry_state()?;
         Some(
             state
                 .mem

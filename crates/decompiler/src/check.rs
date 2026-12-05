@@ -20,6 +20,9 @@ const SHOWN_CALLDATA: usize = 1024;
 const NOTED: usize = 64;
 const FOLLOWED: usize = 4;
 const DEPTH: usize = 2;
+// A compared value this close to an input is taken for the input with a constant added.
+const NEAR_BITS: u32 = 24;
+const MAX_HELD: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -46,6 +49,49 @@ pub struct Checked {
     pub unsettled: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub differs: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unproven: Option<Unproven>,
+}
+
+/* Why no difference found says little: the calls drawn never got the original to its
+end, or too few of them could be compared. Equal on such calls is not shown to be
+equal. */
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unproven {
+    NothingCompared,
+    LittleCompared,
+    NeverReturned,
+}
+
+impl std::fmt::Display for Unproven {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Unproven::NothingCompared => "no call could be compared",
+            Unproven::LittleCompared => "most calls could not be compared",
+            Unproven::NeverReturned => "no call returned",
+        })
+    }
+}
+
+impl Serialize for Unproven {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_str(self)
+    }
+}
+
+impl Checked {
+    fn left_unproven(&self, entry: &Entry) -> Option<Unproven> {
+        let compared = self.runs - self.unsettled;
+        match (&self.differs, entry.selector) {
+            (Some(_), _) => None,
+            _ if compared == 0 => Some(Unproven::NothingCompared),
+            _ if 2 * self.unsettled > self.runs => Some(Unproven::LittleCompared),
+            // A contract with no fallback answers a call it has no function for by
+            // failing, and that is all there is to compare.
+            (None, Some(_)) if self.returned == 0 => Some(Unproven::NeverReturned),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -59,6 +105,14 @@ impl Report {
     #[must_use]
     pub fn equal(&self) -> bool {
         self.functions.iter().all(|f| f.differs.is_none())
+    }
+
+    #[must_use]
+    pub fn unproven_count(&self) -> usize {
+        self.functions
+            .iter()
+            .filter(|f| f.unproven.is_some())
+            .count()
     }
 }
 
@@ -142,6 +196,27 @@ impl Input {
         found.extend(read.map(|(slot, _)| Change::Stored(*slot, other)));
         let said = answered.iter().filter(|(_, value)| *value == mine);
         found.extend(said.map(|(call, _)| Change::Answer(*call, other)));
+        if !found.is_empty() {
+            return found;
+        }
+        /* Code often holds an input against a number only after it has added to it or
+        taken from it. A compared value that lies a short way from an input is taken to
+        be that input moved, and the input is set as far from the other side. */
+        let moved = |from: U256| {
+            let by = mine.wrapping_sub(from);
+            let near = by.bits() <= NEAR_BITS || U256::ZERO.wrapping_sub(by).bits() <= NEAR_BITS;
+            (near && !by.is_zero()).then(|| other.wrapping_sub(by))
+        };
+        for (i, chunk) in arguments.iter().enumerate() {
+            let set = moved(U256::from_be_bytes(chunk));
+            found.extend(set.map(|to| Change::Argument(i, to)));
+        }
+        found.extend(moved(self.value).map(Change::Value));
+        found.extend(moved(self.timestamp).map(Change::Timestamp));
+        let read = loads
+            .iter()
+            .filter_map(|(slot, value)| Some((*slot, moved(*value)?)));
+        found.extend(read.map(|(slot, to)| Change::Stored(slot, to)));
         found
     }
 }
@@ -196,7 +271,9 @@ fn word(v: U256) -> Vec<u8> {
 }
 
 /* What an outside call answers. Random bytes would fail nearly every decoder, so most
-answers have the shapes real contracts give: nothing, a flag, a small number. */
+answers have the shapes real contracts give: nothing, a flag, a small number, a text.
+A call that fails says why as often as not, since code that hands a failure on, or
+reads its reason, is otherwise never compared on what it does with one. */
 fn answer(seed: u64, index: usize) -> (bool, Vec<u8>) {
     let label = [
         &seed.to_be_bytes()[..],
@@ -206,7 +283,12 @@ fn answer(seed: u64, index: usize) -> (bool, Vec<u8>) {
     .concat();
     let r = keccak::keccak256(&label);
     let small = |i: usize| U256::from_u64(u64::from(r[i]) * u64::from(r[i + 1]));
-    match r[0] % 8 {
+    let text = || {
+        let said = &r[8..8 + usize::from(r[7] % 24)];
+        let length = word(U256::from(said.len()));
+        [word(U256::from_u64(32)), length, padded(said.to_vec())].concat()
+    };
+    match r[0] % 12 {
         0 => (true, Vec::new()),
         1 | 2 => (true, word(U256::ONE)),
         3 => (true, word(U256::ZERO)),
@@ -216,7 +298,15 @@ fn answer(seed: u64, index: usize) -> (bool, Vec<u8>) {
             true,
             [word(small(1)), word(small(3)), word(small(5))].concat(),
         ),
-        _ => (false, Vec::new()),
+        7 => (true, text()),
+        8 => (false, Vec::new()),
+        // `Error(string)`, a panic, and bytes that are neither.
+        9 => (false, [&[0x08, 0xc3, 0x79, 0xa0][..], &text()].concat()),
+        10 => (
+            false,
+            [&[0x4e, 0x48, 0x7b, 0x71][..], &word(small(1))].concat(),
+        ),
+        _ => (false, r[..usize::from(r[7] % 32)].to_vec()),
     }
 }
 
@@ -311,10 +401,12 @@ fn run(
                 }
                 Ok(None) => continue,
                 Ok(Some(outcome)) => outcome,
-                // Running out of stack is a real halt. Every other error is a limit of this
-                // interpreter, and says nothing about the code.
-                Err(e) if e.starts_with("stack") => Outcome::Invalid,
-                Err(_) => break 'ran None,
+                /* Running out of stack is a real halt, and so is reaching for memory no
+                gas pays for or for more than a call gave back. Only the budget this
+                interpreter puts on copying is its own limit, and says nothing about
+                the code. */
+                Err(e) if e.contains("budget") => break 'ran None,
+                Err(_) => Outcome::Invalid,
             };
             let goes = |t: U256| t.as_usize().filter(|t| targets.get(*t) == Some(&true));
             let (ok, data) = match outcome {
@@ -419,25 +511,89 @@ fn pick<T: Copy>(rng: &mut Rng, from: &[T]) -> T {
     from[below(rng, from.len() as u64) as usize]
 }
 
-fn number(rng: &mut Rng, bits: u32, signed: bool) -> U256 {
+/* Where drawn values come from: chance, and the numbers the code itself is written with.
+A limit the code tests for is one of those numbers, and a value drawn at it or one to
+either side is on the edge the test decides. */
+struct Source<'a> {
+    rng: Rng,
+    held: &'a [U256],
+}
+
+impl<'a> Source<'a> {
+    fn new(seed: u64, held: &'a [U256]) -> Source<'a> {
+        Source {
+            rng: Rng::new(seed),
+            held,
+        }
+    }
+
+    // Every function is called with the same values on every run of the check.
+    fn of(entry: &Entry, held: &'a [U256]) -> Source<'a> {
+        Source::new(u64::from(entry.selector.unwrap_or(0)) ^ 0x5eed_c0de, held)
+    }
+
+    fn beside_a_held_number(&mut self) -> U256 {
+        if self.held.is_empty() {
+            return self.rng.word();
+        }
+        let held = pick(&mut self.rng, self.held);
+        match below(&mut self.rng, 3) {
+            0 => held,
+            1 => held.wrapping_add(U256::ONE),
+            _ => held.wrapping_sub(U256::ONE),
+        }
+    }
+}
+
+fn held_numbers(code: &[u8]) -> Vec<U256> {
+    let mut held: Vec<U256> = Vec::new();
+    for (at, o) in op::each(code) {
+        let len = match op::is_push(o) {
+            true => usize::from(o - op::PUSH0),
+            false => 0,
+        };
+        // A number of one byte is a place in memory or a small step, not a limit.
+        let Some(bytes) = code.get(at + 1..at + 1 + len).filter(|b| b.len() >= 2) else {
+            continue;
+        };
+        let mut word = [0u8; 32];
+        word[32 - len..].copy_from_slice(bytes);
+        let number = U256::from_be_bytes(&word);
+        // A number that names a place to jump to is where the code goes, not what it
+        // compares a value with.
+        let target = number.as_usize().and_then(|to| code.get(to)) == Some(&op::JUMPDEST);
+        if !target && !held.contains(&number) {
+            held.push(number);
+        }
+    }
+    // Long code holds more numbers than are drawn from, so they are taken from all of it.
+    let step = held.len().div_ceil(MAX_HELD).max(1);
+    let held: Vec<U256> = held.into_iter().step_by(step).collect();
+    held
+}
+
+fn number(from: &mut Source<'_>, bits: u32, signed: bool) -> U256 {
     let mask = expr::mask_bits(bits);
     let ether = U256::from_u64(1_000_000_000_000_000_000);
-    let unsigned = match below(rng, 8) {
+    let unsigned = match below(&mut from.rng, 11) {
         0 => U256::ZERO,
         1 => U256::ONE,
-        2 | 3 => U256::from_u64(below(rng, 1000)),
-        4 => ether.wrapping_mul(U256::from_u64(below(rng, 1000))) & mask,
+        2 | 3 => U256::from_u64(below(&mut from.rng, 1000)) & mask,
+        4 => ether.wrapping_mul(U256::from_u64(below(&mut from.rng, 1000))) & mask,
         5 => mask,
-        6 => U256::from_u64(rng.next_u64()) & mask,
-        _ => rng.word() & mask,
+        6 => mask.wrapping_sub(U256::ONE),
+        7 => U256::from_u64(from.rng.next_u64()) & mask,
+        8 | 9 => from.beside_a_held_number() & mask,
+        _ => from.rng.word() & mask,
     };
     if !signed {
         return unsigned;
     }
     let positive = unsigned & expr::mask_bits(bits - 1);
-    match below(rng, 3) {
+    match below(&mut from.rng, 4) {
         0 => positive,
         1 => U256::ZERO.wrapping_sub(positive),
+        2 => expr::mask_bits(bits - 1),
         _ => U256::ZERO.wrapping_sub(U256::ONE << (bits - 1)),
     }
 }
@@ -460,7 +616,8 @@ fn width(ty: &str, prefix: &str) -> Option<u32> {
 }
 
 fn fits(ty: &str, v: U256) -> Option<bool> {
-    if ty.starts_with("address") {
+    // A list of addresses is no address: its word is the place the list starts at.
+    if ty == "address" || ty == "address payable" {
         return Some(v.bits() <= 160);
     }
     if ty == "bool" {
@@ -476,29 +633,29 @@ fn fits(ty: &str, v: U256) -> Option<bool> {
     Some((v & expr::mask_bits(256 - 8 * n)).is_zero())
 }
 
-fn single(ty: &str, rng: &mut Rng, well_formed: &mut bool) -> U256 {
+fn single(ty: &str, from: &mut Source<'_>, well_formed: &mut bool) -> U256 {
     // A decoder has to refuse a word wider than its type. Some words are drawn too wide
     // on purpose so that refusal is compared too.
-    if below(rng, 16) == 0 {
-        let v = rng.value();
+    if below(&mut from.rng, 16) == 0 {
+        let v = from.rng.value();
         *well_formed &= fits(ty, v).unwrap_or(false);
         return v;
     }
     if ty.starts_with("address") {
-        return address(rng);
+        return address(&mut from.rng);
     }
     if ty == "bool" {
-        return U256::from_u64(below(rng, 2));
+        return U256::from_u64(below(&mut from.rng, 2));
     }
     if let Some(bits) = width(ty, "uint") {
-        return number(rng, bits, false);
+        return number(from, bits, false);
     }
     if let Some(bits) = width(ty, "int") {
-        return number(rng, bits, true);
+        return number(from, bits, true);
     }
     match width(ty, "bytes").filter(|n| *n <= 32) {
-        Some(n) => rng.word() & !expr::mask_bits(256 - 8 * n),
-        None => rng.value(),
+        Some(n) => from.rng.word() & !expr::mask_bits(256 - 8 * n),
+        None => from.rng.value(),
     }
 }
 
@@ -528,32 +685,36 @@ fn tuple(parts: Vec<(Vec<u8>, bool)>) -> (Vec<u8>, bool) {
 
 const MAX_FIXED: usize = 64;
 
-fn encode(ty: &str, rng: &mut Rng, well: &mut bool) -> (Vec<u8>, bool) {
+fn encode(ty: &str, from: &mut Source<'_>, well: &mut bool) -> (Vec<u8>, bool) {
     let ty = ty.trim();
     if let Some(open) = ty.rfind('[').filter(|_| ty.ends_with(']')) {
         let inner = &ty[..open];
         return match ty[open + 1..ty.len() - 1].parse::<usize>() {
             Ok(n) => tuple(
                 (0..n.min(MAX_FIXED))
-                    .map(|_| encode(inner, rng, well))
+                    .map(|_| encode(inner, from, well))
                     .collect(),
             ),
             Err(_) => {
-                let n = below(rng, 4) as usize;
-                let (items, _) = tuple((0..n).map(|_| encode(inner, rng, well)).collect());
+                let n = below(&mut from.rng, 7) as usize;
+                let (items, _) = tuple((0..n).map(|_| encode(inner, from, well)).collect());
                 ([word(U256::from(n)), items].concat(), true)
             }
         };
     }
     if let Some(inner) = ty.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
         let parts = crate::abi::split_top(inner);
-        return tuple(parts.into_iter().map(|p| encode(p, rng, well)).collect());
+        return tuple(parts.into_iter().map(|p| encode(p, from, well)).collect());
     }
     if ty == "bytes" || ty == "string" {
-        let n = pick(rng, &[0usize, 1, 31, 32, 33, 68]);
-        return ([word(U256::from(n)), padded(rng.bytes(n))].concat(), true);
+        // 65 is a signature and 100 a call with three words, which code tests for.
+        let n = pick(&mut from.rng, &[0usize, 1, 31, 32, 33, 64, 65, 68, 100]);
+        return (
+            [word(U256::from(n)), padded(from.rng.bytes(n))].concat(),
+            true,
+        );
     }
-    (word(single(ty, rng, well)), false)
+    (word(single(ty, from, well)), false)
 }
 
 fn types_of(signature: &str) -> Vec<&str> {
@@ -563,33 +724,41 @@ fn types_of(signature: &str) -> Vec<&str> {
     crate::abi::split_top(inner.unwrap_or(""))
 }
 
-fn arguments(signature: &str, rng: &mut Rng) -> (Vec<u8>, bool) {
+fn arguments(signature: &str, from: &mut Source<'_>) -> (Vec<u8>, bool) {
     let types = types_of(signature);
     // Both codes have to refuse malformed input the same way, so some calls ignore the types.
-    if below(rng, 8) == 0 {
-        let n = below(rng, types.len() as u64 + 3) as usize;
-        let mut bytes: Vec<u8> = (0..n).flat_map(|_| word(rng.value())).collect();
-        bytes.truncate(bytes.len().saturating_sub(below(rng, 3) as usize * 5));
+    if below(&mut from.rng, 8) == 0 {
+        let n = below(&mut from.rng, types.len() as u64 + 3) as usize;
+        let mut bytes: Vec<u8> = (0..n).flat_map(|_| word(from.rng.value())).collect();
+        bytes.truncate(
+            bytes
+                .len()
+                .saturating_sub(below(&mut from.rng, 3) as usize * 5),
+        );
         return (bytes, false);
     }
     let mut well = true;
-    let parts = types.into_iter().map(|t| encode(t, rng, &mut well));
-    (tuple(parts.collect()).0, well)
+    let parts: Vec<(Vec<u8>, bool)> = types
+        .into_iter()
+        .map(|t| encode(t, from, &mut well))
+        .collect();
+    (tuple(parts).0, well)
 }
 
-fn draw(entry: &Entry, rng: &mut Rng) -> Input {
+fn draw(entry: &Entry, from: &mut Source<'_>) -> Input {
     let (calldata, well_formed) = match entry.selector {
         Some(selector) => {
             let mut bytes = selector.to_be_bytes().to_vec();
-            let (drawn, well) = arguments(&entry.signature, rng);
+            let (drawn, well) = arguments(&entry.signature, from);
             bytes.extend(drawn);
             (bytes, well)
         }
         None => {
-            let n = pick(rng, &[0usize, 0, 1, 3, 4, 36]);
-            (rng.bytes(n), true)
+            let n = pick(&mut from.rng, &[0usize, 0, 1, 3, 4, 36]);
+            (from.rng.bytes(n), true)
         }
     };
+    let rng = &mut from.rng;
     let value = match below(rng, 4) {
         0 => U256::from_u64(1 + below(rng, 1_000_000_000)),
         _ => U256::ZERO,
@@ -705,11 +874,35 @@ fn still_well_formed(entry: &Entry, change: &Change) -> bool {
     plain && types.get(*i).and_then(|t| fits(t, *v)) == Some(true)
 }
 
+/* One call in four comes after others. The original is first called as its users would
+have called it, on storage nobody has written, and the call finds what those calls
+left. Storage drawn by chance is almost never what the code's own writes add up to. */
+fn drawn_call(original: &[u8], entries: &[Entry], entry: &Entry, from: &mut Source<'_>) -> Input {
+    let mut input = draw(entry, from);
+    if below(&mut from.rng, 4) != 0 {
+        return input;
+    }
+    input.unset = true;
+    for _ in 0..=below(&mut from.rng, 2) {
+        let earlier = &entries[below(&mut from.rng, entries.len() as u64) as usize];
+        let mut before = draw(earlier, from);
+        before.unset = true;
+        before.stored = input.stored.clone();
+        let left = run(original, &before, STEPS, None, None).effect;
+        let left = left.filter(|effect| effect.ok);
+        input
+            .stored
+            .extend(left.into_iter().flat_map(|effect| effect.storage));
+    }
+    input
+}
+
 pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize) -> Report {
     let mut reached = HashSet::new();
     let mut functions = Vec::new();
+    let held = held_numbers(original);
     for entry in entries {
-        let mut rng = Rng::new(u64::from(entry.selector.unwrap_or(0)) ^ 0x5eed_c0de);
+        let mut from = Source::of(entry, &held);
         let mut checked = Checked {
             signature: entry.signature.clone(),
             selector: entry.selector.map(|s| format!("0x{s:08x}")),
@@ -717,13 +910,14 @@ pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize
             returned: 0,
             unsettled: 0,
             differs: None,
+            unproven: None,
         };
         let mut queue: Vec<(Input, usize)> = Vec::new();
         let mut drawn = 0;
         while drawn < runs || !queue.is_empty() {
             let (input, depth) = queue.pop().unwrap_or_else(|| {
                 drawn += 1;
-                (draw(entry, &mut rng), 0)
+                (drawn_call(original, entries, entry, &mut from), 0)
             });
             if entry.loose && !input.well_formed {
                 continue;
@@ -778,6 +972,7 @@ pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize
                 break;
             }
         }
+        checked.unproven = checked.left_unproven(entry);
         functions.push(checked);
     }
     Report {
@@ -795,10 +990,11 @@ pub(crate) fn watched(
     runs: usize,
     seen: &mut dyn FnMut(Option<&Machine<'_>>),
 ) {
+    let held = held_numbers(code);
     for entry in entries {
-        let mut rng = Rng::new(u64::from(entry.selector.unwrap_or(0)) ^ 0x5eed_c0de);
+        let mut from = Source::of(entry, &held);
         for _ in 0..runs {
-            let input = draw(entry, &mut rng);
+            let input = drawn_call(code, entries, entry, &mut from);
             seen(None);
             run(code, &input, STEPS, None, Some(&mut |m| seen(Some(m))));
         }
@@ -818,11 +1014,11 @@ pub fn entries(original: &Contract, named: &[(u32, String)]) -> Vec<Entry> {
         let types: Vec<&str> = f.params.iter().map(|p| p.ty.as_str()).collect();
         let own = || format!("{}({})", f.name, types.join(","));
         let given = named.iter().find(|(s, _)| *s == selector);
-        // A function with no signature is built under its own name, which nothing else
-        // in the source has.
-        let stood_in = |(_, signature): &&(u32, String)| {
-            f.signature.is_none() && crate::sigs::name_of(signature) == f.name
-        };
+        /* A function the source has under the name of its selector is that function,
+        whatever name an index knows it by: the source was written without the name. */
+        let own_name = format!("func_{selector:08x}");
+        let stood_in =
+            |(_, signature): &&(u32, String)| crate::sigs::name_of(signature) == own_name;
         let stand_in = named.iter().find(stood_in).filter(|_| given.is_none());
         let signature = given
             .or(stand_in)
@@ -878,7 +1074,8 @@ pub fn against_source(
     named.sort();
     let mut entries = entries(&decompiled, &named);
     for e in &mut entries {
-        e.loose = loose && e.selector.is_some_and(|s| best.signatures.contains_key(&s));
+        let headed = e.selector.is_some_and(|s| best.signatures.contains_key(&s));
+        e.loose = loose && (headed || e.under.is_some());
     }
     let report = compare(&decompiled.info.runtime, &best.runtime, &entries, runs);
     Ok((best, report))
@@ -978,14 +1175,120 @@ mod tests {
         assert_eq!(reason(&[0x08, 0xc3, 0x79, 0xa0, 1, 2]), None);
     }
 
+    fn code(hex: &str) -> Vec<u8> {
+        crate::hex::decode(hex).expect("the hex of a test is well formed")
+    }
+
+    #[test]
+    fn a_number_drawn_for_a_type_fits_it() {
+        let held = [U256::from_u64(0x1234_5678_9abc), U256::MAX];
+        let mut from = Source::new(11, &held);
+        for bits in [8, 16, 64, 160, 256] {
+            for _ in 0..400 {
+                assert!(number(&mut from, bits, false).bits() <= bits, "uint{bits}");
+                let signed = number(&mut from, bits, true);
+                let fits = U256::signextend(U256::from(bits / 8 - 1), signed) == signed;
+                assert!(fits, "int{bits}: {}", signed.to_hex());
+            }
+        }
+    }
+
+    #[test]
+    fn a_number_the_code_is_written_with_is_drawn_with_the_one_on_each_side() {
+        let limit = U256::from_u64(0x0123_4567_89ab);
+        let written = code("6501234567890a6501234567890a65012345678900");
+        assert_eq!(held_numbers(&written).len(), 2, "a number is kept once");
+        let held = [limit];
+        let mut from = Source::new(3, &held);
+        let drawn: Vec<U256> = (0..600).map(|_| number(&mut from, 256, false)).collect();
+        let sides = [
+            limit.wrapping_sub(U256::ONE),
+            limit,
+            limit.wrapping_add(U256::ONE),
+        ];
+        assert!(sides.iter().all(|side| drawn.contains(side)));
+    }
+
+    #[test]
+    fn an_argument_compared_after_a_constant_is_taken_from_it_is_found() {
+        // Stores only when the argument less 0x123456 is 0x654321.
+        let tested = "6004356212345690036265432114601457005b600160005500";
+        let tested = code(tested);
+        let entry = Entry {
+            selector: Some(0x1122_3344),
+            signature: "f(uint256)".to_string(),
+            loose: false,
+            under: None,
+        };
+        let report = compare(&tested, &tested, &[entry], 16);
+        assert_eq!(
+            report.branches_reached, 2,
+            "0x777777 is never drawn by chance"
+        );
+    }
+
+    #[test]
+    fn a_call_is_also_made_after_the_calls_that_set_what_it_reads() {
+        // `a()` stores 0x1111, and `b()` stores again only where three times the first
+        // slot is 0x3333, which no storage drawn by chance holds.
+        let contract = |stored: &str| {
+            let written = format!(
+                "60003560e01c63aaaaaaaa14601d576000546003026133331460255700\
+                 5b611111600055005b60{stored}60015500"
+            );
+            code(&written)
+        };
+        let entry = |selector: u32, name: &str| Entry {
+            selector: Some(selector),
+            signature: format!("{name}()"),
+            loose: false,
+            under: None,
+        };
+        let entries = [entry(0xaaaa_aaaa, "a"), entry(0xbbbb_bbbb, "b")];
+        let report = compare(&contract("07"), &contract("08"), &entries, 64);
+        let said = report.functions[1].differs.as_deref().unwrap_or("");
+        assert!(said.starts_with("storage slot 0x1"), "{said}");
+    }
+
+    #[test]
+    fn a_function_no_call_gets_to_the_end_of_is_not_shown_equal() {
+        // Fails on every call.
+        let fails = code("60006000fd");
+        let entry = Entry {
+            selector: Some(0x1122_3344),
+            signature: "f()".to_string(),
+            loose: false,
+            under: None,
+        };
+        let report = compare(&fails, &fails, &[entry], 16);
+        assert!(report.equal());
+        assert_eq!(report.functions[0].unproven, Some(Unproven::NeverReturned));
+        let stops = code("600160005500");
+        assert_eq!(compare(&stops, &stops, &raw(), 16).unproven_count(), 0);
+    }
+
+    #[test]
+    fn a_word_that_places_a_list_is_not_held_to_the_type_of_its_items() {
+        assert_eq!(fits("address", U256::from_u64(0xa0)), Some(true));
+        assert_eq!(fits("address[]", U256::from_u64(0xa0)), None);
+        let entry = Entry {
+            selector: Some(0x9333_1892),
+            signature: "batch(address[],uint256)".to_string(),
+            loose: true,
+            under: None,
+        };
+        let moved = Change::Argument(0, U256::from_u64(0xa0));
+        assert!(!still_well_formed(&entry, &moved));
+    }
+
     #[test]
     fn arguments_follow_the_types_of_the_signature() {
-        let mut rng = Rng::new(7);
+        let mut from = Source::new(7, &[]);
         let mut well = true;
-        let (bytes, dynamic) = encode("(uint8,bytes)[2]", &mut rng, &mut well);
+        let (bytes, dynamic) = encode("(uint8,bytes)[2]", &mut from, &mut well);
         assert!(dynamic);
         assert_eq!(bytes.len() % 32, 0);
         assert_eq!(U256::from_be_bytes(&bytes[..32]), U256::from_u64(64));
-        assert_eq!(encode("uint256[3]", &mut rng, &mut well).0.len(), 96);
+        assert_eq!(encode("uint256[3]", &mut from, &mut well).0.len(), 96);
     }
 }

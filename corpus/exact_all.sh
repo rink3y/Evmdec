@@ -9,7 +9,7 @@ for f in "$DIR"/*.hex; do
   name=$(basename "$f" .hex)
   total=$((total+1))
   said=$("$BIN" checked "$f" 2>&1 >/dev/null); rc=$?
-  line=$(printf "%s\n" "$said" | grep "equal, branch" | head -1)
+  line=$(printf "%s\n" "$said" | grep "branch outcomes" | head -1)
   counts=$(printf "%s\n" "$said" | sed -n 's/.* \([0-9]*\) functions by name, \([0-9]*\) as plain Solidity, and \([0-9]*\) more.*/\1 \2 \3/p' | head -1)
   set -- ${counts:-0 0 0}
   named=$((named+$1)); plain=$((plain+$2)); more=$((more+$3))

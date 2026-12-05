@@ -33,14 +33,42 @@ with `DIR=sample ./corpus/verify_all.sh` and `python3 corpus/bench.py --dir samp
 `testdata/logic` holds contracts written to be decompiled, one feature to a function, each built
 with solc 0.4.26 to 0.8.39. `python3 corpus/logic.py run` decompiles every build, with and
 without names, and runs the printed file beside the bytecode. `report` then says for each
-function whether it was equal, different, or refused by the compiler, and `report --why`
-groups the reasons. `own` asks the same of the checked file. `build` compiles the sources
-again and fetches the compilers it needs.
+function whether its text was equal, whether it was kept as code and equal, different, or
+refused by the compiler, and `report --why` groups the reasons. `agree` asks solc and the
+program what each would refuse in the text every function is first given, and `report --of
+agree` shows where they part. `own` asks the same as `run` of the checked file. `build`
+compiles the sources again and fetches the compilers it needs.
+
+`python3 corpus/logic.py ratchet` holds the counts of the last `run` and `agree` against the
+ones kept in `testdata/logic/baseline.json`, and fails where a contract has more functions
+that differ, are refused or are unproven, or fewer that are equal. A contract or a step the
+kept file holds and the run lacks fails it too, and a contract the kept file does not hold
+yet is held to nothing differing. CI runs `run`, `agree` and `ratchet` on every change. A
+change that makes the counts better keeps them with `ratchet --write`, and the new file is
+part of the change. The one Vyper fixture is built with
+`pip install vyper==0.4.0`, which only `build` needs: its code and names are kept beside it.
+
+`python3 corpus/gen.py` writes contracts at random, one for each seed, and puts each
+through the same comparison. It finds what the written fixtures did not think of: a seed
+always gives the same contract, so a fault it finds is found again. `--seeds` and `--start`
+choose the seeds. The seeds that have found a fault are listed in the script, each with a
+hash of the contract it wrote then, so a change to the generator that writes another
+contract for a kept seed fails. `--found` runs those alone, and CI runs them on every
+change. A seed that finds a new fault is added to the list with the fix.
 
 `testdata/logic/min` holds one small contract for each fault that was found there. The
-tests in `crates/cli/tests/logic.rs` decompile each and run the whole printed file beside
-its code, so a fault that comes back fails a test. A new fault gets a contract there
-first, built with `python3 corpus/logic.py min`, and a test that fails until it is fixed.
+tests in `crates/cli/tests/logic.rs` decompile each twice, with the names in
+`testdata/logic/min/signatures.txt` and with none, and run the whole printed file beside
+its code, so a fault that comes back fails a test. A function kept as its code is that code
+run beside itself, which shows nothing of the text, so each test also says how many
+functions of the named file may be kept that way. A new fault gets a contract there first,
+built with `python3 corpus/logic.py min`, and a test that fails until it is fixed.
+
+`evmdec decompile` asks no compiler. What a compiler would refuse in the file it prints is
+found by the program itself, in `syntax.rs`, `sema.rs` and `depth.rs`, and a function found
+that way is printed as its exact code. The rules there are solc's, and where the two could
+part they are measured: `python3 corpus/stack.py` finds how many locals solc reaches under
+each kind of statement and fails if the program lets through one more.
 
 ## Style
 

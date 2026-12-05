@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use evmdec::decompile::{Contract, Options};
+use evmdec::decompile::{Contract, Options, Refused};
 use evmdec::fetch::{CodeCache, Policy, MAX_DEPTH};
 use evmdec::rpc::Client;
 use std::collections::BTreeMap;
@@ -48,6 +48,12 @@ struct Asked {
         help = "Name nothing by its signature: use no index and ask no service"
     )]
     no_sigs: bool,
+    #[arg(
+        long,
+        hide = true,
+        help = "For this project's tests: leave a function a compiler would refuse as the text it was given"
+    )]
+    plain: bool,
 }
 
 enum Shown {
@@ -78,6 +84,14 @@ enum Cmd {
         about = "For this project's tests: what was recovered from a contract, as JSON"
     )]
     Facts(Asked),
+    #[command(
+        hide = true,
+        about = "For this project's tests: what a compiler would refuse in a Solidity file, found without one, as JSON"
+    )]
+    Refused {
+        #[arg(help = "A Solidity file")]
+        source: PathBuf,
+    },
     #[command(
         about = "Block-level oracle: execute every basic block concretely and through the lifted IR"
     )]
@@ -204,10 +218,10 @@ fn fetch_and_decompile(
 
 fn print_check(report: &evmdec::check::Report) {
     for f in &report.functions {
-        let verdict = match (&f.differs, f.returned) {
+        let verdict = match (&f.differs, f.unproven) {
             (Some(why), _) => format!("DIFFERS: {why}"),
-            (None, 0) => "equal, never returned".to_string(),
-            (None, _) => "equal".to_string(),
+            (None, Some(why)) => format!("unproven, {why}"),
+            (None, None) => "equal".to_string(),
         };
         let unsettled = match f.unsettled {
             0 => String::new(),
@@ -218,14 +232,24 @@ fn print_check(report: &evmdec::check::Report) {
             f.signature, f.runs, f.returned
         );
     }
+    println!("{}", tally(report));
+}
+
+// A result that no call showed is said beside the count it is part of, wherever the
+// count is printed.
+fn tally(report: &evmdec::check::Report) -> String {
     let equal = report.functions.iter().filter(|f| f.differs.is_none());
-    println!(
-        "{} of {} equal, branch outcomes reached in the original: {} of {}",
+    let unproven = match report.unproven_count() {
+        0 => String::new(),
+        n => format!(" ({n} of them unproven)"),
+    };
+    format!(
+        "{} of {} equal{unproven}, branch outcomes reached in the original: {} of {}",
         equal.count(),
         report.functions.len(),
         report.branches_reached,
         report.branches
-    );
+    )
 }
 
 fn main() -> Result<()> {
@@ -246,8 +270,17 @@ fn decompiled(asked: Asked, shown: &Shown) -> Result<()> {
         depth,
         embedded,
         no_sigs,
+        plain,
     } = asked;
-    let mut opts = Options { embedded, no_sigs };
+    let refused = match plain {
+        true => Refused::LeftAsText,
+        false => Refused::KeptAsCode,
+    };
+    let mut opts = Options {
+        embedded,
+        no_sigs,
+        refused,
+    };
     let is_addr = evmdec::rpc::is_address(&input);
     let code = if is_addr {
         None
@@ -311,14 +344,7 @@ fn decompiled(asked: Asked, shown: &Shown) -> Result<()> {
                 out.kept.join(", ")
             );
         }
-        let equal = out.report.functions.iter().filter(|f| f.differs.is_none());
-        eprintln!(
-            "{} of {} equal, branch outcomes reached in the original: {} of {}",
-            equal.count(),
-            out.report.functions.len(),
-            out.report.branches_reached,
-            out.report.branches
-        );
+        eprintln!("{}", tally(&out.report));
         for f in out.report.functions.iter().filter(|f| f.differs.is_some()) {
             let why = f.differs.as_deref().unwrap_or("");
             eprintln!("{} DIFFERS: {why}", f.signature);
@@ -406,6 +432,22 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Decompile(asked) => decompiled(asked, &Shown::File)?,
         Cmd::Checked(asked) => decompiled(asked, &Shown::Checked)?,
         Cmd::Facts(asked) => decompiled(asked, &Shown::Facts)?,
+        Cmd::Refused { source } => {
+            let text = std::fs::read_to_string(&source)
+                .with_context(|| format!("reading {}", source.display()))?;
+            let found: Vec<serde_json::Value> = evmdec::sema::faults(&text)
+                .iter()
+                .map(|fault| {
+                    serde_json::json!({
+                        "from": fault.span.from,
+                        "to": fault.span.to,
+                        "message": fault.message,
+                        "relaxed": fault.needs.is_some(),
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&found)?);
+        }
         Cmd::Verify {
             file,
             runs,

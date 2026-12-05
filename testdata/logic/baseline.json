@@ -4,16 +4,16 @@
    "Abi": {
     "both": 34,
     "here": 1,
-    "neither": 769
+    "neither": 780
    },
    "Arith256": {
     "neither": 536
    },
    "ArithLegacy": {
-    "neither": 87
+    "neither": 90
    },
    "ArithUnchecked": {
-    "neither": 189
+    "neither": 197
    },
    "Bits": {
     "both": 2,
@@ -21,23 +21,23 @@
    },
    "Calls": {
     "both": 57,
-    "neither": 717
+    "neither": 728
    },
    "Dyn": {
     "both": 172,
-    "neither": 331
+    "neither": 342
    },
    "ErrArgs": {
     "both": 5,
-    "neither": 154
+    "neither": 161
    },
    "Errors08": {
     "both": 62,
-    "neither": 371
+    "neither": 378
    },
    "Fixed": {
     "both": 2,
-    "neither": 319
+    "neither": 330
    },
    "Flow": {
     "both": 43,
@@ -45,7 +45,7 @@
    },
    "Guard": {
     "both": 11,
-    "neither": 621
+    "neither": 632
    },
    "Mods": {
     "neither": 183
@@ -60,11 +60,11 @@
    },
    "Old05": {
     "both": 4,
-    "neither": 35
+    "neither": 36
    },
    "Store": {
     "both": 204,
-    "neither": 691
+    "neither": 702
    },
    "Structs": {
     "both": 42,
@@ -263,8 +263,8 @@
   },
   "named": {
    "Abi": {
-    "code": 49,
-    "equal": 353,
+    "code": 27,
+    "equal": 375,
     "unproven": 5
    },
    "Arith256": {
@@ -332,8 +332,8 @@
     "unproven": 1
    },
    "Store": {
-    "code": 210,
-    "equal": 466,
+    "code": 202,
+    "equal": 474,
     "unproven": 6
    },
    "Structs": {

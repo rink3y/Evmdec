@@ -1,6 +1,6 @@
 use crate::compiler::Kind;
 use crate::decompile::{Contract, Function, Refused};
-use crate::function::{FnKind, Mutability};
+use crate::function::{FnKind, Mutability, Param};
 use crate::{abi, exact, keccak, sema, syntax};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -5369,6 +5369,35 @@ fn fit_tested(code: &str) -> Option<&str> {
     (identifier(name) && fits).then_some(name)
 }
 
+// A test that a name lies under a number, which fails with nothing said.
+fn held_under(code: &str) -> Option<(&str, u128)> {
+    let inner = code.strip_prefix("require(")?.strip_suffix(");")?;
+    let (name, most) = inner.split_once(" < ")?;
+    Some((name, most.parse().ok()?))
+}
+
+// The tests a decoder makes fail the same way, so they stand first in any order.
+fn tests_first(code: &str) -> bool {
+    fit_tested(code).is_some() || held_under(code).is_some()
+}
+
+/* Code that takes an argument only under a number its type can hold turns away every
+word a header of that type would, with the same nothing said. That is the test of an
+enum. It stands for the header's where it is made with the first tests. */
+fn held_by_its_range(text: &str, p: &Param) -> bool {
+    let bits: u32 = match p.ty.as_str() {
+        "bool" => 1,
+        "address" => 160,
+        ty => ty
+            .strip_prefix("uint")
+            .map_or(0, |b| b.parse().unwrap_or(0)),
+    };
+    let fits = |most: u128| bits >= u128::BITS || most <= 1 << bits;
+    let mut first = doing(text).take_while(|line| tests_first(line));
+    bits > 0
+        && first.any(|line| held_under(line).is_some_and(|(n, most)| n == p.name && fits(most)))
+}
+
 // A line that only declares a value does nothing, and neither do the braces of a
 // block, so neither stands between a function's start and its first test.
 fn doing(text: &str) -> impl Iterator<Item = &str> {
@@ -5382,7 +5411,7 @@ fn doing(text: &str) -> impl Iterator<Item = &str> {
 argument does not fit, before anything else happens. Code that tests an argument only
 where it first uses it fails for another reason first, with other words. */
 fn tests_an_argument_late(text: &str) -> bool {
-    let mut after_the_first = doing(text).skip_while(|line| fit_tested(line).is_some());
+    let mut after_the_first = doing(text).skip_while(|line| tests_first(line));
     after_the_first.next().is_some() && after_the_first.any(|line| fit_tested(line).is_some())
 }
 
@@ -5398,6 +5427,11 @@ fn events_declared_twice(c: &Contract) -> BTreeSet<String> {
     let twice = declared.filter(|e| !shapes.insert(e.replace(" indexed", "")));
     let names = twice.filter_map(|e| e.split('(').next().map(str::to_string));
     names.collect()
+}
+
+fn unheld(f: &Function, text: &str) -> bool {
+    let narrow = f.unheld.iter().filter_map(|at| f.params.get(*at));
+    narrow.into_iter().any(|p| !held_by_its_range(text, p))
 }
 
 const UNHELD: &str =
@@ -5830,7 +5864,7 @@ fn unsound(
             found.push((*i, why));
         } else if outward && tests_an_argument_late(text) {
             found.push((*i, LATE_TEST.to_string()));
-        } else if outward && held && c.functions[*i].unheld {
+        } else if outward && held && unheld(&c.functions[*i], text) {
             found.push((*i, UNHELD.to_string()));
         } else if outward && held && !tests_its_length(c, &c.functions[*i]) {
             found.push((*i, SHORT_CALL.to_string()));
@@ -7244,6 +7278,23 @@ mod tests {
             tuples_declared(&tuples, "function f(uint256 a) external {"),
             ""
         );
+    }
+
+    #[test]
+    fn an_argument_held_under_a_number_its_type_holds_is_held() {
+        let text =
+            |test: &str| format!("    function f(uint8 a) external {{\n        {test}\n    }}");
+        let a = Param {
+            index: 0,
+            ty: "uint8".to_string(),
+            name: "a".to_string(),
+        };
+        assert!(held_by_its_range(&text("require(a < 4);"), &a));
+        // The code takes 256 and more, which a header would turn away.
+        assert!(!held_by_its_range(&text("require(a < 1000);"), &a));
+        assert!(!held_by_its_range(&text("require(b < 4);"), &a));
+        let late = text("total = b;\n        require(a < 4);");
+        assert!(!held_by_its_range(&late, &a));
     }
 
     #[test]

@@ -52,10 +52,10 @@ pub struct Function {
     whose code starts with free memory at the first block has one. */
     #[serde(skip)]
     pub numbered: Option<String>,
-    // A named argument narrower than a word that the code never holds to its type. A
-    // header would turn away a call the code takes.
+    // Where in `params` each named argument narrower than a word stands that the code
+    // never cuts to its type. A header would turn away a call the code may take.
     #[serde(skip)]
-    pub unheld: bool,
+    pub unheld: Vec<usize>,
     pub nodes: usize,
     pub effects: function::Effects,
     #[serde(skip)]
@@ -1002,7 +1002,7 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
             code: String::new(),
             framed: None,
             numbered: None,
-            unheld: false,
+            unheld: Vec::new(),
             nodes: l.nodes.len(),
             effects: eff,
             lifted: Some(l),
@@ -1180,7 +1180,9 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
     refine_types(&mut functions, &env);
     for f in functions.iter_mut().filter(|f| f.signature.is_some()) {
         let unheld = |p: &Param| whole_type(&p.ty).is_some() && !env.param_validated(f.pc, p.index);
-        f.unheld = f.kind == FnKind::External && f.params.iter().any(unheld);
+        let narrow = f.params.iter().enumerate().filter(|(_, p)| unheld(p));
+        let narrow = narrow.filter(|_| f.kind == FnKind::External);
+        f.unheld = narrow.map(|(at, _)| at).collect();
     }
     tick("types", &mut tt);
 

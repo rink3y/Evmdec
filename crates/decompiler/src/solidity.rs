@@ -2151,7 +2151,13 @@ fn pushed(lines: Vec<String>) -> Vec<String> {
         let pad = &lines[i][..lines[i].len() - code.len()];
         let at = |k: usize| lines.get(i + k).map(|l| l.trim_start());
         let grown = code.split_once(".length = ").and_then(|(list, rest)| {
-            let saved = rest.strip_suffix(" + 1;")?;
+            // Code built since 0.8 makes the step without a test, as its `push` does.
+            let stepped = rest.strip_suffix(';')?;
+            let wraps = stepped.strip_prefix("unchecked(");
+            let stepped = wraps
+                .and_then(|inner| inner.strip_suffix(')'))
+                .unwrap_or(stepped);
+            let saved = stepped.strip_suffix(" + 1")?;
             let read = format!("uint256 {saved} = {list}.length;");
             let just_read = out.last().is_some_and(|l| l.trim_start() == read);
             (just_read && identifier(list)).then_some((list, saved))
@@ -7144,6 +7150,12 @@ mod tests {
             pushed(grown),
             lines("    list.push(who);\n    index[who] = list.length;")
         );
+        // Code built since 0.8 makes the step in a way that wraps, as its own `push` does.
+        let wrapping = lines(
+            "    uint256 prev = list.length;\n    list.length = unchecked(prev + 1);\n    \
+             list[prev] = who;",
+        );
+        assert_eq!(pushed(wrapping), lines("    list.push(who);"));
         let read_after = lines(
             "    uint256 prev = list.length;\n    list.length = prev + 1;\n    \
              list[prev] = who;\n    at[who] = prev;",

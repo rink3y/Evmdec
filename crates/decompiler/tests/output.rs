@@ -21,6 +21,25 @@ fn bodies(code_hex: &str) -> String {
     made.functions.iter().map(|f| f.code.as_str()).collect()
 }
 
+/* The code reads where free memory starts, takes memory after, and then goes back to
+the old start. In a loop its write there lands in the block an earlier round took. Past
+a branch that takes a block on one side only, a write there lands in the block taken
+next, and a read there finds what was written to that block. The lifter takes the old
+start and the new block to be apart, so none of the three is given a text. */
+#[test]
+fn a_function_that_reaches_an_old_start_of_free_memory_is_kept_as_code() {
+    let looped = "608060405260043610601a575f3560e01c631122334414601e575b5f5ffd5b6040515f60605f5b6003831015604e57828452604084206040518060400160405290815291510191600101916026565b604051526020604051f3";
+    let branched = "60806040526004361061001d5760003560e01c631122334414610023575b60006000fd5b6024361061001d5760405160043515610040576040516040016040525b6040518060200160405260018152600782525160005260206000f3fea2646970667358221220000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f64736f6c634300081a0033";
+    let read_back = "60806040526004361061001d5760003560e01c631122334414610023575b60006000fd5b6024361061001d576040516005815260043515610044576040516040016040525b60405180602001604052600990525160005260206000f3fea2646970667358221220000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f64736f6c634300081a0033";
+    for code in [looped, branched, read_back] {
+        let code = evmdec::hex::decode(code).expect("valid hex");
+        let out = decompile(&code, &Options::default()).source;
+        let why = "Kept as the code it was. It reaches memory through a place where free \
+                   memory started once";
+        assert!(out.contains(why), "{out}");
+    }
+}
+
 #[test]
 fn a_store_that_a_later_hash_reads_stays_in_the_output() {
     let out = text(

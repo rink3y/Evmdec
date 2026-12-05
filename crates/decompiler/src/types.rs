@@ -1902,6 +1902,7 @@ mod tests {
             reprocess_count: 0,
             ret_slot: Some(2),
             entry_states: vec![],
+            loose: HashMap::new(),
             node_map: HashMap::new(),
             entry_loads: Default::default(),
             mem_writes: Default::default(),

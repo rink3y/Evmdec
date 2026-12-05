@@ -276,6 +276,11 @@ pub fn slice(l: &Lifted, entry: usize) -> Lifted {
         reprocess_count: 0,
         ret_slot: l.ret_slot,
         entry_states: Vec::new(),
+        loose: l
+            .loose
+            .iter()
+            .filter_map(|(old, places)| Some((*map.get(old)?, places.clone())))
+            .collect(),
         node_map: HashMap::new(),
         entry_loads: l.entry_loads.clone(),
         mem_writes: l.mem_writes.clone(),

@@ -5571,6 +5571,9 @@ fn reads_its_selector(text: &str) -> bool {
     text.contains("msg.sig") || whole_data || copied || first || handed
 }
 
+const OLD_START: &str = "It reaches memory through a place where free memory started once \
+                         and no longer does, which a block taken since may lie on";
+
 const OTHER_SELECTOR: &str = "Its header would answer another selector than the code does";
 
 fn answers_its_selector(f: &Function) -> bool {
@@ -5798,6 +5801,11 @@ fn unsound(
         }
         if let Some(why) = kept_another_way(c, layout, text) {
             found.push((*i, why.to_string()));
+            continue;
+        }
+        let lifted = c.functions[*i].lifted.as_ref();
+        if lifted.is_some_and(crate::lift::Lifted::reaches_stale_memory) {
+            found.push((*i, OLD_START.to_string()));
             continue;
         }
         if twice

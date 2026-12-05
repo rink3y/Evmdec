@@ -1940,33 +1940,41 @@ pub fn dead_memory_stores(stmts: &[Stmt], put_back: &HashSet<usize>) -> HashSet<
     dead
 }
 
-fn is_abi_validator(cond: ExprId) -> bool {
+/* A header holds a parameter in the head to its type, so a test of the same in the code
+is the header's and has no line of its own. That is so only of a word the header gives
+that type. A part of a struct, or a word the header takes whole, is held by the test
+alone, which then stays. For a word found through an offset, an element of an array
+say, only the test itself says it. */
+fn is_abi_validator(cond: ExprId, n: &Names) -> bool {
     let Node::Op(op::EQ, v) = expr::node(cond) else {
         return false;
     };
-    /* The type in the signature says this of a parameter in the head. For a word found
-    through an offset, an element of an array say, only the test itself says it. */
-    let is_param = |e: ExprId| match expr::node(e) {
-        Node::CallDataLoad(at) => calldata_word_index(at).is_some(),
+    let typed = |e: ExprId, held: &[&str]| match expr::node(e) {
+        Node::CallDataLoad(at) => {
+            let declared = calldata_word_index(at).and_then(|i| n.param_types.get(&i));
+            declared.is_some_and(|declared| held.contains(&declared.as_str()))
+        }
         _ => false,
     };
     let cleaned = |x: ExprId, y: ExprId| -> bool {
         match expr::node(y) {
             Node::Op(op::AND, w) => {
-                (w[0] == x && expr::as_const(w[1]) == Some(expr::mask_bits(160)))
-                    || (w[1] == x && expr::as_const(w[0]) == Some(expr::mask_bits(160)))
+                let cut = (w[0] == x && expr::as_const(w[1]) == Some(expr::mask_bits(160)))
+                    || (w[1] == x && expr::as_const(w[0]) == Some(expr::mask_bits(160)));
+                cut && typed(x, &["address", "uint160"])
             }
             Node::Op(op::ISZERO, w) => {
-                matches!(expr::node(w[0]), Node::Op(op::ISZERO, z) if z[0] == x)
+                let flag = matches!(expr::node(w[0]), Node::Op(op::ISZERO, z) if z[0] == x);
+                flag && typed(x, &["bool"])
             }
             _ => false,
         }
     };
-    (is_param(v[0]) && cleaned(v[0], v[1])) || (is_param(v[1]) && cleaned(v[1], v[0]))
+    cleaned(v[0], v[1]) || cleaned(v[1], v[0])
 }
 
 pub fn is_hidden_require(cond: ExprId, data: Option<&[ExprId]>, n: &Names) -> bool {
-    if is_abi_validator(cond) {
+    if is_abi_validator(cond, n) {
         return true;
     }
     if !n.hide_checked || n.checked.as_ref().is_some_and(|c| c.untold.contains(&cond)) {

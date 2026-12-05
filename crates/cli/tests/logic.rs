@@ -161,7 +161,12 @@ fn memory_named_by_number_holds_what_the_code_put_there() {
 
 #[test]
 fn a_part_of_a_struct_tested_where_it_is_read_is_not_tested_by_the_header() {
-    printed_file_does_what_the_code_does("Lazy", 2);
+    printed_file_does_what_the_code_does("Lazy", 0);
+}
+
+#[test]
+fn a_struct_of_fixed_parts_leaves_what_follows_it_where_the_code_reads_it() {
+    printed_file_does_what_the_code_does("Parts", 0);
 }
 
 #[test]

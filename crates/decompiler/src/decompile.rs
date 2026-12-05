@@ -948,14 +948,9 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
         };
         if let Some(sig) = &signature {
             let tys = sigs::params_of(sig);
-            // A fixed list takes a word of the call data for each of its elements.
-            let words = |ty: &String| {
-                let fixed = ty.strip_suffix(']').and_then(|t| t.rsplit_once('['));
-                fixed
-                    .and_then(|(_, count)| count.parse::<usize>().ok())
-                    .unwrap_or(1)
-            };
-            if tys.iter().map(words).sum::<usize>() >= params.len() {
+            // A fixed list takes a word of the call data for each of its elements, and
+            // a struct of fixed parts one for each part.
+            if tys.iter().map(|ty| head_size(ty) as usize).sum::<usize>() >= params.len() {
                 params = tys
                     .iter()
                     .enumerate()
@@ -1179,8 +1174,11 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
     };
     refine_types(&mut functions, &env);
     for f in functions.iter_mut().filter(|f| f.signature.is_some()) {
-        let unheld = |p: &Param| whole_type(&p.ty).is_some() && !env.param_validated(f.pc, p.index);
-        let narrow = f.params.iter().enumerate().filter(|(_, p)| unheld(p));
+        let unheld = |(at, p): &(usize, &Param)| {
+            let held = env.param_validated(f.pc, head_word(&f.params, *at));
+            whole_type(&p.ty).is_some() && !held
+        };
+        let narrow = f.params.iter().enumerate().filter(unheld);
         let narrow = narrow.filter(|_| f.kind == FnKind::External);
         f.unheld = narrow.map(|(at, _)| at).collect();
     }
@@ -2149,6 +2147,10 @@ pub fn make_names(
                     }
                     past += count.saturating_sub(1);
                 }
+                /* A struct of fixed parts lies in the head part by part. The text
+                reads each from the call data as the code does, so none has a name,
+                and what follows lies that much further on. */
+                None if head_size(&p.ty) > 1 => past += head_size(&p.ty) - 1,
                 None => {
                     n.params.insert(p.index + past, p.name.clone());
                     n.param_types.insert(p.index + past, p.ty.clone());
@@ -2521,15 +2523,23 @@ fn widen_whole_arguments(functions: &mut [Function]) {
     }
 }
 
+// The word of the call's head an argument starts at: one before it may take several.
+fn head_word(params: &[Param], at: usize) -> u32 {
+    let further = params[..at].iter().map(|p| head_size(&p.ty) - 1);
+    params[at].index + further.sum::<u32>()
+}
+
 fn refine_params(pc: usize, params: &mut [Param], env: &TypeEnv) {
-    for p in params.iter_mut() {
+    for at in 0..params.len() {
+        let word = head_word(params, at);
+        let p = &mut params[at];
         if p.ty == "address" || p.ty.starts_with("uint") {
-            if let Some(t) = env.param_type(pc, p.index) {
+            if let Some(t) = env.param_type(pc, word) {
                 p.ty = t;
             }
-        } else if p.ty == "bool" && env.param_is_numeric(pc, p.index) {
+        } else if p.ty == "bool" && env.param_is_numeric(pc, word) {
             p.ty = env
-                .param_type(pc, p.index)
+                .param_type(pc, word)
                 .unwrap_or_else(|| "uint256".to_string());
         }
     }
@@ -2537,7 +2547,11 @@ fn refine_params(pc: usize, params: &mut [Param], env: &TypeEnv) {
 
 // An argument the code cuts to a type but does not hold to it is the word it is cut from.
 fn whole_words(pc: usize, params: &mut [Param], env: &TypeEnv) {
-    for p in params.iter_mut().filter(|p| !env.param_proven(pc, p.index)) {
+    for at in 0..params.len() {
+        if env.param_proven(pc, head_word(params, at)) {
+            continue;
+        }
+        let p = &mut params[at];
         let width = |prefix: &str| {
             p.ty.strip_prefix(prefix)
                 .is_some_and(|n| n.parse::<u32>().is_ok())
@@ -3926,6 +3940,12 @@ fn calls_by_name(code: &str, name: &str) -> bool {
         let before = code[..at].chars().next_back();
         code[at + name.len()..].starts_with('(') && !before.is_some_and(word)
     })
+}
+
+// The words an argument takes at the head of a call, which is never none.
+fn head_size(ty: &str) -> u32 {
+    let words = types::head_words(ty).map_or(1, |words| words.len());
+    words.max(1) as u32
 }
 
 // A type whose values lie somewhere is written with where: a compiler takes no other.

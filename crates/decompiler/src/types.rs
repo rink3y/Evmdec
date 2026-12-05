@@ -277,7 +277,7 @@ pub fn declared_words(params: &[String]) -> Vec<(u32, Ty)> {
 /* The head words a static ABI type takes, in order, each with the type of the value it
 holds. A struct or a fixed array of static parts lies flat in the head. None for a type
 whose head is only an offset. */
-fn head_words(ty: &str) -> Option<Vec<Option<Ty>>> {
+pub(crate) fn head_words(ty: &str) -> Option<Vec<Option<Ty>>> {
     let ty = ty.trim();
     if let Some(open) = ty.strip_suffix(']').and_then(|_| ty.rfind('[')) {
         let (elem, count) = (&ty[..open], &ty[open + 1..ty.len() - 1]);

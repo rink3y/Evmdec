@@ -4963,6 +4963,7 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
     let errors_at = out.len();
     let mut written = BTreeSet::new();
     let structs = tuples(c);
+    let mut renamed: Vec<(u32, u32)> = Vec::new();
     for (i, f) in c.functions.iter().enumerate() {
         if plain.is_some_and(|p| p.public.contains(&i)) {
             continue;
@@ -4993,6 +4994,8 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
             let start = out.len();
             out.push_str(&format!("{head}{text}    }}\n\n"));
             spans.push((start, out.len(), i));
+            let code = selector(f).filter(|_| f.signature.is_none());
+            renamed.extend(code.map(|code| (written_selector(f), code)));
             continue;
         }
         let note = plain.and_then(|p| p.notes.get(&i));
@@ -5082,15 +5085,18 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
                 out.push_str(&bridged(&c.functions[i], b));
             }
             out.push_str(&format!(
-                "    function _machine(uint256 from, uint256 top) private returns (uint256 left) {{\n        \
-                 assembly {{\n{run}        }}\n    }}\n\n"
+                "    function _machine(uint256 from, uint256 top) private \
+                 returns (uint256 left) {{\n        assembly {{\n{run}        }}\n    }}\n\n"
             ));
         }
     }
     let declared = declared_names(&out);
+    let as_called =
+        (!renamed.is_empty() && reads_before_the_arguments(&out)).then(|| read_as_called(&renamed));
     for (used, helper) in HELPERS {
         if out.contains(used) {
-            out.push_str(&unshadowed(helper, &declared));
+            let read = as_called.as_deref().filter(|_| used == "_calldata(");
+            out.push_str(&unshadowed(read.unwrap_or(helper), &declared));
         }
     }
     let kept = accessors(&out, &hashed_variables(c)) + &own_code(&out, &c.info.runtime);
@@ -5566,43 +5572,61 @@ fn copies_an_argument(text: &str) -> bool {
 
 /* A function no signature is known for is written under a name made from its selector,
 and built that way it answers another selector. Its text is right as long as it does not
-look at the first four bytes of the call. */
+look at the first four bytes of the call. A read of one word of the call data is made
+right wherever it lands, by `read_as_called`. The whole of the data, a copy of it and
+the selector by name are not. */
 fn reads_its_selector(text: &str) -> bool {
     let whole_data = text.match_indices("msg.data").any(|(at, found)| {
         let after = &text[at + found.len()..];
         !after.starts_with(".length") && !after.starts_with("[4:")
     });
-    let first_word = [
-        "_calldata(0)",
-        "_calldata(0x0)",
-        "_calldata(1)",
-        "_calldata(2)",
-        "_calldata(3)",
-    ];
     let copied = text.contains("_copy_calldata(") || text.contains("calldatacopy(");
-    /* A place the caller hands in whole can be the start of the call. A place summed on
-    a number past the selector, kept in a value of the function's own, or handed to a
-    helper by its caller is taken to lie past it.
-    shortcut: a sum that wraps round the end of a word, or a place a function hands its
-    helper whole, could still land on the selector. Hold each term to 64 bits and
-    follow the helper's argument here if hostile code has to be vouched for. */
-    let helper = text.contains(") internal");
-    let handed = text.match_indices("_calldata(").any(|(at, found)| {
-        let place = &text[at + found.len()..];
-        let mut place = &place[..close_of(place).unwrap_or(0)];
-        // A sum may stand in brackets, or under the mark of a step the code does not test.
-        while let Some(inner) = ["unchecked(", "("].iter().find_map(|open| {
-            let inner = place.strip_prefix(open)?;
-            (close_of(inner)? + 1 == inner.len()).then(|| &inner[..inner.len() - 1])
-        }) {
-            place = inner;
-        }
-        let own = identifier(place) && (helper || place.starts_with(['v', 'u']));
-        let summed = split_top(place, " + ").is_some() || place.starts_with("_wrapping_add(");
-        !own && !summed && place.parse::<u64>().is_err()
-    });
-    let first = first_word.iter().any(|w| text.contains(w));
-    text.contains("msg.sig") || whole_data || copied || first || handed
+    text.contains("msg.sig") || whole_data || copied
+}
+
+// A read of a word of the call data at a place that is not a number past the selector.
+fn reads_before_the_arguments(text: &str) -> bool {
+    const READ: &str = "_calldata(";
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(READ).any(|(at, _)| {
+        let place = &text[at + READ.len()..];
+        let place = &place[..close_of(place).unwrap_or(0)];
+        !text[..at].ends_with(word) && place.parse::<u64>().map_or(true, |at| at < 4)
+    })
+}
+
+// The selector the header of a function answers once a compiler has built it.
+fn written_selector(f: &Function) -> u32 {
+    let types: Vec<&str> = f.params.iter().map(|p| p.ty.as_str()).collect();
+    keccak::selector_u32(&format!("{}({})", f.name, types.join(",")))
+}
+
+/* A function that goes by a name of its own answers another selector than its code
+did, so the first four bytes of a call to it are not the ones the code saw. A read of a
+word that reaches them is given the code's four in their place. `renamed` has, for each
+such function, the selector its header answers and the one its code did. */
+fn read_as_called(renamed: &[(u32, u32)]) -> String {
+    let known = |(written, code): &(u32, u32)| {
+        format!("        if (msg.sig == {written:#010x}) return {code:#010x};\n")
+    };
+    let known: String = renamed.iter().map(known).collect();
+    format!(
+        "    function _calldata(uint256 at) private pure returns (uint256 word) {{
+        assembly {{
+            word := calldataload(at)
+        }}
+        if (at < 4) {{
+            word &= type(uint256).max >> (8 * (4 - at));
+            word |= uint256(_called_by()) << (224 + 8 * at);
+        }}
+    }}
+
+    function _called_by() private pure returns (uint32) {{
+{known}        return uint32(msg.sig);
+    }}
+
+"
+    )
 }
 
 const OLD_START: &str = "It reaches memory through a place where free memory started once \
@@ -5611,9 +5635,7 @@ const OLD_START: &str = "It reaches memory through a place where free memory sta
 const OTHER_SELECTOR: &str = "Its header would answer another selector than the code does";
 
 fn answers_its_selector(f: &Function) -> bool {
-    let types: Vec<&str> = f.params.iter().map(|p| p.ty.as_str()).collect();
-    let printed = format!("{}({})", f.name, types.join(","));
-    f.signature.is_none() || Some(keccak::selector_u32(&printed)) == selector(f)
+    f.signature.is_none() || Some(written_selector(f)) == selector(f)
 }
 
 /* The text a function has in a draft. A helper only one function calls is written into
@@ -7397,18 +7419,26 @@ mod tests {
     }
 
     #[test]
-    fn a_place_in_the_call_the_caller_hands_in_whole_may_be_the_selector() {
-        for reads in ["x = _calldata(_calldata(4));", "x = _calldata(arg0);"] {
-            assert!(reads_its_selector(reads), "{reads}");
+    fn a_read_that_may_reach_the_selector_is_given_the_one_the_code_saw() {
+        for reads in [
+            "x = _calldata(_calldata(4));",
+            "x = _calldata(arg0);",
+            "x = _calldata(unchecked(_calldata(4) + 4));",
+            "x = _calldata(3);",
+        ] {
+            assert!(reads_before_the_arguments(reads), "{reads}");
         }
         for past in [
-            "x = _calldata(_calldata(4) + 36);",
-            "x = _calldata(36) + _calldata(v4);",
-            "x = _calldata((_calldata(4) + 4));",
-            "x = _calldata(unchecked(_calldata(4) + 4));",
+            "x = _calldata(4) + _calldata(36);",
+            "_copy_calldata(a, b, c);",
         ] {
-            assert!(!reads_its_selector(past), "{past}");
+            assert!(!reads_before_the_arguments(past), "{past}");
         }
+        let read = read_as_called(&[(0x00a7_029b, 0x1122_3344)]);
+        assert!(
+            read.contains("if (msg.sig == 0x00a7029b) return 0x11223344;"),
+            "{read}"
+        );
     }
 
     #[test]

@@ -40,6 +40,23 @@ fn a_function_that_reaches_an_old_start_of_free_memory_is_kept_as_code() {
     }
 }
 
+/* A function no name is known for answers another selector once it is built. The first
+reads the call data at a place it takes from storage, which is the start of the call
+until the second has set it, so the read is given the selector the code saw. */
+#[test]
+fn a_read_of_the_call_that_may_reach_the_selector_finds_the_one_the_code_saw() {
+    let code = evmdec::hex::decode(
+        "6080604052600436106100295760003560e01c8063112233441461002f5780635566778814610038575b60006000fd5b60005435600155005b602436106100295760043560005500fea2646970667358221220000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f64736f6c634300081a0033",
+    )
+    .expect("valid hex");
+    let out = decompile(&code, &Options::default()).source;
+    assert!(out.contains("stor_1 = _calldata(stor_0);"), "{out}");
+    assert!(
+        out.contains("if (msg.sig == 0x31113f2b) return 0x11223344;"),
+        "{out}"
+    );
+}
+
 #[test]
 fn a_store_that_a_later_hash_reads_stays_in_the_output() {
     let out = text(

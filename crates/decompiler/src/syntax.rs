@@ -359,6 +359,7 @@ const RESERVED: &[&str] = &[
     "typeof",
     "ufixed",
     "unchecked",
+    "unicode",
     "using",
     "var",
     "view",
@@ -400,7 +401,13 @@ pub fn elementary(word: &str) -> bool {
 
 #[must_use]
 pub fn reserved(word: &str) -> bool {
-    RESERVED.contains(&word) || elementary(word)
+    // `fixed128x18` and its like are kept for a type no compiler has yet.
+    let fixed_point = |digits: &str| {
+        let sizes = digits.split_once('x');
+        sizes.is_some_and(|(m, n)| m.parse::<u32>().is_ok() && n.parse::<u32>().is_ok())
+    };
+    let point = word.strip_prefix("ufixed").or(word.strip_prefix("fixed"));
+    RESERVED.contains(&word) || elementary(word) || point.is_some_and(fixed_point)
 }
 
 fn tokens(source: &str) -> Vec<(Token, Span)> {
@@ -547,10 +554,15 @@ struct Parser<'a> {
     nested: usize,
 }
 
-/* A compiler gives up on text nested deeper than this, and says so. This reader follows
-nesting on its stack as a compiler does, so it stops at the same depth, and a function
-refused for it is kept as its code. */
+/* A compiler gives up on text nested deeper than this, and says so. It counts a step for
+each of its own functions a nesting passes through, which is several for one level of
+this reader. Each kind of nesting is weighed here by at least as many, so this reader
+stops no later than a compiler, and a function refused for it is kept as its code. */
 const DEEPEST: usize = 1200;
+const STATEMENT: usize = 3;
+const VALUE: usize = 1;
+const OPERAND: usize = 5;
+const TYPE: usize = 3;
 
 /* Nesting that deep takes more stack than a thread is given by default, in this reader
 and in everything that then walks what it read. Such work is done on a stack of its own
@@ -685,6 +697,10 @@ impl Parser<'_> {
     }
 
     fn type_name(&mut self) -> Parsed<TypeName> {
+        self.inside(TYPE, Parser::type_name_inside)
+    }
+
+    fn type_name_inside(&mut self) -> Parsed<TypeName> {
         let mut ty = match self.peek() {
             Some(Token::Word(w)) if w == "mapping" => {
                 self.at += 1;
@@ -944,7 +960,7 @@ impl Parser<'_> {
     }
 
     fn unary(&mut self) -> Parsed<Expr> {
-        self.inside(Parser::unary_inside)
+        self.inside(OPERAND, Parser::unary_inside)
     }
 
     fn unary_inside(&mut self) -> Parsed<Expr> {
@@ -973,7 +989,8 @@ impl Parser<'_> {
     fn binary(&mut self, least: u8) -> Parsed<Expr> {
         let from = self.here().from;
         let mut left = self.unary()?;
-        loop {
+        // A chain is read in a loop and kept as a tree as deep as the chain is long.
+        for _ in 0..DEEPEST {
             let op = match self.peek() {
                 Some(Token::Sign(op)) => *op,
                 _ => return Ok(left),
@@ -993,9 +1010,14 @@ impl Parser<'_> {
                 span: self.since(from),
             };
         }
+        self.fault("Maximum recursion depth reached during parsing.")
     }
 
     fn expr(&mut self) -> Parsed<Expr> {
+        self.inside(VALUE, Parser::expr_inside)
+    }
+
+    fn expr_inside(&mut self) -> Parsed<Expr> {
         let from = self.here().from;
         let left = self.binary(1)?;
         if self.take_sign("?") {
@@ -1103,20 +1125,20 @@ impl Parser<'_> {
 
     fn statement(&mut self) -> Parsed<Stmt> {
         let from = self.here().from;
-        let kind = self.inside(Parser::statement_kind)?;
+        let kind = self.inside(STATEMENT, Parser::statement_kind)?;
         Ok(Stmt {
             kind,
             span: self.since(from),
         })
     }
 
-    fn inside<T>(&mut self, read: impl FnOnce(&mut Self) -> Parsed<T>) -> Parsed<T> {
-        if self.nested >= DEEPEST {
+    fn inside<T>(&mut self, weight: usize, read: impl FnOnce(&mut Self) -> Parsed<T>) -> Parsed<T> {
+        if self.nested + weight > DEEPEST {
             return self.fault("Maximum recursion depth reached during parsing.");
         }
-        self.nested += 1;
+        self.nested += weight;
         let found = read(self);
-        self.nested -= 1;
+        self.nested -= weight;
         found
     }
 

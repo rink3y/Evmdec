@@ -64,23 +64,13 @@ fn written(ty: &str, place: &str) -> Option<String> {
     }
 }
 
-const RESERVED: [&str; 40] = [
-    "address", "bool", "string", "bytes", "mapping", "function", "contract", "returns", "return",
-    "memory", "storage", "calldata", "payable", "external", "internal", "public", "private",
-    "view", "pure", "if", "else", "for", "while", "do", "break", "continue", "new", "delete",
-    "this", "super", "type", "var", "true", "false", "event", "error", "emit", "struct", "enum",
-    "assembly",
-];
-
 fn identifier(name: &str) -> bool {
     let mut letters = name.chars();
     let starts = letters
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
-    starts
-        && letters.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !RESERVED.contains(&name)
-        && !elementary(name)
+    let free = !syntax::reserved(name) && !matches!(name, "this" | "super" | "error");
+    starts && letters.all(|c| c.is_ascii_alphanumeric() || c == '_') && free
 }
 
 fn selector(f: &Function) -> Option<u32> {
@@ -749,7 +739,8 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
     };
     let lines = without_writes_before_failure(answers_kept(held_strings(lines)));
     let lines = failure_selector_read(lines);
-    let quiet_own = |name: &str| quiet_helper(c, name, &[]);
+    let walked = RefCell::default();
+    let quiet_own = |name: &str| quiet_helper(c, name, &[], &walked);
     let lines = scratch_taken_for_its_call(without_scratch_before_taking(lines), &quiet_own);
     let lines = unplaced_blocks_refused(untaken_blocks_named(ends_stated(lines), &quiet_own));
     let lines = without_dead_stores(lines);
@@ -1325,7 +1316,12 @@ fn without_dead_stores(lines: Vec<String>) -> Vec<String> {
             break;
         }
     }
-    let kept = |l: &String| written_block(l).is_none_or(|block| live.contains(block));
+    let shared = takes_in_a_loop(&lines);
+    let untaken = |block: &str| block != FIXED && placings(&lines, block).is_empty();
+    let kept = |l: &String| {
+        let stays = |block: &str| live.contains(block) || (shared && untaken(block));
+        fails_by_its_size(l) || written_block(l).is_none_or(stays)
+    };
     let kept: Vec<bool> = lines.iter().map(kept).collect();
     let mut keep = kept.into_iter();
     lines
@@ -1379,6 +1375,23 @@ fn calls_own_function(line: &str) -> bool {
     })
 }
 
+/* A copy as long as the call says reaches as far into memory as the call says, and past
+what any gas pays for it fails. Nothing reads what it wrote, and it still does that, so
+it is no write to leave out. */
+fn fails_by_its_size(line: &str) -> bool {
+    let code = line.trim_start();
+    let copied = ["_copy_calldata(", "_copy_returned(", "_copy("];
+    let handed = copied.iter().find_map(|copy| code.strip_prefix(copy));
+    let size = match handed {
+        Some(handed) => abi::split_top(&handed[..close_of(handed).unwrap_or(0)]).pop(),
+        None => code
+            .strip_prefix(RAW)
+            .and_then(|inner| split_top(&inner[..closing(inner, '[', ']')?], ":+"))
+            .map(|(_, size)| size),
+    };
+    size.is_some_and(|size| size.trim().parse::<u64>().is_err())
+}
+
 /* A block the text writes to but never reads, because what the block fed is shown by
 its values, does nothing. Its writes are left out, and its taking where it has one. */
 fn without_unread_blocks(lines: Vec<String>) -> Vec<String> {
@@ -1397,10 +1410,10 @@ fn without_unread_blocks(lines: Vec<String>) -> Vec<String> {
         });
         let to = writer.map(|w| &code[w.len() + block.len()..]);
         // The block may be named again only as the place written to, never as a value.
-        code.starts_with(&format!("{block} = _free();"))
-            || to.is_some_and(|rest| {
-                !rest.starts_with(|c: char| c.is_ascii_digit()) && !mentions(rest, block)
-            })
+        let written = to.is_some_and(|rest| {
+            !rest.starts_with(|c: char| c.is_ascii_digit()) && !mentions(rest, block)
+        });
+        code.starts_with(&format!("{block} = _free();")) || (written && !fails_by_its_size(code))
     };
     let unread = named.iter().find(|block| {
         let named = lines.iter().filter(|l| mentions(l, block));
@@ -1421,7 +1434,6 @@ holds where the taking comes first on every way to a line that names the block. 
 it does not, the taking is put back as raw memory. The function then fails to build
 and stays exact. */
 fn without_scratch_before_taking(mut lines: Vec<String>) -> Vec<String> {
-    let indent = |l: &str| l.len() - l.trim_start().len();
     let calls = |l: &String| l.contains("call(") || l.contains("call{");
     let named = lines.iter().flat_map(|l| blocks_named(l));
     let named: BTreeSet<String> = named.map(str::to_string).collect();
@@ -1435,7 +1447,7 @@ fn without_scratch_before_taking(mut lines: Vec<String>) -> Vec<String> {
             .filter(|i| named.iter().any(|t| lines[*i].trim_start().starts_with(t)))
             .collect();
         let after = |i: usize, t: usize| {
-            let inside = |l: &String| indent(l) >= indent(&lines[t]);
+            let inside = |l: &String| depth_of(l) >= depth_of(&lines[t]);
             t <= i && lines[t..=i].iter().all(inside)
         };
         let scratch = |i: usize| {
@@ -1450,7 +1462,7 @@ fn without_scratch_before_taking(mut lines: Vec<String>) -> Vec<String> {
             .filter(|i| mentions(&lines[*i], &block))
             .filter(|i| !takings.iter().any(|t| after(*i, *t)))
             .collect();
-        if loose.iter().all(|i| scratch(*i)) {
+        if loose.iter().all(|i| scratch(*i)) && !takes_in_a_loop(&lines) {
             loose.into_iter().for_each(|i| dropped[i] = true);
             continue;
         }
@@ -1485,6 +1497,19 @@ fn kept_as_values(lines: &[String], block: &str) -> bool {
         .any(|l| mentions(l, &single) || l.contains(&several))
 }
 
+fn lies_at_free_memory(lines: &[String], block: &str, first: usize) -> bool {
+    let taken = taken_unnamed(&lines[..first]) || takes_in_a_loop(lines);
+    !taken && !in_loop(lines, first) && earlier_blocks_taken(lines, block, first)
+}
+
+/* A loop that takes memory moves free memory on every round. A place the code read as
+its start before the loop is then inside what a later round took, so a block that was
+never taken can lie over one that was: its writes are not its own to drop, and it is
+not where free memory starts. */
+fn takes_in_a_loop(lines: &[String]) -> bool {
+    (0..lines.len()).any(|i| lines[i].contains("_take(") && in_loop(lines, i))
+}
+
 /* Memory taken with no block named for it moves the start of free memory past a block
 the text has no name for. A block first written after that does not lie where free
 memory then starts, so it cannot be named by reading that start. */
@@ -1504,6 +1529,21 @@ fn stands_under(lines: &[String], from: usize, to: usize) -> bool {
         && lines[from..=to]
             .iter()
             .all(|l| depth_of(l) >= depth_of(&lines[from]))
+}
+
+/* The code reads where free memory starts once, wherever that was. A line in a loop
+reads it again on every round, after the rounds before may have moved it. */
+fn in_loop(lines: &[String], at: usize) -> bool {
+    let mut depth = depth_of(&lines[at]);
+    lines[..at].iter().rev().any(|line| {
+        let outer = depth_of(line) < depth;
+        depth = depth.min(depth_of(line));
+        let code = line.trim_start();
+        outer
+            && ["while (", "do {", "for ("]
+                .iter()
+                .any(|l| code.starts_with(l))
+    })
 }
 
 // The two ways a line gives a block its place: by taking it, or as the copy of an
@@ -1569,8 +1609,7 @@ fn untaken_blocks_named(
         let (Some(first), Some(last)) = (loose.first().copied(), loose.last().copied()) else {
             continue;
         };
-        let behind = taken_unnamed(&lines[..first]) || !earlier_blocks_taken(&lines, &block, first);
-        if kept_as_values(&lines, &block) || behind {
+        if kept_as_values(&lines, &block) || !lies_at_free_memory(&lines, &block, first) {
             continue;
         }
         let placed = placings(&lines, &block);
@@ -1763,32 +1802,40 @@ fn quiet_but_for(line: &str, also: &dyn Fn(&str) -> bool) -> bool {
 // compiler writes comes near.
 const DEEPEST_HELPER: usize = 16;
 
+// The helpers a walk is inside, and what it found for each it has left. Without the
+// second a helper called from many places is walked again from each of them.
+#[derive(Default)]
+struct Walked {
+    inside: Vec<String>,
+    quiet: BTreeMap<String, bool>,
+}
+
 /* A helper of the contract leaves free memory as it found it where every line of it
 does, and every helper it calls. A failure never comes back, so it disturbs nothing that
 is read later. A helper that calls itself is not followed round. `also` names what a
-line may call beside that and still count. */
-fn quiet_helper(c: &Contract, name: &str, also: &[&str]) -> bool {
-    // The walk is handed to a test of lines as a plain closure, which can only share
-    // the list of helpers it is inside through a cell.
-    quiet_within(c, name, also, &RefCell::default())
-}
-
-fn quiet_within(c: &Contract, name: &str, also: &[&str], entered: &RefCell<Vec<String>>) -> bool {
+line may call beside that and still count. The walk is handed to a test of lines as a
+plain closure, which can only share what it has found through a cell. */
+fn quiet_helper(c: &Contract, name: &str, also: &[&str], walked: &RefCell<Walked>) -> bool {
     if ["_panic", "assert", "revert"].contains(&name) || also.contains(&name) {
         return true;
+    }
+    if let Some(known) = walked.borrow().quiet.get(name) {
+        return *known;
     }
     let helper = |f: &&Function| f.kind == FnKind::Internal && !f.inlined && f.name == name;
     let Some(f) = c.functions.iter().find(helper) else {
         return false;
     };
-    let inside = entered.borrow().iter().any(|inside| inside == name);
-    if inside || entered.borrow().len() > DEEPEST_HELPER {
+    let inside = walked.borrow().inside.iter().any(|inside| inside == name);
+    if inside || walked.borrow().inside.len() > DEEPEST_HELPER {
         return false;
     }
-    entered.borrow_mut().push(name.to_string());
-    let follows = |called: &str| quiet_within(c, called, also, entered);
+    walked.borrow_mut().inside.push(name.to_string());
+    let follows = |called: &str| quiet_helper(c, called, also, walked);
     let quiet = f.code.lines().all(|line| quiet_but_for(line, &follows));
-    entered.borrow_mut().pop();
+    let mut walked = walked.borrow_mut();
+    walked.inside.pop();
+    walked.quiet.insert(name.to_string(), quiet);
     quiet
 }
 
@@ -1876,7 +1923,6 @@ it first, where the lines between do nothing but that test and those writes, and
 of the block is known as they start. The test names the end by the block that would
 follow, which this function never takes, so it is given the end the taking states. */
 fn taken_first(lines: &[String], block: &str, first: usize, taking: usize) -> Option<Vec<String>> {
-    let indent = |l: &str| l.len() - l.trim_start().len();
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let taken = lines[taking].trim_start();
     let end = taken.strip_prefix(&format!("{block} = _free(); _take("))?;
@@ -1885,8 +1931,8 @@ fn taken_first(lines: &[String], block: &str, first: usize, taking: usize) -> Op
         .match_indices('(')
         .all(|(at, _)| !end[..at].ends_with(word));
     let between = &lines[first..taking];
-    let level = indent(&lines[taking]);
-    let inside = indent(&lines[first]) == level && between.iter().all(|l| indent(l) >= level);
+    let level = depth_of(&lines[taking]);
+    let inside = depth_of(&lines[first]) == level && between.iter().all(|l| depth_of(l) >= level);
     let calm = between.iter().all(|l| quiet(l, &["_panic"]));
     let gives = |l: &String, name: &str| {
         let left = l
@@ -2010,7 +2056,7 @@ fn scratch_taken_for_its_call(
             continue;
         };
         let later = loose.last().is_some_and(|last| *last > call);
-        let behind = taken_unnamed(&lines[..first]) || !earlier_blocks_taken(&lines, &block, first);
+        let behind = !lies_at_free_memory(&lines, &block, first);
         let again = placings(&lines, &block)
             .iter()
             .any(|t| (first..=call).contains(t));
@@ -2199,7 +2245,6 @@ other branch jumps to it. Where the jump is the last thing its branch does, and 
 other way through that branch leaves the function or the loop, the shared code is what
 follows the two branches, and is written there. */
 fn shared_tails(lines: Vec<String>) -> Vec<String> {
-    let indent = |l: &str| l.len() - l.trim_start().len();
     let leaves = |code: &str| {
         let ways = [
             "return",
@@ -2220,19 +2265,19 @@ fn shared_tails(lines: Vec<String>) -> Vec<String> {
         jump: &str,
         leaves: &dyn Fn(&str) -> bool,
     ) -> Option<Vec<usize>> {
-        let indent = |i: usize| lines[i].len() - lines[i].trim_start().len();
         let last = to.checked_sub(1).filter(|last| *last >= from)?;
         let code = lines[last].trim();
         if code == jump || leaves(code) {
             return Some(Vec::from_iter((code == jump).then_some(last)));
         }
-        let level = |i: &usize| indent(*i) <= indent(last) && label_of(&lines[*i]).is_none();
+        let depth = |i: usize| depth_of(&lines[i]);
+        let level = |i: &usize| depth(*i) <= depth(last) && label_of(&lines[*i]).is_none();
         let other = (from..last).rev().find(level)?;
         let opened = (from..other).rev().find(level)?;
         let branched = code == "}"
             && lines[other].trim() == "} else {"
             && lines[opened].trim().starts_with("if (")
-            && indent(opened) == indent(last);
+            && depth(opened) == depth(last);
         let mut jumps = ends(lines, (opened + 1, other), jump, leaves).filter(|_| branched)?;
         jumps.extend(ends(lines, (other + 1, last), jump, leaves)?);
         Some(jumps)
@@ -2242,20 +2287,20 @@ fn shared_tails(lines: Vec<String>) -> Vec<String> {
         let jump = format!("goto {name};");
         let level = |depth: usize| {
             let lines = &lines;
-            move |i: &usize| indent(&lines[*i]) <= depth && label_of(&lines[*i]).is_none()
+            move |i: &usize| depth_of(&lines[*i]) <= depth && label_of(&lines[*i]).is_none()
         };
         /* From the label outwards, to the branch whose other side jumps to it. The
         shared code runs to the end of its block. Each block around that has to end
         where the one around it does, and every way through the branch beside it has
         to leave or jump to the label, as the shared code would otherwise run after a
         branch that never reached it. */
-        let mut depth = indent(&lines[at]);
+        let mut depth = depth_of(&lines[at]);
         let end = (at + 1..lines.len()).find(level(depth))?;
         let mut close = end;
         let mut jumps: Vec<usize> = Vec::new();
         let closed = loop {
             let open = (0..at).rev().find(level(depth))?;
-            let fits = indent(&lines[open]) == depth && indent(&lines[close]) == depth;
+            let fits = depth_of(&lines[open]) == depth && depth_of(&lines[close]) == depth;
             let (beside, last) = match (lines[open].trim(), lines[close].trim()) {
                 (test, "} else {") if fits && test.starts_with("if (") => {
                     let last = (close + 1..lines.len()).find(level(depth))?;
@@ -2275,7 +2320,7 @@ fn shared_tails(lines: Vec<String>) -> Vec<String> {
                 break last;
             }
             let outer = lines.get(last + 1).filter(|l| label_of(l).is_none())?;
-            (depth, close) = (indent(outer) < depth).then(|| (indent(outer), last + 1))?;
+            (depth, close) = (depth_of(outer) < depth).then(|| (depth_of(outer), last + 1))?;
         };
         let all = (0..lines.len())
             .filter(|i| lines[*i].contains(&jump))
@@ -2285,7 +2330,7 @@ fn shared_tails(lines: Vec<String>) -> Vec<String> {
     let Some((at, end, jumps, closed, depth)) = moved else {
         return lines;
     };
-    let nearer = indent(&lines[at]) + 4 - depth;
+    let nearer = depth_of(&lines[at]) + 4 - depth;
     let mut out: Vec<String> = Vec::new();
     let mut emptied: Vec<usize> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
@@ -2297,7 +2342,7 @@ fn shared_tails(lines: Vec<String>) -> Vec<String> {
         }
         if i == closed {
             let shared = lines[at + 1..end].iter();
-            out.extend(shared.map(|l| l[nearer.min(indent(l))..].to_string()));
+            out.extend(shared.map(|l| l[nearer.min(depth_of(l))..].to_string()));
         }
     }
     // A block that held nothing but the shared code or the jump is left empty, and goes.
@@ -2308,7 +2353,7 @@ fn shared_tails(lines: Vec<String>) -> Vec<String> {
             .and_then(|t| t.strip_suffix(") {"));
         match (test, after.as_str()) {
             (Some(test), "} else {") => {
-                let pad = " ".repeat(indent(&out[at - 1]));
+                let pad = " ".repeat(depth_of(&out[at - 1]));
                 out[at - 1] = format!("{pad}if ({}) {{", negated(test));
                 out.remove(at);
             }
@@ -2328,7 +2373,6 @@ same. After a copy of the data a call gave back, code that only hands that data 
 leaves reads nothing a compiler put in memory. And a copy of the whole call data that is
 only read back whole is the call data. */
 fn copies_kept(mut lines: Vec<String>) -> Vec<String> {
-    let indent = |l: &str| l.len() - l.trim_start().len();
     let flag_test = |code: &str| {
         let test = code.strip_prefix("if (").map(|t| t.trim_start_matches('!'));
         let flag = test.and_then(|t| Some((t, numbered_name(t, "success_")?)));
@@ -2343,12 +2387,12 @@ fn copies_kept(mut lines: Vec<String>) -> Vec<String> {
         let Some(((to, size), (from, same))) = parts.filter(|(to, from)| to.1 == from.1) else {
             continue;
         };
-        let depth = indent(&lines[i]);
+        let depth = depth_of(&lines[i]);
         let leaves = |code: &str| code.starts_with("_return(") || code.starts_with("_revert(");
         let passed = |code: &str| {
             flag_test(code) || leaves(code) || matches!(code, HANDED_ON | "}" | "} else {")
         };
-        let mut after = lines[i + 1..].iter().map(|l| (indent(l), l.trim()));
+        let mut after = lines[i + 1..].iter().map(|l| (depth_of(l), l.trim()));
         let end =
             after.find(|(at, code)| *at < depth || !passed(code) || (*at == depth && leaves(code)));
         let left = end.is_some_and(|(at, code)| at == depth && leaves(code));
@@ -3131,8 +3175,7 @@ fn typed_call(
     validated: bool,
     called: &Called,
 ) -> Option<Vec<String>> {
-    let indent = |l: &str| l.len() - l.trim_start().len();
-    let depth = indent(&lines[at]);
+    let depth = depth_of(&lines[at]);
     let call = outside_call(lines[at].trim())?;
     let (flag, data) = (
         format!("success_{}", call.number),
@@ -3143,7 +3186,7 @@ fn typed_call(
         let shaped = code(at + 2) == HANDED_ON && code(at + 3) == "}";
         lines.get(at + 4..).filter(|_| shaped)?.to_vec()
     } else if code(at + 1) == format!("if ({flag}) {{") {
-        let close = (at + 2..lines.len()).find(|i| indent(&lines[*i]) <= depth)?;
+        let close = (at + 2..lines.len()).find(|i| depth_of(&lines[*i]) <= depth)?;
         let shaped = lines[close] == format!("{}}} else {{", " ".repeat(depth))
             && code(close + 1) == HANDED_ON
             && code(close + 2) == "}";
@@ -3180,7 +3223,7 @@ fn typed_call(
     }
     let tested = format!("require({}.code.length != 0);", call.target);
     let holds_code = at > 0 && lines[at - 1] == format!("{}{tested}", " ".repeat(depth));
-    let in_scope = |l: &String| l.trim().is_empty() || indent(l) >= depth;
+    let in_scope = |l: &String| l.trim().is_empty() || depth_of(l) >= depth;
     let words = rest
         .first()
         .filter(|l| in_scope(l))
@@ -3357,10 +3400,9 @@ stay within the sixteen values it can reach. A value read before it is given, or
 outside the block that gave it, is declared once at the top. */
 fn placed(text: &str, declared: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
-    let indent = |l: &str| l.len() - l.trim_start().len();
     let closes = |from: usize| {
-        let depth = indent(lines[from]);
-        let ends = |l: &&str| !l.trim().is_empty() && indent(l) < depth;
+        let depth = depth_of(lines[from]);
+        let ends = |l: &&str| !l.trim().is_empty() && depth_of(l) < depth;
         let rest = lines[from + 1..].iter().position(ends);
         rest.map_or(lines.len(), |k| from + 1 + k)
     };
@@ -3373,7 +3415,7 @@ fn placed(text: &str, declared: &str) -> String {
             let (targets, value) = lines[at].trim().split_once(" = ").unwrap_or(("", ""));
             let listed = targets.starts_with('(') && targets.ends_with(')');
             let given = targets == name || (listed && mentions(targets, name));
-            given && !mentions(value, name) && indent(lines[at]) > 8
+            given && !mentions(value, name) && depth_of(lines[at]) > 8
         };
         let uses = (0..lines.len()).filter(|i| mentions(lines[*i], name));
         let mut given_at: Vec<usize> = Vec::new();
@@ -3392,7 +3434,7 @@ fn placed(text: &str, declared: &str) -> String {
             continue;
         }
         for at in given_at {
-            let pad = " ".repeat(indent(lines[at]));
+            let pad = " ".repeat(depth_of(lines[at]));
             let here = inner.entry(at).or_default();
             here.push_str(&format!("{pad}{}\n", declaration.trim()));
         }
@@ -4474,7 +4516,6 @@ left is the body. A way out that fails needs no setting back, as failing undoes 
 A value handed back is worked out before the modifier sets the lock back, so it has to be
 one that working out cannot change. */
 fn locked(function: &str) -> Option<Lock> {
-    let indent = |l: &str| l.len() - l.trim_start().len();
     let head_end = function
         .find(" {\n")
         .filter(|_| function.starts_with("    function "))?;
@@ -4518,7 +4559,6 @@ fn locked(function: &str) -> Option<Lock> {
     };
     // The lines that set the lock back as the last thing before the function ends.
     fn last_of(lines: &[&str], reset: &str, leaves: &dyn Fn(&str) -> bool) -> Option<Vec<usize>> {
-        let indent = |l: &str| l.len() - l.trim_start().len();
         let last = lines.len().checked_sub(1)?;
         let code = lines[last].trim();
         if code == reset {
@@ -4527,8 +4567,8 @@ fn locked(function: &str) -> Option<Lock> {
         if code.starts_with("return") || leaves(code) {
             return Some(Vec::new());
         }
-        let depth = indent(lines[last]);
-        let level = |i: &usize| indent(lines[*i]) <= depth;
+        let depth = depth_of(lines[last]);
+        let level = |i: &usize| depth_of(lines[*i]) <= depth;
         let other = (0..last)
             .rev()
             .find(level)
@@ -4560,7 +4600,7 @@ fn locked(function: &str) -> Option<Lock> {
         let fixed = value.chars().all(plain) && value.match_indices('(').all(cast);
         let before = at
             .checked_sub(1)
-            .filter(|i| rest[*i].trim() == reset && indent(rest[*i]) == indent(line));
+            .filter(|i| rest[*i].trim() == reset && depth_of(rest[*i]) == depth_of(line));
         gone.push(before.filter(|_| fixed)?);
     }
     let all_rest = rest.iter().enumerate();
@@ -4902,7 +4942,13 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
     }
     if shape.events {
         let events: BTreeSet<String> = c.events.iter().filter_map(|e| declared(e)).collect();
-        for event in &events {
+        // Only the first of two a compiler takes for one is declared. No text logs
+        // either: see `events_declared_twice`.
+        let mut shapes = BTreeSet::new();
+        for event in events
+            .iter()
+            .filter(|e| shapes.insert(e.replace(" indexed", "")))
+        {
             out.push_str(&format!("    event {event};\n"));
         }
         if !events.is_empty() {
@@ -5335,6 +5381,94 @@ fn tests_an_argument_late(text: &str) -> bool {
     after_the_first.next().is_some() && after_the_first.any(|line| fit_tested(line).is_some())
 }
 
+const TWO_EVENTS: &str =
+    "It logs an event the code logs in two layouts, which a file cannot declare apart";
+
+/* Two events of one name and the same types are one to a compiler, whichever of their
+values are indexed. Code that logs one event both ways cannot have both declared, and
+text that logs it would be read against the one that is. */
+fn events_declared_twice(c: &Contract) -> BTreeSet<String> {
+    let mut shapes = BTreeSet::new();
+    let declared = c.events.iter().filter_map(|e| declared(e));
+    let twice = declared.filter(|e| !shapes.insert(e.replace(" indexed", "")));
+    let names = twice.filter_map(|e| e.split('(').next().map(str::to_string));
+    names.collect()
+}
+
+const UNHELD: &str =
+    "Its header would turn away an argument that does not fit its type, which the code takes";
+const SHORT_CALL: &str =
+    "Its header would turn away a call shorter than its arguments, which the code does not";
+
+fn lies_elsewhere(ty: &str) -> bool {
+    let parts = tuple_of(ty).map(|(tuple, _)| abi::split_top(&tuple[1..tuple.len() - 1]));
+    let part = parts.is_some_and(|parts| parts.into_iter().any(lies_elsewhere));
+    part || ty.contains("[]")
+        || ty.starts_with("bytes[")
+        || ty.starts_with("string")
+        || ty == "bytes"
+}
+
+// The words an argument takes at the head of a call: one where its data lies elsewhere.
+fn head_words(ty: &str) -> usize {
+    if lies_elsewhere(ty) {
+        return 1;
+    }
+    let (base, lists) = match tuple_of(ty) {
+        Some(split) => split,
+        None => ty.split_at(ty.find('[').unwrap_or(ty.len())),
+    };
+    let inner = match base.strip_prefix('(') {
+        Some(_) => abi::split_top(&base[1..base.len() - 1])
+            .into_iter()
+            .map(head_words)
+            .sum(),
+        None => 1,
+    };
+    let counts = lists
+        .split('[')
+        .skip(1)
+        .map(|l| l.trim_end_matches(']').parse::<usize>());
+    counts.fold(inner, |words, count| words * count.unwrap_or(1))
+}
+
+/* A header turns away a call whose data is shorter than its arguments, before anything
+else happens. The text leaves that test out as the compiler's own, which it is only
+where the code makes it among its first tests, and for the same length. A compiler that
+keeps its decoder apart hands it the length of the call and where the arguments start,
+and the decoder's first test is that one. */
+fn tests_its_length(c: &Contract, f: &Function) -> bool {
+    let head: usize = f.params.iter().map(|p| head_words(&p.ty)).sum();
+    let wanted = [
+        format!("require(msg.data.length - 4 >= {});", 32 * head),
+        format!("require(msg.data.length >= {});", 32 * head + 4),
+    ];
+    let first = |line: &&str| {
+        *line == "require(msg.value == 0);" || decoder_test(line) || fit_tested(line).is_some()
+    };
+    let lines = || f.code.lines().map(str::trim);
+    let own = lines()
+        .take_while(first)
+        .any(|line| wanted.iter().any(|w| w == line));
+    let by_decoder = || {
+        let handed = lines().find(|line| !first(line))?;
+        let (called, given) = handed.split_once("(int256(msg.data.length), 4)")?;
+        let name = called.rsplit(' ').next().filter(|_| given == ";")?;
+        let decoder = |h: &&Function| h.kind == FnKind::Internal && h.name == name;
+        let test = c
+            .functions
+            .iter()
+            .find(decoder)?
+            .code
+            .lines()
+            .next()?
+            .trim();
+        let whole = test.starts_with("require(int256(") && test.contains("arg0) - arg1");
+        Some(whole && test.ends_with(&format!(" >= {});", 32 * head)))
+    };
+    head == 0 || own || by_decoder() == Some(true)
+}
+
 const BY_SLOT: &str = "It reaches into a list slot by slot, and the list is declared item by item";
 const VYPER_MAP: &str = "Vyper keeps a mapping or a list at other slots than a Solidity file does";
 
@@ -5407,7 +5541,29 @@ fn reads_its_selector(text: &str) -> bool {
         "_calldata(3)",
     ];
     let copied = text.contains("_copy_calldata(") || text.contains("calldatacopy(");
-    text.contains("msg.sig") || whole_data || copied || first_word.iter().any(|w| text.contains(w))
+    /* A place the caller hands in whole can be the start of the call. A place summed on
+    a number past the selector, kept in a value of the function's own, or handed to a
+    helper by its caller is taken to lie past it.
+    shortcut: a sum that wraps round the end of a word, or a place a function hands its
+    helper whole, could still land on the selector. Hold each term to 64 bits and
+    follow the helper's argument here if hostile code has to be vouched for. */
+    let helper = text.contains(") internal");
+    let handed = text.match_indices("_calldata(").any(|(at, found)| {
+        let place = &text[at + found.len()..];
+        let mut place = &place[..close_of(place).unwrap_or(0)];
+        // A sum may stand in brackets, or under the mark of a step the code does not test.
+        while let Some(inner) = ["unchecked(", "("].iter().find_map(|open| {
+            let inner = place.strip_prefix(open)?;
+            (close_of(inner)? + 1 == inner.len()).then(|| &inner[..inner.len() - 1])
+        }) {
+            place = inner;
+        }
+        let own = identifier(place) && (helper || place.starts_with(['v', 'u']));
+        let summed = split_top(place, " + ").is_some() || place.starts_with("_wrapping_add(");
+        !own && !summed && place.parse::<u64>().is_err()
+    });
+    let first = first_word.iter().any(|w| text.contains(w));
+    text.contains("msg.sig") || whole_data || copied || first || handed
 }
 
 const OTHER_SELECTOR: &str = "Its header would answer another selector than the code does";
@@ -5479,6 +5635,9 @@ fn with_reading_notes(text: String) -> String {
                 .is_some_and(|name| name.starts_with("stor_"))
     });
     let returns = lines().any(|l| l.starts_with("    function ") && l.contains(" returns ("));
+    let marked = lines().any(|l| {
+        l.starts_with("    event ") && l.contains(" indexed") && !l.ends_with(" anonymous;")
+    });
     let mut notes: Vec<String> = Vec::new();
     match unnamed.count() {
         0 => {}
@@ -5498,6 +5657,13 @@ fn with_reading_notes(text: String) -> String {
         notes.push(
             "// - A variable named `stor_N` is the one at slot N. No function names it, and its\n\
              //   type is worked out from use."
+                .to_string(),
+        );
+    }
+    if marked {
+        notes.push(
+            "// - Which values of an event are `indexed` is not in its name. They are worked out\n\
+             //   from how the code logs it, and where more than one choice fits the first is taken."
                 .to_string(),
         );
     }
@@ -5608,6 +5774,13 @@ pub fn draft(c: &Contract, name: &str) -> String {
             .map(|(i, _)| i)
     };
     let trace = std::env::var_os("EVMDEC_RAISE_TRACE").is_some();
+    /* A header holds each argument to its type and the call to the length of its
+    arguments. Code from before 0.8 and Vyper do so their own way, and their files are
+    compared on the calls a caller would make. Other code is held to both. */
+    let first_strict = crate::compiler::Version::new(0, 8, 0);
+    let older = c.compiler.version.is_some_and(|v| v < first_strict)
+        || c.compiler.below.is_some_and(|v| v <= first_strict);
+    let validating = c.compiler.kind != Kind::Vyper && !older;
     // Each time round a function is given more room or leaves the plain ones.
     for _ in 0..4 * c.functions.len() + 8 {
         crate::clock::check();
@@ -5661,7 +5834,9 @@ pub fn draft(c: &Contract, name: &str) -> String {
         let named = c.functions.iter().enumerate().filter_map(misnamed);
         let mut unsound: Vec<(usize, String)> =
             named.map(|i| (i, OTHER_SELECTOR.to_string())).collect();
-        let mirrors = |name: &str| quiet_helper(c, name, &TAKES);
+        let walked = RefCell::default();
+        let mirrors = |name: &str| quiet_helper(c, name, &TAKES, &walked);
+        let twice = events_declared_twice(c);
         for (from, to, i) in draft.spans.iter().filter(|(_, _, i)| plain.contains(i)) {
             let text = draft.text.get(*from..*to).unwrap_or_default();
             let outward = c.functions[*i].kind == FnKind::External;
@@ -5672,6 +5847,13 @@ pub fn draft(c: &Contract, name: &str) -> String {
             }
             if let Some(why) = kept_another_way(c, &layout.text, text) {
                 unsound.push((*i, why.to_string()));
+                continue;
+            }
+            if twice
+                .iter()
+                .any(|event| text.contains(&format!("emit {event}(")))
+            {
+                unsound.push((*i, TWO_EVENTS.to_string()));
                 continue;
             }
             let renamed = outward && c.functions[*i].signature.is_none();
@@ -5689,6 +5871,10 @@ pub fn draft(c: &Contract, name: &str) -> String {
                 unsound.push((*i, why));
             } else if outward && tests_an_argument_late(text) {
                 unsound.push((*i, LATE_TEST.to_string()));
+            } else if outward && validating && c.functions[*i].unheld {
+                unsound.push((*i, UNHELD.to_string()));
+            } else if outward && validating && !tests_its_length(c, &c.functions[*i]) {
+                unsound.push((*i, SHORT_CALL.to_string()));
             }
         }
         if faults.is_empty() && unsound.is_empty() {
@@ -7040,6 +7226,24 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_as_long_as_the_call_says_is_kept_though_nothing_reads_it() {
+        let line = |code: &str| format!("        {code}");
+        let filled = vec![
+            line("ptr1 = _free(); _take(ptr1 + (a << 5) + 32);"),
+            line("_store(ptr1, a);"),
+            line("_copy_calldata(ptr1 + 32, msg.data.length, a << 5);"),
+            line("return a;"),
+        ];
+        assert_eq!(without_unread_blocks(filled.clone()), filled);
+        let fixed = vec![
+            line("ptr1 = _free(); _take(ptr1 + 64);"),
+            line("_copy_calldata(ptr1, 4, 64);"),
+            line("return a;"),
+        ];
+        assert_eq!(without_unread_blocks(fixed), vec![line("return a;")]);
+    }
+
+    #[test]
     fn a_write_a_hash_a_log_or_a_new_contract_reads_is_kept() {
         let line = |code: &str| format!("        {code}");
         for reader in [
@@ -7054,6 +7258,50 @@ mod tests {
         // The word a byte is taken from is a value, and no place in memory.
         let unread = vec![line("mem[0x0] = 7;"), line("x = _byte(31, 0);")];
         assert_eq!(without_dead_stores(unread), vec![line("x = _byte(31, 0);")]);
+    }
+
+    #[test]
+    fn an_argument_takes_as_many_words_of_the_head_as_it_has_fixed_parts() {
+        let words = [
+            ("uint256", 1),
+            ("bytes", 1),
+            ("uint256[]", 1),
+            ("uint256[3]", 3),
+            ("uint256[2][3]", 6),
+            ("(address,uint256,uint64,bool)", 4),
+            ("(uint256,uint256[])", 1),
+            ("(uint256,uint256)[2]", 4),
+        ];
+        for (ty, head) in words {
+            assert_eq!(head_words(ty), head, "{ty}");
+        }
+    }
+
+    #[test]
+    fn a_place_in_the_call_the_caller_hands_in_whole_may_be_the_selector() {
+        for reads in ["x = _calldata(_calldata(4));", "x = _calldata(arg0);"] {
+            assert!(reads_its_selector(reads), "{reads}");
+        }
+        for past in [
+            "x = _calldata(_calldata(4) + 36);",
+            "x = _calldata(36) + _calldata(v4);",
+            "x = _calldata((_calldata(4) + 4));",
+            "x = _calldata(unchecked(_calldata(4) + 4));",
+        ] {
+            assert!(!reads_its_selector(past), "{past}");
+        }
+    }
+
+    #[test]
+    fn a_block_first_written_in_a_loop_is_not_named() {
+        let looped = vec![
+            "        while (v1 < 3) {".to_string(),
+            "            mem[ptr1] = v1;".to_string(),
+            "            v2 = mem[ptr1];".to_string(),
+            "        }".to_string(),
+        ];
+        let named = untaken_blocks_named(looped.clone(), &|_| false);
+        assert_eq!(named, looped);
     }
 
     #[test]

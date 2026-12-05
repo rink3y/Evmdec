@@ -3410,8 +3410,16 @@ impl<'a> Printer<'a> {
             } = s
             {
                 let name = emit::fmt_slot(*key, self.names, emit::SlotSpace::Persistent);
-                self.stored.retain(|(_, _, nm, _, _)| *nm != name);
+                // A slot worked out as the code runs may be the one another name stands
+                // for, so what every name was given is no longer known.
+                let any = !expr::is_const(*key);
                 let mut fw = self.names.forwarded.borrow_mut();
+                for (_, _, held, value, _) in &self.stored {
+                    if any || *held == name {
+                        fw.remove(value);
+                    }
+                }
+                self.stored.retain(|(_, _, nm, _, _)| !any && *nm != name);
                 fw.retain(|_, nm| *nm != name);
                 if named_by_its_slot(*val) {
                     self.stored.push((n, i, name.clone(), *val, *key));

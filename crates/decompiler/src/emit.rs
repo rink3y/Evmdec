@@ -2648,7 +2648,7 @@ pub fn fmt_mem_word(off: ExprId, n: &Names) -> String {
         return name;
     }
     if n.layout != MappingLayout::Vyper {
-        return format!("mem[{}]", fmt_mem_off(off, n));
+        return format!("mem[{}]", fmt_place(off, n));
     }
     let local = |c: U256| {
         (c.fits_u64() && c.low_u64() >= 2 * WORD && c.low_u64().is_multiple_of(WORD))
@@ -2668,7 +2668,7 @@ pub fn fmt_mem_word(off: ExprId, n: &Names) -> String {
             .zip(scaled(base))
             .map(|(name, index)| format!("{name}[{}]", fmt_expr(index, n))),
     };
-    named.unwrap_or_else(|| format!("mem[{}]", fmt_mem_off(off, n)))
+    named.unwrap_or_else(|| format!("mem[{}]", fmt_place(off, n)))
 }
 
 // A place is spelled the way a store to it spells it, so one buffer has one spelling.
@@ -2901,7 +2901,20 @@ fn fmt_bytes_range(off: ExprId, len: ExprId, n: &Names) -> String {
     }
 }
 
+/* A place worked out from the call alone may be any place: in a block the text names
+elsewhere, or among the words a compiler keeps for itself. Text that reads or writes
+there says what the code says only in memory laid out as the code's is, so the place is
+marked with a name no file declares and the function stays exact. */
 pub fn fmt_mem_off(off: ExprId, n: &Names) -> String {
+    let named = n.memory == Memory::Named && n.layout != MappingLayout::Vyper;
+    let in_block = block_ref(off, n).is_some() || block_started(off, n).is_some();
+    match named && !in_block && expr::holds_no_pointer(off) {
+        true => format!("anywhere({})", fmt_place(off, n)),
+        false => fmt_place(off, n),
+    }
+}
+
+fn fmt_place(off: ExprId, n: &Names) -> String {
     let off = framed_at(off, n);
     match (expr::as_const(off), block_ref(off, n)) {
         (Some(_), Some((number, offset))) => fmt_block_ref(number, offset),
@@ -4738,11 +4751,15 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
             off, val, width, ..
         } => {
             n.answers.borrow_mut().remove(off);
+            // Memory kept by number is the code's own, and so is where it says free
+            // memory starts, which the code may also move back.
             if is_free_pointer(*off) && n.memory == Memory::Numbered {
-                return format!("_take({});", fmt_number(*val, 0, n));
+                return format!("_store(0x40, {});", fmt_number(*val, 0, n));
             }
+            // A start worked out from the call alone is no block taken.
+            let taken = !expr::holds_no_pointer(*val);
             // Only code that keeps the start of free memory there takes a block by this.
-            if is_free_pointer(*off) && n.blocks.is_some() {
+            if is_free_pointer(*off) && n.blocks.is_some() && taken {
                 /* A start the blocks do not account for is still where free memory
                 starts from here on, and what is taken later lies past it. Left out,
                 the next block would be laid over the one this store closes. */
@@ -4776,7 +4793,7 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
                 return format!("{ahead}{store}({at}, {word});");
             }
             if *width == 1 {
-                format!("mem8[{}] = {};", fmt_mem_off(*off, n), fmt_expr(*val, n))
+                format!("mem8[{}] = {};", fmt_place(*off, n), fmt_expr(*val, n))
             } else if let Some(selector) = stored_selector(*off, *val, n) {
                 format!("{} = {selector};", fmt_mem_word(*off, n))
             } else if let Some(name) = scalar_word(*off, n) {
@@ -5121,9 +5138,10 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
             }
             if let Some(copier) = copier.filter(|_| owned_memory(*dest, n)) {
                 // Only a copy within memory reads from a place in it.
-                let from = match n.memory == Memory::Framed && *kind != op::MCOPY {
-                    true => fmt_expr(*src, n),
-                    false => fmt_mem_off(*src, n),
+                let from = match (*kind == op::MCOPY, n.memory == Memory::Framed) {
+                    (true, _) => fmt_mem_off(*src, n),
+                    (false, true) => fmt_expr(*src, n),
+                    (false, false) => fmt_place(*src, n),
                 };
                 let to = fmt_mem_off(*dest, n);
                 return format!("{ahead}{copier}({to}, {from}, {});", fmt_expr(*len, n));

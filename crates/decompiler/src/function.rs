@@ -340,35 +340,40 @@ pub fn effects(l: &Lifted) -> Effects {
     e
 }
 
+/* A function that takes no ether turns it away on every way through it that a caller
+could tell from failing with nothing said: whatever else it did before the test is
+undone with it. A test on some ways only turns away only the calls that take them, where
+a header that takes no ether would turn away all. */
 pub fn is_nonpayable(l: &Lifted) -> bool {
-    for nd in &l.nodes {
-        if let Term::Branch { cond, t, f } = &nd.term {
-            let n = expr::node(*cond);
-            let reverts = |x: Option<usize>| {
-                x.is_none_or(|x| {
-                    is_plain_revert(l, x) || matches!(l.nodes[x].term, Term::Revert { .. })
-                })
-            };
-            let value = |e: &ExprId| matches!(expr::node(*e), Node::Env(op::CALLVALUE, _));
-            match n {
-                Node::Op(op::ISZERO, v)
-                    if matches!(expr::node(v[0]), Node::Env(op::CALLVALUE, _)) =>
-                {
-                    if reverts(Some(*f)) {
-                        return true;
-                    }
-                }
-                Node::Env(op::CALLVALUE, _) if reverts(*t) => {
-                    return true;
-                }
-                Node::Op(op::OR, v) if v.iter().any(value) && reverts(*t) => {
-                    return true;
-                }
-                _ => {}
-            }
+    let reverts =
+        |x: usize| is_plain_revert(l, x) || matches!(l.nodes[x].term, Term::Revert { .. });
+    let value = |e: &ExprId| matches!(expr::node(*e), Node::Env(op::CALLVALUE, _));
+    let tested = |term: &Term| match term {
+        Term::Branch { cond, t, f } => match expr::node(*cond) {
+            Node::Op(op::ISZERO, v) if value(&v[0]) => reverts(*f),
+            Node::Env(op::CALLVALUE, _) => t.is_none_or(reverts),
+            Node::Op(op::OR, v) if v.iter().any(value) => t.is_none_or(reverts),
+            _ => false,
+        },
+        _ => false,
+    };
+    let (mut seen, mut pending, mut tests) = (HashSet::new(), vec![l.entry], 0);
+    while let Some(at) = pending.pop() {
+        if !seen.insert(at) || is_plain_revert(l, at) {
+            continue;
         }
+        let nd = &l.nodes[at];
+        if tested(&nd.term) {
+            tests += 1;
+            continue;
+        }
+        // A way out that says something, with no test of the value on the way to it.
+        if nd.succs.is_empty() {
+            return false;
+        }
+        pending.extend(nd.succs.iter().copied());
     }
-    false
+    tests > 0
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

@@ -96,7 +96,7 @@ fn a_read_is_not_equal_to_itself_across_a_store_that_may_overlap() {
         "{out}"
     );
     assert!(
-        out.contains("return _memory(_calldata(4)) == prev_mem;"),
+        out.contains("return _memory(anywhere(_calldata(4))) == prev_mem;"),
         "{out}"
     );
 }
@@ -296,7 +296,7 @@ fn what_a_call_returns_is_a_write_for_a_later_read_of_the_same_memory() {
     let by_pointer = text("60206080600060006000335af1506000355160005500");
     assert!(!by_pointer.contains("_copy_returned("), "{by_pointer}");
     assert!(
-        by_pointer.contains("stor_0 = _memory(_calldata(0));"),
+        by_pointer.contains("stor_0 = _memory(anywhere(_calldata(0)));"),
         "{by_pointer}"
     );
 }
@@ -568,12 +568,12 @@ fn a_variable_stored_in_a_loop_is_advanced_under_its_own_name() {
 fn a_hash_of_memory_written_again_before_its_use_is_named_where_it_was_taken() {
     let out = bodies("600435806024359052600560205260408120604435825260205260409020545f5260205ff3");
     let chain = [
-        "_store(_calldata(4), _calldata(36));",
+        "_store(anywhere(_calldata(4)), _calldata(36));",
         "mem[0x20] = 5;",
-        "v1 = uint256(_keccak(_calldata(4), 64));",
-        "_store(_calldata(4), _calldata(68));",
+        "v1 = uint256(_keccak(anywhere(_calldata(4)), 64));",
+        "_store(anywhere(_calldata(4)), _calldata(68));",
         "mem[0x20] = v1;",
-        "return (stor[uint256(_keccak(_calldata(4), 64))]);",
+        "return (stor[uint256(_keccak(anywhere(_calldata(4)), 64))]);",
     ];
     let mut from = 0;
     for line in chain {
@@ -587,7 +587,7 @@ fn a_store_through_an_index_into_the_fixed_words_reaches_a_later_hash_of_them() 
     let out =
         text("60806040526119015f52602435602052600435602016604435905260405f205f55604051602090f3");
     assert!(
-        out.contains("_store(_calldata(4) & 32, _calldata(68));"),
+        out.contains("_store(anywhere(_calldata(4) & 32), _calldata(68));"),
         "{out}"
     );
     assert!(out.contains("stor_0 = uint256(_keccak(0x0, 64));"), "{out}");
@@ -635,10 +635,10 @@ fn the_words_stored_for_a_call_are_its_arguments_or_stay_as_stores() {
          5b602090f3",
     );
     for line in [
-        "_store(_calldata(132), _calldata(4));",
-        "_store(_calldata(132) + 32, _calldata(36));",
-        "_store(_calldata(132) + 64, _calldata(68));",
-        ".staticcall(_range(_calldata(132), _calldata(164)));",
+        "_store(anywhere(_calldata(132)), _calldata(4));",
+        "_store(anywhere(_calldata(132) + 32), _calldata(36));",
+        "_store(anywhere(_calldata(132) + 64), _calldata(68));",
+        ".staticcall(_range(anywhere(_calldata(132)), _calldata(164)));",
     ] {
         assert!(raw.contains(line), "{line} is missing in\n{raw}");
     }
@@ -668,10 +668,10 @@ fn a_read_is_printed_on_the_side_of_a_store_or_a_create_the_code_made_it_on() {
     in_order(
         &tested,
         &[
-            "require(_memory(_calldata(4)) != 0);",
-            "_store(_calldata(4), _calldata(36));",
-            "require(_memory(_calldata(68)) != 0);",
-            "_store(_calldata(68), _calldata(100));",
+            "require(_memory(anywhere(_calldata(4))) != 0);",
+            "_store(anywhere(_calldata(4)), _calldata(36));",
+            "require(_memory(anywhere(_calldata(68))) != 0);",
+            "_store(anywhere(_calldata(68)), _calldata(100));",
         ],
     );
     let shortened = text(
@@ -681,9 +681,9 @@ fn a_read_is_printed_on_the_side_of_a_store_or_a_create_the_code_made_it_on() {
     in_order(
         &shortened,
         &[
-            "uint256 prev__memory__calldata_4 = _memory(_calldata(4));",
-            "unchecked { _store(_calldata(4), (_memory(_calldata(4)) - 1)); }",
-            "unchecked { require(_memory((prev__memory__calldata_4 + 31 + _calldata(4))) >> 248 \
+            "uint256 prev__memory_anywhere__calldata_4 = _memory(anywhere(_calldata(4)));",
+            "unchecked { _store(anywhere(_calldata(4)), (_memory(anywhere(_calldata(4))) - 1)); }",
+            "unchecked { require(_memory((prev__memory_anywhere__calldata_4 + 31 + _calldata(4))) >> 248 \
              != 0); }",
         ],
     );
@@ -711,8 +711,8 @@ fn the_sum_a_folded_helper_hands_back_is_the_sum_it_tested() {
     in_order(
         &out,
         &[
-            "if (_memory(_calldata(4)) > 0xfffffffffffffffe) _panic(0x11);",
-            "unchecked { stor_0 = (_memory(_calldata(4)) + 1); }",
+            "if (_memory(anywhere(_calldata(4))) > 0xfffffffffffffffe) _panic(0x11);",
+            "unchecked { stor_0 = (_memory(anywhere(_calldata(4))) + 1); }",
         ],
     );
     assert!(!out.contains("prev_"), "{out}");
@@ -724,20 +724,20 @@ fn a_word_read_before_a_store_keeps_its_old_value_in_the_blocks_after_it() {
     in_order(
         &branched,
         &[
-            "uint256 prev__memory__calldata_4 = _memory(_calldata(4));",
-            "_store(_calldata(4), 1);",
-            "stor_1 = prev__memory__calldata_4;",
-            "stor_0 = prev__memory__calldata_4;",
+            "uint256 prev__memory_anywhere__calldata_4 = _memory(anywhere(_calldata(4)));",
+            "_store(anywhere(_calldata(4)), 1);",
+            "stor_1 = prev__memory_anywhere__calldata_4;",
+            "stor_0 = prev__memory_anywhere__calldata_4;",
         ],
     );
     let stored_twice = text("6004358051602435600f57600182525b600282525f5500");
     in_order(
         &stored_twice,
         &[
-            "uint256 prev__memory__calldata_4 = _memory(_calldata(4));",
-            "_store(_calldata(4), 1);",
-            "_store(_calldata(4), 2);",
-            "stor_0 = prev__memory__calldata_4;",
+            "uint256 prev__memory_anywhere__calldata_4 = _memory(anywhere(_calldata(4)));",
+            "_store(anywhere(_calldata(4)), 1);",
+            "_store(anywhere(_calldata(4)), 2);",
+            "stor_0 = prev__memory_anywhere__calldata_4;",
         ],
     );
 }
@@ -748,10 +748,10 @@ fn a_store_that_puts_an_old_word_back_is_printed_after_the_hash_taken_before_it(
     in_order(
         &plain,
         &[
-            "uint256 prev__memory__calldata_4 = _memory(_calldata(4));",
-            "_store(_calldata(4), 7);",
-            "v1 = uint256(_keccak(_calldata(4), 64));",
-            "_store(_calldata(4), prev__memory__calldata_4);",
+            "uint256 prev__memory_anywhere__calldata_4 = _memory(anywhere(_calldata(4)));",
+            "_store(anywhere(_calldata(4)), 7);",
+            "v1 = uint256(_keccak(anywhere(_calldata(4)), 64));",
+            "_store(anywhere(_calldata(4)), prev__memory_anywhere__calldata_4);",
             "stor_0 = v1;",
         ],
     );
@@ -762,13 +762,13 @@ fn a_store_that_puts_an_old_word_back_is_printed_after_the_hash_taken_before_it(
     in_order(
         &folded,
         &[
-            "_store(_calldata(4), 7);",
-            "v1 = uint256(_keccak(_calldata(4), 64));",
-            "_store(_calldata(4), prev__memory__calldata_4);",
+            "_store(anywhere(_calldata(4)), 7);",
+            "v1 = uint256(_keccak(anywhere(_calldata(4)), 64));",
+            "_store(anywhere(_calldata(4)), prev__memory_anywhere__calldata_4);",
             "stor_0 = v1;",
-            "_store(_calldata(36), 7);",
-            "v2 = uint256(_keccak(_calldata(36), 64));",
-            "_store(_calldata(36), prev__memory__calldata_36);",
+            "_store(anywhere(_calldata(36)), 7);",
+            "v2 = uint256(_keccak(anywhere(_calldata(36)), 64));",
+            "_store(anywhere(_calldata(36)), prev__memory_anywhere__calldata_36);",
             "stor_1 = v2;",
         ],
     );
@@ -840,11 +840,13 @@ fn a_step_that_wraps_in_a_range_test_is_marked_as_untested() {
     );
     // A place the caller sent, added to a length, can pass the end of a word as well.
     assert!(
-        out.contains("unchecked { stor_0 = _memory((_calldata(4) + _memory(_calldata(4)))); }"),
+        out.contains(
+            "unchecked { stor_0 = _memory((_calldata(4) + _memory(anywhere(_calldata(4))))); }"
+        ),
         "{out}"
     );
     assert!(
-        out.contains("unchecked { stor_1 = (_memory(_calldata(4)) - 99) < 738; }"),
+        out.contains("unchecked { stor_1 = (_memory(anywhere(_calldata(4))) - 99) < 738; }"),
         "{out}"
     );
 }
@@ -897,10 +899,10 @@ fn a_word_read_before_a_store_a_few_bytes_off_it_is_named_before_that_store() {
     in_order(
         &out,
         &[
-            "uint256 prev__memory__calldata_4_4 = _memory(_calldata(4) + 4);",
-            "_store(_calldata(4), 17);",
-            "_store(_calldata(4) + 4, 34);",
-            "mem[0x0] = prev__memory__calldata_4_4;",
+            "uint256 prev__memory_anywhere__calldata_4_4 = _memory(anywhere(_calldata(4) + 4));",
+            "_store(anywhere(_calldata(4)), 17);",
+            "_store(anywhere(_calldata(4) + 4), 34);",
+            "mem[0x0] = prev__memory_anywhere__calldata_4_4;",
         ],
     );
 }
@@ -960,9 +962,9 @@ fn a_folded_helper_that_reads_a_word_it_stored_reads_it_after_the_store() {
     in_order(
         &out,
         &[
-            "unchecked { _store((_calldata(0) + 32), _memory(_calldata(0))); }",
-            "_store(_calldata(0), 5);",
-            "unchecked { _store((_calldata(0) + 64), _memory((_calldata(0) + 32))); }",
+            "unchecked { _store(anywhere((_calldata(0) + 32)), _memory(anywhere(_calldata(0)))); }",
+            "_store(anywhere(_calldata(0)), 5);",
+            "unchecked { _store(anywhere((_calldata(0) + 64)), _memory(anywhere((_calldata(0) + 32)))); }",
         ],
     );
 }

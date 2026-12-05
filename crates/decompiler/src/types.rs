@@ -424,6 +424,13 @@ impl TypeEnv {
         }
     }
 
+    // Whether the code itself turns away a word that does not fit the argument's type.
+    #[must_use]
+    pub fn param_validated(&self, pc: usize, word: u32) -> bool {
+        let class = self.ids.get(&Loc::Param { scope: pc, word });
+        class.is_some_and(|i| self.classes[*i].flags.validated)
+    }
+
     #[must_use]
     pub fn param_proven(&self, pc: usize, word: u32) -> bool {
         // An argument the function's own code never touches is held to no type by it.
@@ -1686,8 +1693,10 @@ fn only_decodes(l: &Lifted) -> bool {
             Stmt::SStore { .. } | Stmt::Call { .. } | Stmt::Create { .. } | Stmt::Log { .. }
         )
     };
+    // A decoder into memory also fails with a panic of 36 bytes where memory runs out.
+    let quiet = [U256::ZERO, U256::from_u64(36)];
     let says = |t: &Term| match t {
-        Term::Revert { len, .. } => expr::as_const(*len) != Some(U256::ZERO),
+        Term::Revert { len, .. } => !expr::as_const(*len).is_some_and(|l| quiet.contains(&l)),
         Term::Return { .. } | Term::Stop | Term::SelfDestruct(..) => true,
         _ => false,
     };

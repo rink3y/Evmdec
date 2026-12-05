@@ -655,7 +655,8 @@ fn rounded_down(sum: ExprId, low: ExprId) -> Option<Vec<ExprId>> {
 }
 
 /* Sound only because an unknown pointer is unsigned and memory never wraps.
-So p + k lies at or above k. It also never points into the scratch area below 0x80.
+So p + k lies at or above k. It also never points into the scratch area below 0x80,
+unless it is worked out from the call alone, which may point anywhere.
 Code that keeps no free pointer has no blocks of its own to point into. There a computed
 address is an index into the words at fixed places, so it counts as unknown. */
 fn may_alias(
@@ -714,7 +715,8 @@ fn may_alias(
     };
     if w_wild {
         let Some(rbase) = rb else {
-            return (!allocates || roff >= 0x80) && roff + rlen > woff;
+            let anywhere = !allocates || wb.is_some_and(expr::holds_no_pointer);
+            return (anywhere || roff >= 0x80) && roff + rlen > woff;
         };
         if let (false, Some(wbase)) = (r_wild, wb) {
             if let Some(k) = above(wbase, rbase) {
@@ -725,7 +727,8 @@ fn may_alias(
     }
     if r_wild {
         let Some(wbase) = wb else {
-            return (!allocates || woff >= 0x80) && wlen.is_none_or(|l| woff + l > roff);
+            let anywhere = !allocates || rb.is_some_and(expr::holds_no_pointer);
+            return (anywhere || woff >= 0x80) && wlen.is_none_or(|l| woff + l > roff);
         };
         if let Some(rbase) = rb {
             if let Some(k) = above(rbase, wbase) {

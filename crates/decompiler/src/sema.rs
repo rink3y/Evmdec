@@ -593,7 +593,9 @@ impl Checker<'_> {
             (Ty::Uint(_), Ty::Uint(_)) | (Ty::Int(_), Ty::Int(_)) => true,
             (Ty::Uint(n), Ty::Int(m)) | (Ty::Int(n), Ty::Uint(m)) => n == m,
             (Ty::Uint(160), Ty::Address { payable: false }) => true,
-            (Ty::Address { .. }, Ty::Uint(160) | Ty::FixedBytes(20)) => true,
+            (Ty::Address { payable }, Ty::Uint(160) | Ty::FixedBytes(20)) => {
+                !payable || !self.since((0, 8, 0))
+            }
             (Ty::Address { .. }, Ty::Address { .. }) => true,
             (Ty::FixedBytes(20), Ty::Address { payable: false }) => true,
             (Ty::Uint(bits), Ty::FixedBytes(bytes)) | (Ty::FixedBytes(bytes), Ty::Uint(bits)) => {
@@ -1462,7 +1464,16 @@ impl Checker<'_> {
         };
         let params = params.to_vec();
         self.need(needs, span);
-        Some(self.arguments(args, &params, span).map(|()| result))
+        if self.arguments(args, &params, span).is_none() {
+            return Some(None);
+        }
+        // A compiler refuses a modulus it can read to be nothing.
+        let modulus = args.get(2).filter(|_| matches!(name, "addmod" | "mulmod"));
+        let nothing = modulus.and_then(|m| self.ty(m));
+        if matches!(nothing, Some(Ty::Number(number)) if number.size.is_zero()) {
+            return Some(self.refuse(span, "Arithmetic modulo zero."));
+        }
+        Some(Some(result))
     }
 
     fn named_call(&mut self, name: &str, args: &[Expr], names: &[String], span: Span) -> Typed {
@@ -1806,10 +1817,15 @@ impl Checker<'_> {
     }
 
     fn returned(&mut self, value: Option<&Expr>, span: Span) -> Option<()> {
-        let Some(value) = value else {
-            return Some(());
-        };
         let returns = self.context.returns.clone();
+        let Some(value) = value else {
+            // The printer names no value a function gives back, so none is given by
+            // leaving.
+            return match self.context.modifier || returns.is_empty() {
+                true => Some(()),
+                false => self.refuse(span, "Return arguments required."),
+            };
+        };
         if self.context.modifier || returns.is_empty() {
             return self.refuse(span, "Return arguments not allowed.");
         }
@@ -2444,6 +2460,34 @@ mod tests {
         refused(&nested, "Maximum recursion depth reached during parsing.");
         let shallow = format!("{}{}", "if (flag) { ".repeat(40), "}".repeat(40));
         taken(&shallow);
+        // A compiler stops at 297 of these, at 240 brackets and at 1,200 links.
+        let ifs = format!("{}{}", "if (flag) { ".repeat(290), "}".repeat(290));
+        let brackets = format!("total = {}a{};", "(".repeat(235), ")".repeat(235));
+        let links = format!("total = {}a;", "total = ".repeat(1250));
+        let sum = format!("total = a{};", " + a".repeat(1250));
+        for deep in [ifs, brackets, links, sum] {
+            refused(&deep, "Maximum recursion depth reached during parsing.");
+        }
+    }
+
+    #[test]
+    fn what_a_compiler_refuses_in_a_value_is_refused() {
+        let leaves = said(
+            "function g(uint256 a) external returns (bool) { if (a > 1) return; return true; }",
+        );
+        assert!(
+            leaves.iter().any(|m| m == "Return arguments required."),
+            "{leaves:?}"
+        );
+        refused("total = mulmod(a, a, 0);", "Arithmetic modulo zero.");
+        refused("total = addmod(a, a, 0);", "Arithmetic modulo zero.");
+        taken("total = mulmod(a, a, a);");
+        refused(
+            "total = uint256(uint160(block.coinbase));",
+            "Explicit type conversion not allowed",
+        );
+        taken("total = uint256(uint160(b));");
+        refused("uint256 unicode = a;", "Expected");
     }
 
     #[test]

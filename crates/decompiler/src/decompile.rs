@@ -52,6 +52,10 @@ pub struct Function {
     whose code starts with free memory at the first block has one. */
     #[serde(skip)]
     pub numbered: Option<String>,
+    // A named argument narrower than a word that the code never holds to its type. A
+    // header would turn away a call the code takes.
+    #[serde(skip)]
+    pub unheld: bool,
     pub nodes: usize,
     pub effects: function::Effects,
     #[serde(skip)]
@@ -998,6 +1002,7 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
             code: String::new(),
             framed: None,
             numbered: None,
+            unheld: false,
             nodes: l.nodes.len(),
             effects: eff,
             lifted: Some(l),
@@ -1173,6 +1178,10 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
         types::solve(&units, layout, &declared, &named, decoder)
     };
     refine_types(&mut functions, &env);
+    for f in functions.iter_mut().filter(|f| f.signature.is_some()) {
+        let unheld = |p: &Param| whole_type(&p.ty).is_some() && !env.param_validated(f.pc, p.index);
+        f.unheld = f.kind == FnKind::External && f.params.iter().any(unheld);
+    }
     tick("types", &mut tt);
 
     let string_slots: HashSet<U256> = loaders.values().copied().collect();

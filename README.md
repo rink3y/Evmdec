@@ -202,7 +202,7 @@ verified source.
 | state mutability | 509 / 515 |
 | parameter count | 513 / 515 |
 | return count | 514 / 515 |
-| parameter types, exact Solidity type | 915 / 955 |
+| parameter types, exact Solidity type | 916 / 955 |
 | parameters passed by pointer read as the right kind: byte string, array, struct | 108 / 108 |
 | arrays and structs with the right layout of members and elements | 40 / 43 |
 | arrays and structs with every member and element type exact | 24 / 43 |
@@ -216,7 +216,7 @@ The mutability misses are `view` functions that make external calls on a pre-0.5
 proxy getters that fall through to `delegatecall`. Most type misses are `bytes32` mapping keys,
 which the bytecode handles exactly like a number. A `bytes32` is recovered where the code shows
 it: a hash or signature half passed to `ecrecover`, a block or code hash, a hash-like constant,
-or a comparison with a text literal. Seven are the address parts of a struct left in the call
+or a comparison with a text literal. Six are the address parts of a struct left in the call
 data, which the code holds to their type only where it reads them: a header that named them
 addresses would turn a call away before the code does, so they stay whole words.
 
@@ -349,7 +349,7 @@ the bytecode translated instruction by instruction, and the text the function wo
 had stands above it as a comment with what would be refused in it. So the file builds, and
 each function either reads as plain Solidity or runs as the code it was. A file that keeps
 code says so at its top, and is built without the optimizer, which gives up on a block that
-long. `python3 corpus/logic.py agree` holds that reading against solc: over the 15,760
+long. `python3 corpus/logic.py agree` holds that reading against solc: over the 16,216
 function texts of the fixtures the program lets nothing through that solc refuses, and
 refuses two that solc takes, where it counts the stack one place deeper than solc does.
 
@@ -372,10 +372,10 @@ here. That is the source check, which the tests make on the same file.
 `testdata/logic` holds 21 contracts written for that test, one feature to a function, in
 179 builds: solc 0.4.26 to 0.8.39 with and without the optimizer and through the IR, and
 Vyper 0.4.0. Each build is decompiled with names and without and its file run beside its
-code, 6,050 functions either way. With names 5,296 are plain text that compares equal,
-686 are kept as code and 68 are unproven. Without names it is 5,161, 838 and 51. None
+code, 6,050 functions either way. With names 5,282 are plain text that compares equal,
+714 are kept as code and 54 are unproven. Without names it is 5,147, 854 and 49. None
 differs. `corpus/gen.py` writes contracts at random and puts them through the same
-comparison: over 1,500 of them, about 49,000 functions, none differs either. Every change
+comparison: of 1,500 seeds 1,361 build, about 49,000 functions, and none differs either. Every change
 is held to the counts of the fixtures, kept in `testdata/logic/baseline.json`, and to the
 random contracts that have found a fault before.
 
@@ -485,6 +485,29 @@ every line only takes, writes and reads memory through calls that do just that, 
 encoding, no call out and no value of its own in memory. A function that fails any of it is
 kept as code.
 
+Two things keep a block out of the text even where its lines leave free memory alone. A
+place worked out from the call alone, such as `mstore(calldataload(4), x)`, may be any
+place: in a block the text names elsewhere, or among the words a compiler keeps for itself.
+It is printed as `anywhere(...)`, a name no file declares, so the function stays exact
+unless its second text with the numbers kept stands. And a loop that takes memory moves
+free memory on every round, so a place the code read as its start before the loop can lie
+inside what a later round took. A function with such a loop names no block that was never
+taken and drops none of its writes.
+
+A header holds a call to the length of its arguments and each argument to its type, and
+takes no ether unless it says so, all before the body runs. The text leaves those tests
+out as the compiler's own only where the code makes them the same way: the length among
+its first tests and for the same length, each narrow argument held to its type by the
+code itself or by a helper that does nothing but decode, and the value tested on every
+way through that ends other than by failing with nothing said. A function that does not
+is kept as code, or is `payable` with its own test left in. Code from before 0.8 and
+Vyper do these their own way and are compared on the calls a caller would make.
+
+An event the code logs in two layouts under one first topic, as a contract that is both
+kinds of token logs `Transfer`, cannot be declared twice: the two differ only in which
+values are indexed, which is one event to a compiler. It is declared once, and the
+functions that log it are kept as code.
+
 An argument that is a tuple gets a struct declared for it, `Tuple1`, and the header takes the
 struct from the call data. The body reads the parts where the code reads them. A header
 holds every argument to its type before anything else happens, so a function nobody named
@@ -578,17 +601,18 @@ compare equal on every function, solc 0.4 to 0.8 and Vyper, and so do the 17 reg
 vulnerable and 5 source fixtures in `testdata`: 74 of 74. Those contracts answer 1,972
 functions between them. With the short list of names the tests use
 (`testdata/signatures.txt`, about 1,300 signatures) and no index installed,
-the files declare 981 of them by name, and 954 of the 981 are plain Solidity: all 11 of
+the files declare 981 of them by name, and 953 of the 981 are plain Solidity: all 11 of
 WETH, 29 of 29 in USDT, 26 of 26 in the Uniswap V2 pair, 24 of 24 in the Uniswap V2
 router, 5 of 5 in the USDC proxy, 48 of 48 in USDC, 45 of 45 in Compound cETH. Another
 804 functions that no signature of that list names are plain Solidity under the name of
-their selector. That is 1,758 of the 1,972 written out and compared equal, and 38 of the
+their selector. That is 1,757 of the 1,972 written out and compared equal, and 38 of the
 74 files have every function written out. In many of the files the functions written out
 call helpers that are kept as code. The comparison shows that a function's own text is
 right, not the text of such a helper. The rest answer in their exact
 form: some take a struct, some are decoded differently by a current compiler than by the
 original, and some use memory in a way the file does not yet write.
-Over all 74 contracts the comparison reaches 19,798 of 33,748 branch outcomes, 58.7%.
+Over all 74 contracts the comparison reaches 19,474 of 33,748 branch outcomes, 57.7%, and
+589 of the 2,046 results are unproven: equal on every call made, with no call that returned.
 
 With the full signature index installed (see below) a run declared 1,617 of the 1,972 by
 name and 1,030 of those were plain Solidity. That run was made before calls by name,
@@ -852,7 +876,13 @@ comments. `.claude/agents/rust-style-reviewer.md` reviews a change against the g
 
 - Memory accesses through different symbolic bases are assumed not to alias. This holds for
   compiler output; a hand-written contract that relies on aliasing decompiles imprecisely, and
-  the oracle reports such states as inconclusive rather than hiding them.
+  the oracle reports such states as inconclusive rather than hiding them. One case is known
+  to print wrong text: code that reads the start of free memory before a loop, takes memory
+  in the loop, and writes at the old start inside it. The write is shown by the hash it
+  feeds and is lost where it lands on a block an earlier round took.
+- A function nobody named is written under its selector, and its text is taken to read
+  nothing of the first four bytes of the call. A place in the call data worked out as a sum
+  is taken to lie past them. A sum that wraps round the end of a word could land on them.
 - Internal functions the code does not characterise keep the name `func_<pc>`, and parameters
   nothing narrows are `uint256`. Names inferred from roles describe what the code does, not
   what the author called it.

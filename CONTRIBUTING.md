@@ -41,22 +41,28 @@ compiles the sources again and fetches the compilers it needs.
 
 `python3 corpus/logic.py ratchet` holds the counts of the last `run` and `agree` against the
 ones kept in `testdata/logic/baseline.json`, and fails where a contract has more functions
-that differ, are refused or are unproven, or fewer that are equal. CI runs `run` and
-`ratchet` on every change. A change that makes the counts better keeps them with `ratchet
---write`, and the new file is part of the change. The one Vyper fixture is built with
+that differ, are refused or are unproven, or fewer that are equal. A contract or a step the
+kept file holds and the run lacks fails it too, and a contract the kept file does not hold
+yet is held to nothing differing. CI runs `run`, `agree` and `ratchet` on every change. A
+change that makes the counts better keeps them with `ratchet --write`, and the new file is
+part of the change. The one Vyper fixture is built with
 `pip install vyper==0.4.0`, which only `build` needs: its code and names are kept beside it.
 
 `python3 corpus/gen.py` writes contracts at random, one for each seed, and puts each
 through the same comparison. It finds what the written fixtures did not think of: a seed
 always gives the same contract, so a fault it finds is found again. `--seeds` and `--start`
-choose the seeds. The seeds that have found a fault are listed in the script, `--found`
-runs those alone, and CI runs them on every change. A seed that finds a new fault is added
-to the list with the fix.
+choose the seeds. The seeds that have found a fault are listed in the script, each with a
+hash of the contract it wrote then, so a change to the generator that writes another
+contract for a kept seed fails. `--found` runs those alone, and CI runs them on every
+change. A seed that finds a new fault is added to the list with the fix.
 
 `testdata/logic/min` holds one small contract for each fault that was found there. The
-tests in `crates/cli/tests/logic.rs` decompile each and run the whole printed file beside
-its code, so a fault that comes back fails a test. A new fault gets a contract there
-first, built with `python3 corpus/logic.py min`, and a test that fails until it is fixed.
+tests in `crates/cli/tests/logic.rs` decompile each twice, with the names in
+`testdata/logic/min/signatures.txt` and with none, and run the whole printed file beside
+its code, so a fault that comes back fails a test. A function kept as its code is that code
+run beside itself, which shows nothing of the text, so each test also says how many
+functions of the named file may be kept that way. A new fault gets a contract there first,
+built with `python3 corpus/logic.py min`, and a test that fails until it is fixed.
 
 `evmdec decompile` asks no compiler. What a compiler would refuse in the file it prints is
 found by the program itself, in `syntax.rs`, `sema.rs` and `depth.rs`, and a function found

@@ -4749,27 +4749,30 @@ fn unwritten_word(text: &str) -> Option<&str> {
 const LATE_TEST: &str =
     "It tests an argument after it has used another, where a header tests them all first";
 
+// A flag has no cast to be held against, and the printer holds it against itself.
+fn fit_tested(code: &str) -> Option<&str> {
+    let inner = code.strip_prefix("require(")?.strip_suffix(");")?;
+    let (name, cut) = inner.split_once(" == ")?;
+    let cast = cut.strip_suffix(')').and_then(|c| c.split_once('('));
+    let fits = cut == name || cast.is_some_and(|(ty, of)| of == name && elementary(ty));
+    (identifier(name) && fits).then_some(name)
+}
+
+// A line that only declares a value does nothing, and neither do the braces of a
+// block, so neither stands between a function's start and its first test.
+fn doing(text: &str) -> impl Iterator<Item = &str> {
+    let lines = text.lines().map(str::trim);
+    let body = lines.skip_while(|line| !line.ends_with('{')).skip(1);
+    let declares = |line: &str| !line.contains(['(', '=']) && line.contains(' ');
+    body.filter(move |line| !matches!(*line, "unchecked {" | "}" | "") && !declares(line))
+}
+
 /* A header with a type narrower than a word makes the compiler turn away a call whose
 argument does not fit, before anything else happens. Code that tests an argument only
 where it first uses it fails for another reason first, with other words. */
 fn tests_an_argument_late(text: &str) -> bool {
-    let fits_test = |code: &&str| {
-        let inner = code
-            .strip_prefix("require(")
-            .and_then(|c| c.strip_suffix(");"));
-        let sides = inner.and_then(|inner| inner.split_once(" == "));
-        sides.is_some_and(|(name, cut)| {
-            let cast = cut.strip_suffix(')').and_then(|c| c.split_once('('));
-            let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-            plain && (cut == name || cast.is_some_and(|(ty, of)| of == name && elementary(ty)))
-        })
-    };
-    let lines = text.lines().map(str::trim);
-    let body = lines.skip_while(|line| !line.ends_with('{')).skip(1);
-    let mut after_the_first = body
-        .filter(|line| !matches!(*line, "unchecked {" | "}" | ""))
-        .skip_while(|line| fits_test(line));
-    after_the_first.next().is_some() && after_the_first.any(|line| fits_test(&line))
+    let mut after_the_first = doing(text).skip_while(|line| fit_tested(line).is_some());
+    after_the_first.next().is_some() && after_the_first.any(|line| fit_tested(line).is_some())
 }
 
 const BY_SLOT: &str = "It reaches into a list slot by slot, and the list is declared item by item";
@@ -6343,6 +6346,18 @@ mod tests {
         );
         let line = "if (unchecked(unchecked(a ** b) ** c) > 0 && x) {";
         assert_eq!(wrapping_calls(line), format!("if ({nested} > 0 && x) {{"));
+    }
+
+    #[test]
+    fn a_declaration_before_the_tests_of_the_arguments_makes_none_late() {
+        let early = "    function f(uint8 a, uint8 b) external {\n        uint256 v1;\n        \
+                     require(a == uint8(a));\n        require(b == uint8(b));\n        \
+                     v1 = a + b;\n    }";
+        assert!(!tests_an_argument_late(early), "{early}");
+        let late = "    function f(uint8 a, uint8 b) external {\n        \
+                    require(a == uint8(a));\n        total = a;\n        \
+                    require(b == uint8(b));\n    }";
+        assert!(tests_an_argument_late(late), "{late}");
     }
 
     #[test]

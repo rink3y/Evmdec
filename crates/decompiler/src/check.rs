@@ -271,7 +271,9 @@ fn word(v: U256) -> Vec<u8> {
 }
 
 /* What an outside call answers. Random bytes would fail nearly every decoder, so most
-answers have the shapes real contracts give: nothing, a flag, a small number. */
+answers have the shapes real contracts give: nothing, a flag, a small number, a text.
+A call that fails says why as often as not, since code that hands a failure on, or
+reads its reason, is otherwise never compared on what it does with one. */
 fn answer(seed: u64, index: usize) -> (bool, Vec<u8>) {
     let label = [
         &seed.to_be_bytes()[..],
@@ -281,7 +283,12 @@ fn answer(seed: u64, index: usize) -> (bool, Vec<u8>) {
     .concat();
     let r = keccak::keccak256(&label);
     let small = |i: usize| U256::from_u64(u64::from(r[i]) * u64::from(r[i + 1]));
-    match r[0] % 8 {
+    let text = || {
+        let said = &r[8..8 + usize::from(r[7] % 24)];
+        let length = word(U256::from(said.len()));
+        [word(U256::from_u64(32)), length, padded(said.to_vec())].concat()
+    };
+    match r[0] % 12 {
         0 => (true, Vec::new()),
         1 | 2 => (true, word(U256::ONE)),
         3 => (true, word(U256::ZERO)),
@@ -291,7 +298,15 @@ fn answer(seed: u64, index: usize) -> (bool, Vec<u8>) {
             true,
             [word(small(1)), word(small(3)), word(small(5))].concat(),
         ),
-        _ => (false, Vec::new()),
+        7 => (true, text()),
+        8 => (false, Vec::new()),
+        // `Error(string)`, a panic, and bytes that are neither.
+        9 => (false, [&[0x08, 0xc3, 0x79, 0xa0][..], &text()].concat()),
+        10 => (
+            false,
+            [&[0x4e, 0x48, 0x7b, 0x71][..], &word(small(1))].concat(),
+        ),
+        _ => (false, r[..usize::from(r[7] % 32)].to_vec()),
     }
 }
 
@@ -386,10 +401,12 @@ fn run(
                 }
                 Ok(None) => continue,
                 Ok(Some(outcome)) => outcome,
-                // Running out of stack is a real halt. Every other error is a limit of this
-                // interpreter, and says nothing about the code.
-                Err(e) if e.starts_with("stack") => Outcome::Invalid,
-                Err(_) => break 'ran None,
+                /* Running out of stack is a real halt, and so is reaching for memory no
+                gas pays for or for more than a call gave back. Only the budget this
+                interpreter puts on copying is its own limit, and says nothing about
+                the code. */
+                Err(e) if e.contains("budget") => break 'ran None,
+                Err(_) => Outcome::Invalid,
             };
             let goes = |t: U256| t.as_usize().filter(|t| targets.get(*t) == Some(&true));
             let (ok, data) = match outcome {
@@ -542,10 +559,16 @@ fn held_numbers(code: &[u8]) -> Vec<U256> {
         let mut word = [0u8; 32];
         word[32 - len..].copy_from_slice(bytes);
         let number = U256::from_be_bytes(&word);
-        if !held.contains(&number) && held.len() < MAX_HELD {
+        // A number that names a place to jump to is where the code goes, not what it
+        // compares a value with.
+        let target = number.as_usize().and_then(|to| code.get(to)) == Some(&op::JUMPDEST);
+        if !target && !held.contains(&number) {
             held.push(number);
         }
     }
+    // Long code holds more numbers than are drawn from, so they are taken from all of it.
+    let step = held.len().div_ceil(MAX_HELD).max(1);
+    let held: Vec<U256> = held.into_iter().step_by(step).collect();
     held
 }
 
@@ -673,7 +696,7 @@ fn encode(ty: &str, from: &mut Source<'_>, well: &mut bool) -> (Vec<u8>, bool) {
                     .collect(),
             ),
             Err(_) => {
-                let n = below(&mut from.rng, 4) as usize;
+                let n = below(&mut from.rng, 7) as usize;
                 let (items, _) = tuple((0..n).map(|_| encode(inner, from, well)).collect());
                 ([word(U256::from(n)), items].concat(), true)
             }
@@ -684,7 +707,8 @@ fn encode(ty: &str, from: &mut Source<'_>, well: &mut bool) -> (Vec<u8>, bool) {
         return tuple(parts.into_iter().map(|p| encode(p, from, well)).collect());
     }
     if ty == "bytes" || ty == "string" {
-        let n = pick(&mut from.rng, &[0usize, 1, 31, 32, 33, 68]);
+        // 65 is a signature and 100 a call with three words, which code tests for.
+        let n = pick(&mut from.rng, &[0usize, 1, 31, 32, 33, 64, 65, 68, 100]);
         return (
             [word(U256::from(n)), padded(from.rng.bytes(n))].concat(),
             true,

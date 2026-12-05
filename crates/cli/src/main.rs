@@ -232,18 +232,24 @@ fn print_check(report: &evmdec::check::Report) {
             f.signature, f.runs, f.returned
         );
     }
+    println!("{}", tally(report));
+}
+
+// A result that no call showed is said beside the count it is part of, wherever the
+// count is printed.
+fn tally(report: &evmdec::check::Report) -> String {
     let equal = report.functions.iter().filter(|f| f.differs.is_none());
     let unproven = match report.unproven_count() {
         0 => String::new(),
         n => format!(" ({n} of them unproven)"),
     };
-    println!(
+    format!(
         "{} of {} equal{unproven}, branch outcomes reached in the original: {} of {}",
         equal.count(),
         report.functions.len(),
         report.branches_reached,
         report.branches
-    );
+    )
 }
 
 fn main() -> Result<()> {
@@ -338,14 +344,7 @@ fn decompiled(asked: Asked, shown: &Shown) -> Result<()> {
                 out.kept.join(", ")
             );
         }
-        let equal = out.report.functions.iter().filter(|f| f.differs.is_none());
-        eprintln!(
-            "{} of {} equal, branch outcomes reached in the original: {} of {}",
-            equal.count(),
-            out.report.functions.len(),
-            out.report.branches_reached,
-            out.report.branches
-        );
+        eprintln!("{}", tally(&out.report));
         for f in out.report.functions.iter().filter(|f| f.differs.is_some()) {
             let why = f.differs.as_deref().unwrap_or("");
             eprintln!("{} DIFFERS: {why}", f.signature);

@@ -3,7 +3,7 @@
 # not think of. Each is built with a compiler chosen by the seed, decompiled with and
 # without names, and the printed file is run beside the bytecode as `logic.py run` does.
 # A seed always gives the same contract, so a fault it finds is found again.
-import argparse, json, os, random, re, subprocess, sys
+import argparse, hashlib, json, os, random, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 import logic
 
@@ -13,11 +13,23 @@ BUILDS = [("0.6.12", ""), ("0.7.6", ""), ("0.7.6", "noopt"), ("0.8.4", ""), ("0.
 UINTS = ["uint8", "uint16", "uint32", "uint64", "uint128", "uint256"]
 INTS = ["int8", "int64", "int256"]
 VALUES = UINTS + INTS + ["address", "bool", "bytes32", "bytes4"]
-# The seeds that have found a fault so far. `--found` runs these alone, which is quick
-# enough to hold every change to them. A seed that finds a new fault is added here.
-FOUND = [3, 17, 25, 30, 38, 40, 46, 56, 57, 125, 131, 141, 158, 163, 164, 166, 186, 213, 218, 239, 242,
-         243, 340, 527, 633, 643, 675, 688, 703, 746, 753, 773, 801, 944, 1019, 1123, 1183, 1200, 1287,
-         1443, 1453]
+# The seeds that have found a fault so far, each with a hash of the contract it wrote
+# then: a change to the generator that writes another contract for the seed has to
+# show. `--found` runs these alone, which is quick enough to hold every change to them.
+# A seed that finds a new fault is added here.
+FOUND = {
+    3: "23cc141bda43", 17: "624638b77a6f", 25: "0d49440430cc", 30: "f260f928d352",
+    38: "4ebf370cd401", 40: "788ca25bed01", 46: "7c01d3065a62", 56: "6dfd5e3b6baf",
+    57: "5a61510a706f", 125: "5ddc861bd9d5", 131: "21566c7fa5d5", 141: "456fb18bab7d",
+    158: "0c19d7c0f248", 163: "1ec91a756521", 164: "5a223e439f70", 166: "273bdab6a3f4",
+    186: "3a26fe967c88", 213: "c42aeba11880", 218: "8d3b6e844bed", 239: "8257d1085789",
+    242: "4c4ee890c9cc", 243: "129a93534870", 340: "2978061f06ba", 527: "9a4adb46dd8a",
+    633: "9c03d0e6d14d", 643: "33a3f2f54bd0", 675: "b22f029a1806", 688: "88ed2cd562c4",
+    703: "866686034aa6", 746: "02e2e2d279b1", 753: "a8e07027e7d6", 773: "b7217e8de9c2",
+    801: "03b0ce7a8e61", 944: "4d0b9460d3f6", 1019: "4cf17539f209", 1123: "8b4a2a4d91ff",
+    1183: "b1b51d628dfb", 1200: "9b11787f907d", 1287: "dffeba783dae", 1443: "3959f5a9d1b4",
+    1453: "2744b71abf57",
+}
 
 def bits(ty): return int(re.sub(r"\D", "", ty))
 def is_int(ty): return ty.startswith(("uint", "int"))
@@ -181,6 +193,9 @@ def one(seed):
     name = f"G{seed}"
     tag = f"{name}.{version}{'.' + kind if kind else ''}"
     source = Maker(seed, logic.ver(version) >= (0, 8, 0)).contract(name)
+    if FOUND.get(seed, written(source)) != written(source):
+        return [{"build": tag, "mode": "named", "functions": {},
+                 "failed": "the generator no longer writes the contract that found a fault"}]
     path = os.path.join(OUT, name + ".sol")
     open(path, "w").write(source)
     flags = [] if kind == "noopt" else ["--optimize", "--optimize-runs", "200"]
@@ -196,18 +211,20 @@ def one(seed):
     open(sigs, "w").write("\n".join(sorted(made["hashes"])) + "\n# events\n" + "\n".join(events) + "\n")
     env = dict(os.environ, EVMDEC_SIGS=sigs)
     old = logic.ver(version) < (0, 8, 0)
-    return [compared(tag, code, env, old, named) for named in (True, False)]
+    return [compared(tag, code, env, old, named, made["hashes"]) for named in (True, False)]
 
-def compared(tag, code, env, old, named):
+def written(source): return hashlib.sha256(source.encode()).hexdigest()[:12]
+
+def compared(tag, code, env, old, named, hashes):
     result = {"build": tag, "mode": "named" if named else "bare", "functions": {}}
-    run = subprocess.run([logic.BIN, "decompile", code] + ([] if named else ["--no-sigs"]), capture_output=True, text=True, env=env)
+    run = logic.ran([logic.BIN, "decompile", code] + ([] if named else ["--no-sigs"]), env)
     if run.returncode != 0:
         result["failed"] = "decompile: " + run.stderr.strip()[-200:]
         return result
     printed = os.path.join(OUT, f"{tag}.{result['mode']}.sol")
     open(printed, "w").write(run.stdout)
     loose = ["--loose"] if old else []
-    run = subprocess.run([logic.BIN, "check", "--json", *loose, code, printed], capture_output=True, text=True, env=env)
+    run = logic.ran([logic.BIN, "check", "--json", *loose, code, printed], env)
     start = run.stdout.find("{")
     if start < 0:
         result["failed"] = "check: " + (run.stderr.strip() or run.stdout.strip())[-300:]
@@ -222,6 +239,9 @@ def compared(tag, code, env, old, named):
         elif f.get("unproven"): status = {"is": "unproven"}
         else: status = {"is": "equal"}
         result["functions"][sig] = status
+        hashes = {s: h for s, h in hashes.items() if h != selector}
+    # A function the decompiler never found is compared with nothing, and has to show.
+    for sig in hashes: result["functions"][sig] = {"is": "differs", "why": "absent from the printed file"}
     return result
 
 def main():
@@ -239,7 +259,7 @@ def main():
             for key in ("skipped", "failed"):
                 if key in r:
                     total[key] = total.get(key, 0) + 1
-                    if key == "failed": bad.append(f"{r['build']} {r['mode']}: {r['failed']}")
+                    if key == "failed" or args.found: bad.append(f"{r['build']} {r['mode']}: {r[key]}")
             for sig, status in r["functions"].items():
                 total[status["is"]] = total.get(status["is"], 0) + 1
                 if status["is"] == "differs": bad.append(f"{r['build']} {r['mode']} {sig}: {status['why'][:260]}")

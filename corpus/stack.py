@@ -189,19 +189,19 @@ def row(item):
 def main():
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         rows = list(pool.map(row, probes.items()))
-    passed_too_many = 0
+    passed_too_many, unmeasured = 0, 0
     for name, new, old, ours in rows:
         # 0.8.4 cannot build one of the probes at all, which says nothing of its reach.
         solc = min(x for x in (new, old) if isinstance(x, int)) if isinstance(new, int) else new
         if not isinstance(solc, int) or not isinstance(ours, int):
-            said = "not measured"
+            said, unmeasured = "NOT MEASURED", unmeasured + 1
         elif ours > solc:
             said, passed_too_many = "PASSES A FUNCTION SOLC REFUSES", passed_too_many + 1
         else:
             said = "" if ours == solc else f"refuses {solc - ours} more than solc"
         print(f"{name:38} solc {solc!s:>3}  here {ours!s:>3}  {said}")
-    print(f"probes {len(rows)}, passed where solc refuses: {passed_too_many}")
-    sys.exit(1 if passed_too_many else 0)
+    print(f"probes {len(rows)}, passed where solc refuses: {passed_too_many}, not measured: {unmeasured}")
+    sys.exit(1 if passed_too_many or unmeasured else 0)
 
 if __name__ == "__main__":
     main()

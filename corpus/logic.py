@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, json, os, re, subprocess, sys, threading
+import argparse, hashlib, json, os, re, subprocess, sys, threading
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -24,6 +24,18 @@ def releases():
         subprocess.run(["curl", "-sSf", "-o", listed, f"{RELEASES}/list.json"], check=True)
     return json.load(open(listed))["releases"]
 
+# What the list says each file hashes to. A compiler is run, so it has to be the one listed.
+def listed_hash(name):
+    builds = json.load(open(os.path.join(CACHE, "list-linux-amd64.json")))["builds"]
+    return next(b["sha256"] for b in builds if b["path"] == name).removeprefix("0x")
+
+# A step that hangs would hold a whole run. One that runs out of time counts as failed.
+def ran(cmd, env=None, limit=900):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=limit)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", f"no answer in {limit} seconds")
+
 # Several threads can want one compiler at once, so each fetches under a name of its own
 # and moves the file into place whole.
 def solc(version):
@@ -32,6 +44,8 @@ def solc(version):
     if not os.path.exists(path):
         part = f"{path}.{os.getpid()}.{threading.get_ident()}.part"
         subprocess.run(["curl", "-sSf", "-o", part, f"{RELEASES}/{name}"], check=True)
+        if hashlib.sha256(open(part, "rb").read()).hexdigest() != listed_hash(name):
+            sys.exit(f"{name} is not the file the list of releases names")
         os.chmod(part, 0o755)
         os.rename(part, path)
     return path
@@ -50,8 +64,11 @@ def fits(version, asked):
         if not ok: return False
     return True
 
+# The newest compiler a pragma lets in, up to the last one the fixtures are built with:
+# a release made tomorrow must not change what is tested today.
 def newest(asked):
-    return max((v for v in releases() if fits(v, asked)), key=ver)
+    known = (v for v in releases() if ver(v) <= ver(COMPILERS[-1]))
+    return max((v for v in known if fits(v, asked)), key=ver)
 
 def sources():
     return sorted(os.path.splitext(f)[0] for f in os.listdir(DIR) if f.endswith((".sol", ".vy")))
@@ -107,20 +124,29 @@ MIN = os.path.join(DIR, "min")
 # One small contract for one fault, built once with the compiler its pragma names. A test
 # decompiles it and runs the whole printed file beside the code.
 def build_min():
+    names = set()
     for f in sorted(f for f in os.listdir(MIN) if f.endswith(".sol")):
         name, path = f[:-4], os.path.join(MIN, f)
         text = open(path).read()
         flags = [] if "// build: no optimizer" in text else ["--optimize", "--optimize-runs", "200"]
         flags += ["--via-ir"] if "// build: through IR" in text else []
         version = newest(pragma(text))
-        run = subprocess.run([solc(version), "--combined-json", "bin-runtime", *flags, path],
+        run = subprocess.run([solc(version), "--combined-json", "bin-runtime,hashes,abi", *flags, path],
                              capture_output=True, text=True)
         if run.returncode != 0:
             sys.exit(f"{name} with solc {version}:\n{run.stderr}")
         made = json.loads(run.stdout)["contracts"]
-        code = next(c for key, c in made.items() if key.endswith(":" + name))["bin-runtime"]
+        built = next(c for key, c in made.items() if key.endswith(":" + name))
+        code = built["bin-runtime"]
         open(os.path.join(MIN, name + ".hex"), "w").write(code + "\n")
+        names.update(built["hashes"])
+        names.update(n for kind in ("event", "error") for n in abi_names(built["abi"], kind))
         print(f"min/{name:30} {len(code) // 2:6} bytes")
+    # The tests read these files with the names their functions have, so that a function
+    # is text where it can be, and not kept as code for want of a name.
+    with open(os.path.join(MIN, "signatures.txt"), "w") as f:
+        f.write("# The signatures of the contracts in this directory. corpus/logic.py writes this file.\n")
+        f.write("".join(s + "\n" for s in sorted(names)))
 
 def build():
     functions, events, errors = set(), set(), set()
@@ -311,8 +337,7 @@ def triage(job):
     mode = "named" if named else "bare"
     code = os.path.join(DIR, tag + ".hex")
     env = dict(os.environ, EVMDEC_SIGS=SIGS)
-    run = subprocess.run([BIN, "decompile", code] + ([] if named else ["--no-sigs"]),
-                         capture_output=True, text=True, env=env)
+    run = ran([BIN, "decompile", code] + ([] if named else ["--no-sigs"]), env)
     result = {"build": tag, "mode": mode, "contract": name, "functions": {}}
     if run.returncode != 0:
         result["failed"] = "decompile: " + run.stderr.strip()[-300:]
@@ -334,7 +359,7 @@ def triage(job):
     # A contract built before 0.8 cuts an argument wider than its type, where a file built
     # now refuses the call. Such a build is compared on calls a caller would make.
     loose = ["--loose"] if old else []
-    run = subprocess.run([BIN, "check", "--json", *loose, code, path], capture_output=True, text=True, env=env)
+    run = ran([BIN, "check", "--json", *loose, code, path], env)
     start = run.stdout.find("{")
     if start < 0:
         result["failed"] = "check: " + (run.stderr.strip() or run.stdout.strip())[-400:]
@@ -538,12 +563,17 @@ def ratchet(args):
         json.dump(now, open(BASELINE, "w"), indent=1, sort_keys=True)
         print(f"kept in {os.path.relpath(BASELINE, ROOT)}")
         return
+    # Every step and contract the baseline holds has to have a result, and a contract it
+    # does not hold yet is held to nothing differing: a new fixture cannot slip past.
     kept, worse = json.load(open(BASELINE)), []
-    for step, modes in now.items():
+    for step, modes in kept.items():
         for mode, contracts in modes.items():
-            for contract, row in contracts.items():
-                was = kept.get(step, {}).get(mode, {}).get(contract)
-                if was is None: continue
+            rows = now.get(step, {}).get(mode, {})
+            for contract in sorted(set(contracts) | set(rows)):
+                was, row = contracts.get(contract, {}), rows.get(contract)
+                if row is None:
+                    worse.append(f"{step} {mode} {contract}: no result")
+                    continue
                 for status in sorted(set(row) | set(was)):
                     a, b = was.get(status, 0), row.get(status, 0)
                     bad = (status in WORSE or status == "failed") and b > a or status in BETTER and b < a

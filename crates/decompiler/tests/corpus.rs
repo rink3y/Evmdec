@@ -496,7 +496,7 @@ fn lobby_calls_into_its_own_deployment() {
     let code = fixture("../../testdata/regress/lobby.hex");
     let c = evmdec::decompile::decompile(&code, &as_text());
     let src = &c.source;
-    assert!(src.contains("deployed_2 = create("), "{src}");
+    assert!(src.contains("deployed_2 = _create("), "{src}");
     // The mapping holds addresses, and the text keeps what a creation gives as a word.
     assert!(
         src.contains("stor_0[stor_1] = address(uint160(deployed_2));"),

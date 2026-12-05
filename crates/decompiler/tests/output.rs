@@ -31,7 +31,7 @@ fn a_store_that_a_later_hash_reads_stays_in_the_output() {
     let store = out
         .find("mem[0x0] = 7;")
         .expect("the hashed store is printed");
-    let hash = out.find("keccak256(").expect("the hash is printed");
+    let hash = out.find("_keccak(").expect("the hash is printed");
     assert!(store < hash, "{out}");
 }
 
@@ -570,10 +570,10 @@ fn a_hash_of_memory_written_again_before_its_use_is_named_where_it_was_taken() {
     let chain = [
         "_store(_calldata(4), _calldata(36));",
         "mem[0x20] = 5;",
-        "v1 = uint256(keccak256(_range(_calldata(4), 64)));",
+        "v1 = uint256(_keccak(_calldata(4), 64));",
         "_store(_calldata(4), _calldata(68));",
         "mem[0x20] = v1;",
-        "return (stor[uint256(keccak256(_range(_calldata(4), 64)))]);",
+        "return (stor[uint256(_keccak(_calldata(4), 64))]);",
     ];
     let mut from = 0;
     for line in chain {
@@ -590,10 +590,7 @@ fn a_store_through_an_index_into_the_fixed_words_reaches_a_later_hash_of_them() 
         out.contains("_store(_calldata(4) & 32, _calldata(68));"),
         "{out}"
     );
-    assert!(
-        out.contains("stor_0 = uint256(keccak256(_range(0x0, 64)));"),
-        "{out}"
-    );
+    assert!(out.contains("stor_0 = uint256(_keccak(0x0, 64));"), "{out}");
     assert!(
         !out.contains("keccak256(abi.encodePacked(6401, _calldata(36)))"),
         "{out}"
@@ -661,7 +658,7 @@ fn a_read_is_printed_on_the_side_of_a_store_or_a_create_the_code_made_it_on() {
         text("60806040525f5f5ff061001190610021565b5f5561001c33610021565b600155005b3f9056");
     in_order(
         &created,
-        &["deployed_1 = create(", "stor_0 = deployed_1.codehash;"],
+        &["deployed_1 = _create(", "stor_0 = deployed_1.codehash;"],
     );
     assert!(!created.contains("prev_code_hash"), "{created}");
     let tested = text(
@@ -753,7 +750,7 @@ fn a_store_that_puts_an_old_word_back_is_printed_after_the_hash_taken_before_it(
         &[
             "uint256 prev__memory__calldata_4 = _memory(_calldata(4));",
             "_store(_calldata(4), 7);",
-            "v1 = uint256(keccak256(_range(_calldata(4), 64)));",
+            "v1 = uint256(_keccak(_calldata(4), 64));",
             "_store(_calldata(4), prev__memory__calldata_4);",
             "stor_0 = v1;",
         ],
@@ -766,11 +763,11 @@ fn a_store_that_puts_an_old_word_back_is_printed_after_the_hash_taken_before_it(
         &folded,
         &[
             "_store(_calldata(4), 7);",
-            "v1 = uint256(keccak256(_range(_calldata(4), 64)));",
+            "v1 = uint256(_keccak(_calldata(4), 64));",
             "_store(_calldata(4), prev__memory__calldata_4);",
             "stor_0 = v1;",
             "_store(_calldata(36), 7);",
-            "v2 = uint256(keccak256(_range(_calldata(36), 64)));",
+            "v2 = uint256(_keccak(_calldata(36), 64));",
             "_store(_calldata(36), prev__memory__calldata_36);",
             "stor_1 = v2;",
         ],
@@ -818,7 +815,7 @@ fn a_folded_helper_stores_and_copies_in_the_order_its_code_does() {
     in_order(
         &out,
         &[
-            "mem[ptr1 + 32:+_calldata(36)] = mem[_calldata(4):+_calldata(36)];",
+            "_copy(ptr1 + 32, _calldata(4), _calldata(36));",
             "mem[_calldata(36) + 160] = 0;",
         ],
     );

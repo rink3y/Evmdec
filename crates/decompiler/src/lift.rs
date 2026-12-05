@@ -4413,14 +4413,29 @@ impl Lifted {
         self.entry_loads.open_from.is_some()
     }
 
-    #[must_use]
-    pub fn entry_free_pointer(&self) -> Option<ExprId> {
-        let unit_entry = self
+    fn entry_state(&self) -> Option<&State> {
+        let entered = self
             .node_map
             .iter()
-            .find(|(_, lifted)| **lifted == self.entry)
-            .map(|(unit, _)| *unit)?;
-        let state = self.entry_states.get(unit_entry)?.as_ref()?;
+            .find(|(_, lifted)| **lifted == self.entry);
+        entered.and_then(|(unit, _)| self.entry_states.get(*unit)?.as_ref())
+    }
+
+    /* A function of a file is entered with nothing in memory but the start of free
+    memory, so only code entered that way finds in memory what the same function finds
+    in a file. */
+    #[must_use]
+    pub fn enters_on_clear_memory(&self) -> bool {
+        self.entry_state().is_some_and(|state| {
+            let pointer =
+                |w: &MemWrite| w.base.is_none() && w.off == FREE_POINTER && w.len == Some(32);
+            state.mem.fresh && state.mem.writes.iter().all(pointer)
+        })
+    }
+
+    #[must_use]
+    pub fn entry_free_pointer(&self) -> Option<ExprId> {
+        let state = self.entry_state()?;
         Some(
             state
                 .mem

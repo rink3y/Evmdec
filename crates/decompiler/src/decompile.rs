@@ -47,6 +47,11 @@ pub struct Function {
     // fixed place it reaches. Only code with a fixed layout of memory has one.
     #[serde(skip)]
     pub framed: Option<(String, u64)>,
+    /* A second text, for a function whose plain text leaves memory unnamed: every place
+    in memory is the number the code has for it. Only a function called from outside
+    whose code starts with free memory at the first block has one. */
+    #[serde(skip)]
+    pub numbered: Option<String>,
     pub nodes: usize,
     pub effects: function::Effects,
     #[serde(skip)]
@@ -992,6 +997,7 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
             pc,
             code: String::new(),
             framed: None,
+            numbered: None,
             nodes: l.nodes.len(),
             effects: eff,
             lifted: Some(l),
@@ -1263,18 +1269,41 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
     let units = functions.iter().zip(&ready);
     let units: Vec<(usize, &Lifted, &Names)> = units.map(|(f, (n, l))| (f.pc, l, n)).collect();
     let found = crate::boxes::find(&units);
+    // A function that hands a word over in place of its address has agreed that with
+    // its helpers, and its text cannot be written another way on its own.
+    let boxed = |found: &crate::boxes::Found| !found.scalars.is_empty() || !found.shown.is_empty();
+    let boxed: Vec<bool> = found.iter().map(boxed).collect();
     for ((names, _), found) in ready.iter_mut().zip(found) {
         names.unbox(found);
     }
-    for (f, (names, l)) in functions.iter_mut().zip(ready) {
+    for ((f, (names, l)), boxed) in functions.iter_mut().zip(ready).zip(boxed) {
         crate::clock::check();
         let t1 = std::time::Instant::now();
         let raw = (layout == MappingLayout::Vyper).then(|| {
             let mut raw = names.clone();
-            raw.framed = true;
+            raw.memory = emit::Memory::Framed;
             raw
         });
+        let first_block = U256::from_u64(emit::FIRST_BLOCK);
+        let starts_fresh = l.entry_free_pointer().and_then(expr::as_const) == Some(first_block);
+        let outward = f.kind == FnKind::External && layout != MappingLayout::Vyper;
+        let clear = starts_fresh && l.enters_on_clear_memory();
+        // Printing leaves its marks on the names, so the second set is taken first.
+        let by_number = (outward && clear && !boxed).then(|| {
+            let mut by_number = names.clone();
+            by_number.blocks = None;
+            by_number.memory = emit::Memory::Numbered;
+            by_number
+        });
         let body = crate::structure::fmt_structured(&l, &names, "        ");
+        let unnamed = body.contains("mem[") || body.contains("ptr");
+        /* Code that copies an argument into memory holds it to its type as a decoder
+        into memory does. A header that leaves the argument in the call data holds it
+        another way, and one that copies it lays the copy where the numbers point. */
+        let copies = body.contains("assembly { ptr");
+        f.numbered = by_number
+            .filter(|_| unnamed && !copies)
+            .map(|by_number| crate::structure::fmt_structured(&l, &by_number, "        "));
         f.framed = raw.map(|raw| {
             let text = crate::structure::fmt_structured(&l, &raw, "        ");
             (text, raw.reach.get())

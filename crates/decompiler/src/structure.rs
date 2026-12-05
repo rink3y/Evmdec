@@ -2827,6 +2827,12 @@ impl<'a> Printer<'a> {
         if s.is_empty() {
             return;
         }
+        // Code written out a word at a time is one statement of many lines, and each
+        // is a line of the text like any other.
+        if let Some((first, rest)) = s.split_once('\n') {
+            self.line(depth, first);
+            return self.line(depth, rest);
+        }
         // A name declared in a block is gone where the block ends. A label is no end.
         if !s.ends_with(':') {
             self.given.retain(|_, at| *at <= depth);

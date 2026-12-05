@@ -318,9 +318,9 @@ the four source fixtures every one of 20 single changes to an operator or a chec
 The WETH contract on mainnet, built with solc 0.4.19, compares equal to its published source
 built with 0.4.26 on all 12 functions with every branch reached.
 
-This is the test the decompiler's own output has to pass. What `evmdec decompile` prints is
-a file a compiler takes, written with no compiler asked and nothing run beside the bytecode.
-The tests build that file and put it through this check, as described below.
+This is the test the decompiler's own output has to pass. What `evmdec decompile --exact`
+prints is a file a compiler takes, written with no compiler asked and nothing run beside the
+bytecode. The tests build that file and put it through this check, as described below.
 
 A source still running at many times the steps the original took to end is a difference,
 not a run left unsettled. A run of the original longer than 50,000 steps is left out: it is
@@ -335,21 +335,28 @@ USDT, 442 of 984 on Compound cETH, whose paths depend on what other contracts an
 
 ### Solidity file
 
-`evmdec decompile my.hex` prints a Solidity file, and that is the one form it prints: a
-licence line, a `pragma` (the contract's own compiler version when it was built with solc
-0.8, a current one otherwise), the state variables, the events and every function in its
-plain form. A function whose signature is known is declared by name, and any other under the
+`evmdec decompile my.hex` prints a Solidity file made to be read: a licence line, a
+`pragma` (the contract's own compiler version when it was built with solc 0.8, a current
+one otherwise), the state variables, the events and every function as plain text. Nothing
+in it is kept as bytecode and nothing is commented out, so it is short, and some of it a
+compiler would refuse: a slot the code works out is shown as `stor[...]`, memory the text
+cannot place as `mem[...]`. The web app shows this form.
+
+`evmdec decompile --exact my.hex` prints the file that always builds, which the rest of
+this section describes. Each function in it is the same text where a compiler takes that
+text, and its exact code where it does not. A function whose signature is known is declared by name, and any other under the
 name of its selector. Where the pragma is not the contract's own, a comment under it names
 the compiler the contract was built with.
 
-No compiler is asked. The program reads its own text as a compiler does: names, types, casts,
-what a header lets a function touch, and how deep the stack has to be reached. A function a
-compiler would refuse is printed as a call to `_original`, a private function that holds
+No compiler is asked for either form. For the file that builds, the program reads its own
+text as a compiler does: names, types, casts, what a header lets a function touch, and how
+deep the stack has to be reached. A function a compiler would refuse is printed as a call
+to `_original`, a private function that holds
 the bytecode translated instruction by instruction, and the text the function would have
 had stands above it as a comment with what would be refused in it. So the file builds, and
 each function either reads as plain Solidity or runs as the code it was. A file that keeps
 code says so at its top, and is built without the optimizer, which gives up on a block that
-long. `python3 corpus/logic.py agree` holds that reading against solc: over the 16,308
+long. `python3 corpus/logic.py agree` holds that reading against solc: over the 16,216
 function texts of the fixtures the program lets nothing through that solc refuses, and
 refuses two that solc takes, where it counts the stack one place deeper than solc does.
 
@@ -372,8 +379,8 @@ here. That is the source check, which the tests make on the same file.
 `testdata/logic` holds 21 contracts written for that test, one feature to a function, in
 179 builds: solc 0.4.26 to 0.8.39 with and without the optimizer and through the IR, and
 Vyper 0.4.0. Each build is decompiled with names and without and its file run beside its
-code, 6,050 functions either way. With names 5,312 are plain text that compares equal,
-684 are kept as code and 54 are unproven. Without names it is 5,147, 854 and 49. None
+code, 6,050 functions either way. With names 5,369 are plain text that compares equal,
+627 are kept as code and 54 are unproven. Without names it is 5,204, 797 and 49. None
 differs. `corpus/gen.py` writes contracts at random and puts them through the same
 comparison: of 1,500 seeds 1,361 build, about 49,000 functions, and none differs either. Every change
 is held to the counts of the fixtures, kept in `testdata/logic/baseline.json`, and to the
@@ -731,6 +738,7 @@ solc --bin MyContract.sol | tail -1 > my.hex
 ./target/release/evmdec verify my.hex --runs 8
 ./target/release/evmdec check my.hex MyContract.sol
 ./target/release/evmdec decompile my.hex > My.sol
+./target/release/evmdec decompile --exact my.hex > Builds.sol
 
 PORT=8080 ./target/release/evmdec-server
 ```

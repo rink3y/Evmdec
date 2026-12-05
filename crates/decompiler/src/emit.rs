@@ -1905,6 +1905,10 @@ pub fn is_bool(e: ExprId, n: &Names) -> bool {
     if matches!(expr::node(e), Node::Var(_)) {
         return n.bools.contains(&e);
     }
+    // A flag read back from memory is the word that lies there.
+    if n.forwarded.borrow().contains_key(&e) {
+        return false;
+    }
     let joined = |e: ExprId| match expr::node(e) {
         Node::Op(op::OR | op::AND, v) => logical(&v, n),
         _ => false,
@@ -2040,9 +2044,10 @@ fn declared_type(e: ExprId, n: &Names) -> Option<&str> {
         .filter(|ty| !dynamic_type(ty) && !ty.starts_with("mapping"))
 }
 
-// A value the text holds under a name it gave it, which it declared as a word.
+// Memory holds every value as a word, so one read back from where it was stored is a
+// word to a file whatever type the code keeps there.
 fn held_as_word(e: ExprId, n: &Names) -> bool {
-    n.temp_of.borrow().contains_key(&e)
+    n.temp_of.borrow().contains_key(&e) || n.forwarded.borrow().contains_key(&e)
 }
 
 fn shown_as(e: ExprId, n: &Names) -> TextType {
@@ -3990,9 +3995,11 @@ fn fmt_eq_lhs(lhs: ExprId, rhs: ExprId, n: &Names) -> String {
     if is_selector_expr(lhs) && expr::is_const(rhs) {
         return "msg.sig".to_string();
     }
+    // A flag held against a number is held against it as the number it is.
+    let mixed = is_bool(lhs, n) != is_bool(rhs, n) || low_160_of(rhs, lhs);
     match low_160_of(lhs, rhs) {
         true => format!("uint256(uint160({}))", fmt_expr(rhs, n)),
-        false if unlike(lhs, rhs, n) => fmt_number(lhs, P_EQ + 1, n),
+        false if mixed || unlike(lhs, rhs, n) => fmt_number(lhs, P_EQ + 1, n),
         false => fmt_prec(lhs, P_EQ + 1, n),
     }
 }
@@ -4006,6 +4013,10 @@ fn unlike(a: ExprId, b: ExprId, n: &Names) -> bool {
 }
 
 fn fmt_eq_rhs(lhs: ExprId, rhs: ExprId, prec: u8, n: &Names) -> String {
+    // A compiler takes the test either way round, and the cast has to stay on the cut.
+    if low_160_of(rhs, lhs) {
+        return format!("uint256(uint160({}))", fmt_expr(lhs, n));
+    }
     if is_selector_expr(lhs) {
         if let Some(c) = expr::as_const(rhs) {
             // Masked where the call data holds it, a selector is the constant's high four bytes.
@@ -4021,7 +4032,7 @@ fn fmt_eq_rhs(lhs: ExprId, rhs: ExprId, prec: u8, n: &Names) -> String {
     if is_address(lhs, n) && !is_address(rhs, n) && !low_160_of(lhs, rhs) {
         return as_address(rhs, n);
     }
-    if unlike(lhs, rhs, n) {
+    if unlike(lhs, rhs, n) || is_bool(lhs, n) != is_bool(rhs, n) {
         return fmt_number(rhs, prec, n);
     }
     fmt_prec(rhs, prec, n)

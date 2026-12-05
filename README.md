@@ -349,7 +349,7 @@ the bytecode translated instruction by instruction, and the text the function wo
 had stands above it as a comment with what would be refused in it. So the file builds, and
 each function either reads as plain Solidity or runs as the code it was. A file that keeps
 code says so at its top, and is built without the optimizer, which gives up on a block that
-long. `python3 corpus/logic.py agree` holds that reading against solc: over the 16,216
+long. `python3 corpus/logic.py agree` holds that reading against solc: over the 16,308
 function texts of the fixtures the program lets nothing through that solc refuses, and
 refuses two that solc takes, where it counts the stack one place deeper than solc does.
 
@@ -372,8 +372,8 @@ here. That is the source check, which the tests make on the same file.
 `testdata/logic` holds 21 contracts written for that test, one feature to a function, in
 179 builds: solc 0.4.26 to 0.8.39 with and without the optimizer and through the IR, and
 Vyper 0.4.0. Each build is decompiled with names and without and its file run beside its
-code, 6,050 functions either way. With names 5,282 are plain text that compares equal,
-714 are kept as code and 54 are unproven. Without names it is 5,147, 854 and 49. None
+code, 6,050 functions either way. With names 5,312 are plain text that compares equal,
+684 are kept as code and 54 are unproven. Without names it is 5,147, 854 and 49. None
 differs. `corpus/gen.py` writes contracts at random and puts them through the same
 comparison: of 1,500 seeds 1,361 build, about 49,000 functions, and none differs either. Every change
 is held to the counts of the fixtures, kept in `testdata/logic/baseline.json`, and to the
@@ -494,11 +494,19 @@ free memory on every round, so a place the code read as its start before the loo
 inside what a later round took. A function with such a loop names no block that was never
 taken and drops none of its writes.
 
+A place the code works out from where free memory started is taken to lie apart from
+every block taken later. That holds while free memory still starts there, and for a block
+the code took on every way to the line. Where neither holds, a block taken since may lie
+on the place: the code reads the start, takes a block on one side of a branch only, and
+then writes or reads at the old start. A function that reaches such a place is kept as
+code.
+
 A header holds a call to the length of its arguments and each argument to its type, and
 takes no ether unless it says so, all before the body runs. The text leaves those tests
 out as the compiler's own only where the code makes them the same way: the length among
 its first tests and for the same length, each narrow argument held to its type by the
-code itself or by a helper that does nothing but decode, and the value tested on every
+code itself or by a helper that does nothing but decode, or held under a number its type
+can hold among the first tests, as an enum is, and the value tested on every
 way through that ends other than by failing with nothing said. A function that does not
 is kept as code, or is `payable` with its own test left in. Code from before 0.8 and
 Vyper do these their own way and are compared on the calls a caller would make.
@@ -515,6 +523,18 @@ gets a narrow type for an argument only where it holds the argument to that type
 through a helper that does nothing but decode. A part of a struct in the call data is tested
 where the code first reads it, after the function may have failed for something else, and
 stays a whole word in the header.
+
+A struct of fixed parts lies in the head of the call part by part, and is one argument all
+the same: taken apart into arguments of their own, the parts would give the header another
+selector. What follows the struct lies that many words further on. A test the code makes
+on a part stays a line of the text, since no header makes it. A header's own test is left
+out only for a word the header gives the type the test holds it to.
+
+A function nobody named goes by a name made from its selector, and built under that name
+it answers another selector. A read of one word of the call data that may reach the first
+four bytes is given the four the code saw: the file knows, for each such function, the
+selector its header answers and the one its code did. A function that reads its selector
+by name, copies the call data or takes it whole is kept as code.
 
 Where the code tests that a new block fits before it takes it, or writes a block before it
 takes it, the file takes the block first and makes the test and the writes after. That is
@@ -611,7 +631,7 @@ call helpers that are kept as code. The comparison shows that a function's own t
 right, not the text of such a helper. The rest answer in their exact
 form: some take a struct, some are decoded differently by a current compiler than by the
 original, and some use memory in a way the file does not yet write.
-Over all 74 contracts the comparison reaches 19,474 of 33,748 branch outcomes, 57.7%, and
+Over all 74 contracts the comparison reaches 19,477 of 33,748 branch outcomes, 57.7%, and
 589 of the 2,046 results are unproven: equal on every call made, with no call that returned.
 
 With the full signature index installed (see below) a run declared 1,617 of the 1,972 by
@@ -876,13 +896,11 @@ comments. `.claude/agents/rust-style-reviewer.md` reviews a change against the g
 
 - Memory accesses through different symbolic bases are assumed not to alias. This holds for
   compiler output; a hand-written contract that relies on aliasing decompiles imprecisely, and
-  the oracle reports such states as inconclusive rather than hiding them. One case is known
-  to print wrong text: code that reads the start of free memory before a loop, takes memory
-  in the loop, and writes at the old start inside it. The write is shown by the hash it
-  feeds and is lost where it lands on a block an earlier round took.
-- A function nobody named is written under its selector, and its text is taken to read
-  nothing of the first four bytes of the call. A place in the call data worked out as a sum
-  is taken to lie past them. A sum that wraps round the end of a word could land on them.
+  the oracle reports such states as inconclusive rather than hiding them. The printed file
+  keeps as code a function that goes back to an old start of free memory, and takes the
+  code to move that start only upwards.
+- A function nobody named is written under a name made from its selector. It is kept as
+  code where it reads its selector by name, copies the call data or takes it whole.
 - Internal functions the code does not characterise keep the name `func_<pc>`, and parameters
   nothing narrows are `uint256`. Names inferred from roles describe what the code does, not
   what the author called it.

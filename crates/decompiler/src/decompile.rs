@@ -3011,6 +3011,150 @@ struct Inventories {
     selectors: Vec<String>,
 }
 
+// What a call to another contract asks for: the selector, with its name where known.
+fn called_selector(words: &[ExprId], in_len: ExprId) -> Option<String> {
+    let in_len = expr::as_const(in_len).and_then(|l| l.as_usize());
+    let sel = emit::leading_selector(*words.first()?, in_len)?;
+    let whole_words = in_len.is_none_or(|l| l >= 4 && (l - 4) % 32 == 0);
+    whole_words.then(|| match sigs::function(sel) {
+        Some(sig) => format!("{:#010x} {}", sel, sig),
+        None => format!("{:#010x}", sel),
+    })
+}
+
+// What a failure says: a text, or an error of the contract's own.
+enum Said {
+    Text(String),
+    Error(String),
+}
+
+fn failure_said(words: &[ExprId], len: ExprId) -> Option<Said> {
+    let c0 = words.first().and_then(|w| expr::as_const(*w))?;
+    if !(c0 & expr::mask_bits(224)).is_zero() {
+        return None;
+    }
+    let sel = (c0 >> 224).low_u64() as u32;
+    if sel == emit::SEL_ERROR {
+        let len = expr::as_const(len).and_then(|l| l.as_usize());
+        return emit::decode_string_payload(words, len).map(Said::Text);
+    }
+    // A panic is the compiler's, and no error the contract declares.
+    (sel != 0x4e48_7b71).then(|| {
+        Said::Error(match sigs::error(sel) {
+            Some(sig) => sig.to_string(),
+            None => format!("{:#010x} (unknown custom error)", sel),
+        })
+    })
+}
+
+/* The type a slot is declared with, of those its uses suggest: a mapping before a list
+before an address or a flag before a number. `element` is what a list or a mapping there
+was seen to hold. */
+fn slot_type(suggested: BTreeSet<String>, element: Option<&String>) -> String {
+    let listed = |t: String| match t == "fixed[]" {
+        true => "uint256[]".to_string(),
+        false => t,
+    };
+    let suggested: BTreeSet<String> = suggested.into_iter().map(listed).collect();
+    let mut v: Vec<String> = suggested.into_iter().collect();
+    v.sort_by_key(|t| {
+        if t.starts_with("mapping") {
+            0
+        } else if t.contains('[') {
+            1
+        } else if t == "address" || t == "bool" {
+            2
+        } else {
+            3
+        }
+    });
+    let picked = v
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "uint256".to_string());
+    match element {
+        Some(t) if picked.ends_with("[]") => format!("{}[]", t),
+        Some(t) if picked.starts_with("mapping(") => {
+            let head = picked.rsplit_once("=> ").map(|(h, _)| h.to_string());
+            match head {
+                Some(h) => format!("{}=> {})", h, t),
+                None => picked,
+            }
+        }
+        _ => picked,
+    }
+}
+
+/* The values a slot packs, from the parts of it the code reads and writes. None where
+the slot is used as one value. `whole` says some write fills the slot as one word. */
+fn packed_parts(
+    acc: &BTreeMap<(u32, u32), FieldUse>,
+    name: &str,
+    whole: bool,
+) -> Vec<StorageField> {
+    let mut fs: Vec<StorageField> = Vec::new();
+    let keys: Vec<(u32, u32)> = acc
+        .keys()
+        .copied()
+        .filter(|(off, bits)| *bits < 256 && off * 8 + bits <= 256)
+        .collect();
+    let packed = keys.iter().any(|(off, _)| *off > 0) || keys.len() > 1;
+    if !packed {
+        return fs;
+    }
+    let mut sorted = keys.clone();
+    sorted.sort();
+    for (off, bits) in sorted {
+        // A read that spans parts beginning further up is a read of
+        // several values, and one that runs from a part to the top of
+        // the word is only the shift before a mask. A read that stops
+        // short of a wider part at the same byte is that value cut down.
+        let spans = |(at, wide): (u32, u32)| {
+            let within = |(o2, b2): &(u32, u32)| *o2 > at && o2 * 8 + b2 <= at * 8 + wide;
+            keys.iter().any(within)
+        };
+        let shift_only = |(at, wide): (u32, u32)| {
+            let used = &acc[&(at, wide)];
+            let plain = !used.signed && used.stored.is_empty();
+            let narrower = |(o2, b2): &(u32, u32)| *o2 == at && *b2 < wide;
+            at * 8 + wide == 256 && plain && keys.iter().any(narrower)
+        };
+        let cut_down = keys.iter().any(|wider| {
+            let above = wider.0 == off && wider.1 > bits;
+            above && !spans(*wider) && !shift_only(*wider)
+        });
+        if spans((off, bits)) || shift_only((off, bits)) || cut_down {
+            continue;
+        }
+        let field = &acc[&(off, bits)];
+        let signed = field.signed;
+        let flag = |w: &Option<U256>| matches!(w, Some(c) if c.is_zero() || *c == U256::ONE);
+        let boolish = bits == 8
+            && !field.counted
+            && !whole
+            && !field.stored.is_empty()
+            && field.stored.iter().all(flag);
+        let ty = if signed {
+            format!("int{}", bits)
+        } else if bits == 160 {
+            "address".to_string()
+        } else if bits == 1 || boolish {
+            "bool".to_string()
+        } else if bits % 8 == 0 {
+            format!("uint{}", bits)
+        } else {
+            format!("uint{}", bits.div_ceil(8) * 8)
+        };
+        fs.push(StorageField {
+            offset: off,
+            bits,
+            name: format!("{}_{}", name, off),
+            ty,
+        });
+    }
+    fs
+}
+
 fn inventories(
     functions: &[Function],
     layout: MappingLayout,
@@ -3022,10 +3166,6 @@ fn inventories(
     let mut errors: BTreeSet<String> = BTreeSet::new();
     let mut strings: BTreeSet<String> = BTreeSet::new();
     let mut selectors: BTreeSet<String> = BTreeSet::new();
-    let names = Names {
-        layout,
-        ..Default::default()
-    };
     let mut fields: PackedFields = BTreeMap::new();
     let mut logged: BTreeMap<U256, Vec<emit::Logged>> = BTreeMap::new();
     // A slot some write fills as one word may hold in any part what no write to that
@@ -3066,19 +3206,7 @@ fn inventories(
                         input: Some(words),
                         in_len,
                         ..
-                    } => {
-                        if let Some(w0) = words.first() {
-                            let in_len_c = expr::as_const(*in_len).and_then(|l| l.as_usize());
-                            if let Some(sel) = emit::leading_selector(*w0, in_len_c) {
-                                if in_len_c.is_none_or(|l| l >= 4 && (l - 4) % 32 == 0) {
-                                    selectors.insert(match sigs::function(sel) {
-                                        Some(sig) => format!("{:#010x} {}", sel, sig),
-                                        None => format!("{:#010x}", sel),
-                                    });
-                                }
-                            }
-                        }
-                    }
+                    } => selectors.extend(called_selector(words, *in_len)),
                     _ => {}
                 }
             }
@@ -3088,23 +3216,10 @@ fn inventories(
                 ..
             } = &nd.term
             {
-                if let Some(c0) = words.first().and_then(|w| expr::as_const(*w)) {
-                    if (c0 & expr::mask_bits(224)).is_zero() {
-                        let sel = (c0 >> 224).low_u64() as u32;
-                        if sel == emit::SEL_ERROR {
-                            if let Some(s) = emit::decode_string_payload(
-                                words,
-                                expr::as_const(*len).and_then(|l| l.as_usize()),
-                            ) {
-                                strings.insert(s);
-                            }
-                        } else if sel != 0x4e487b71 {
-                            errors.insert(match sigs::error(sel) {
-                                Some(sig) => sig.to_string(),
-                                None => format!("{:#010x} (unknown custom error)", sel),
-                            });
-                        }
-                    }
+                match failure_said(words, *len) {
+                    Some(Said::Text(text)) => strings.extend([text]),
+                    Some(Said::Error(error)) => errors.extend([error]),
+                    None => {}
                 }
             }
             let init_words: HashSet<ExprId> = nd
@@ -3134,123 +3249,24 @@ fn inventories(
             collect_sloads(root, &mut slots, vyper, &bases);
         }
     }
-    let _ = names;
     let event_marks = declared_events(&logged, &mut events);
     let elem_types = element_types(functions);
     let storage: Vec<StorageVar> = slots
         .into_iter()
         .map(|(slot, (reads, writes, tys))| {
             let fixed_array = tys.contains("fixed[]");
-            let tys: BTreeSet<String> = tys
-                .into_iter()
-                .map(|t| {
-                    if t == "fixed[]" {
-                        "uint256[]".to_string()
-                    } else {
-                        t
-                    }
-                })
-                .collect();
-            let ty = if string_slots.contains(&slot) {
-                "string".to_string()
-            } else {
-                let mut v: Vec<String> = tys.into_iter().collect();
-                v.sort_by_key(|t| {
-                    if t.starts_with("mapping") {
-                        0
-                    } else if t.contains('[') {
-                        1
-                    } else if t == "address" || t == "bool" {
-                        2
-                    } else {
-                        3
-                    }
-                });
-                let picked = v
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| "uint256".to_string());
-                match elem_types.get(&slot) {
-                    Some(t) if picked.ends_with("[]") => format!("{}[]", t),
-                    Some(t) if picked.starts_with("mapping(") => {
-                        let head = picked.rsplit_once("=> ").map(|(h, _)| h.to_string());
-                        match head {
-                            Some(h) => format!("{}=> {})", h, t),
-                            None => picked,
-                        }
-                    }
-                    _ => picked,
-                }
+            let ty = match string_slots.contains(&slot) {
+                true => "string".to_string(),
+                false => slot_type(tys, elem_types.get(&slot)),
             };
             let name = match crate::slots::well_known(slot) {
                 Some(known) => known.to_string(),
                 None if slot.bits() <= 32 => format!("stor_{}", slot.to_decimal()),
                 None => format!("stor_{}", slot.to_hex()),
             };
-            let mut fs: Vec<StorageField> = Vec::new();
-            if let (Some(acc), false) = (fields.get(&slot), string_slots.contains(&slot)) {
-                let keys: Vec<(u32, u32)> = acc
-                    .keys()
-                    .copied()
-                    .filter(|(off, bits)| *bits < 256 && off * 8 + bits <= 256)
-                    .collect();
-                let packed = keys.iter().any(|(off, _)| *off > 0) || keys.len() > 1;
-                if packed {
-                    let mut sorted = keys.clone();
-                    sorted.sort();
-                    for (off, bits) in sorted {
-                        // A read that spans parts beginning further up is a read of
-                        // several values, and one that runs from a part to the top of
-                        // the word is only the shift before a mask. A read that stops
-                        // short of a wider part at the same byte is that value cut down.
-                        let spans = |(at, wide): (u32, u32)| {
-                            let within =
-                                |(o2, b2): &(u32, u32)| *o2 > at && o2 * 8 + b2 <= at * 8 + wide;
-                            keys.iter().any(within)
-                        };
-                        let shift_only = |(at, wide): (u32, u32)| {
-                            let used = &acc[&(at, wide)];
-                            let plain = !used.signed && used.stored.is_empty();
-                            let narrower = |(o2, b2): &(u32, u32)| *o2 == at && *b2 < wide;
-                            at * 8 + wide == 256 && plain && keys.iter().any(narrower)
-                        };
-                        let cut_down = keys.iter().any(|wider| {
-                            let above = wider.0 == off && wider.1 > bits;
-                            above && !spans(*wider) && !shift_only(*wider)
-                        });
-                        if spans((off, bits)) || shift_only((off, bits)) || cut_down {
-                            continue;
-                        }
-                        let field = &acc[&(off, bits)];
-                        let signed = field.signed;
-                        let flag = |w: &Option<U256>| {
-                            matches!(w, Some(c) if c.is_zero() || *c == U256::ONE)
-                        };
-                        let boolish = bits == 8
-                            && !field.counted
-                            && !stored_whole.contains(&slot)
-                            && !field.stored.is_empty()
-                            && field.stored.iter().all(flag);
-                        let ty = if signed {
-                            format!("int{}", bits)
-                        } else if bits == 160 {
-                            "address".to_string()
-                        } else if bits == 1 || boolish {
-                            "bool".to_string()
-                        } else if bits % 8 == 0 {
-                            format!("uint{}", bits)
-                        } else {
-                            format!("uint{}", bits.div_ceil(8) * 8)
-                        };
-                        fs.push(StorageField {
-                            offset: off,
-                            bits,
-                            name: format!("{}_{}", name, off),
-                            ty,
-                        });
-                    }
-                }
-            }
+            let parts = fields.get(&slot).filter(|_| !string_slots.contains(&slot));
+            let whole = stored_whole.contains(&slot);
+            let mut fs = parts.map_or(Vec::new(), |parts| packed_parts(parts, &name, whole));
             fs.extend(unnamed_parts(&fs, &name));
             fs.sort_by_key(|f| f.offset);
             let ty = if fs.is_empty() {

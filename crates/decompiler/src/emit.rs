@@ -383,10 +383,11 @@ fn tested(set: &mut HashMap<ExprId, Vec<Site>>, e: ExprId, site: Option<Site>) {
     }
 }
 
-/* What the code tests before it reverts with Panic(0x11), Panic(0x12) or Panic(0x31) says
-which of its sums, differences, products and quotients are checked. The test either holds
-the result itself or compares the two operands. */
-pub fn checked_ops(l: &Lifted) -> Checked {
+// A test the code makes on the way to a panic, the code of the panic, and the test's
+// place where it is a statement of its own.
+type Guard = (ExprId, u64, Option<Site>);
+
+fn panic_guards(l: &Lifted) -> Vec<Guard> {
     // The words of a panic are written on the way to a revert that several tests share.
     let panics = |mut node: usize| {
         for _ in 0..4 {
@@ -402,7 +403,7 @@ pub fn checked_ops(l: &Lifted) -> Checked {
         }
         None
     };
-    let mut guards: Vec<(ExprId, u64, Option<Site>)> = Vec::new();
+    let mut guards: Vec<Guard> = Vec::new();
     for nd in &l.nodes {
         for (i, s) in nd.stmts.iter().enumerate() {
             if let Stmt::Require { cond, data, .. } = s {
@@ -418,13 +419,219 @@ pub fn checked_ops(l: &Lifted) -> Checked {
             guards.extend(panics(*f).map(|c| (*cond, c, None)));
         }
     }
+    guards
+}
+
+// One side of a test held against the other, and how the test fails.
+struct Sides {
+    x: ExprId,
+    y: ExprId,
+    site: Option<Site>,
+    signed: bool,
+    // The test holds the two in order, as words.
+    ordered: bool,
+    // It fails for an `x` above `y`.
+    fails_above: bool,
+}
+
+/* A result held against one of its own operands, or a quotient of one, is the test of
+that result. Says whether the two say anything more: a limit of older code says nothing
+of the sum it is part of. */
+fn result_tested(found: &mut Checked, sides: &Sides) -> bool {
+    let Sides {
+        x,
+        y,
+        site,
+        signed,
+        ordered,
+        fails_above,
+    } = *sides;
     let within = |part: ExprId, whole: ExprId| {
         let part = expr::node(part);
         expr::contains(whole, &|n| *n == part)
     };
+    match expr::node(x) {
+        _ if within(x, y) => {}
+        Node::Op(divided @ (op::DIV | op::SDIV), d) => {
+            match expr::node(d[0]) {
+                Node::Op(op::MUL, m) if m.contains(&d[1]) => {
+                    tested(&mut found.ops, d[0], site);
+                    // Divided again with its sign, the product is
+                    // one of signed numbers.
+                    if divided == op::SDIV {
+                        found.signed.entry(d[0]).or_insert(256);
+                    }
+                }
+                /* A limit divided by an operand is part of the test
+                and tested by nothing itself: by nothing it gives
+                nothing, where a file's own division would fail. */
+                _ => {}
+            }
+        }
+        // A division by a power of two is lifted as a shift.
+        Node::Op(op::SHR, d) if doubled_by(d[1], d[0]) => {
+            tested(&mut found.ops, d[1], site);
+        }
+        /* Two numbers of a narrow type differ by more than the
+        type holds only when the difference wrapped, which is what
+        a bare difference of words tests. The test has to fail for
+        a difference above the limit, not for one below it. */
+        Node::Op(op::SUB, d) if narrow_difference(&d, y) => {
+            if fails_above {
+                tested(&mut found.ops, x, site);
+            }
+        }
+        /* A result held against one of its own operands is the test
+        of that result. Sides against anything else it is only an
+        operand of the difference the test guards. Sides against a
+        number it is a sum in a type narrower than a word. A bare
+        operator on whole words would not hold it to that number. */
+        Node::Op(step, parts) if !expr::is_const(y) && parts.contains(&y) => {
+            /* A sum that wrapped is less than its operand and a
+            difference that wrapped is more. A test that fails the
+            other way round is not the test the operator makes: the
+            code added a number so large that the sum was lifted as
+            a difference, or the reverse. */
+            let other_way = ordered
+                && match step {
+                    op::ADD => fails_above,
+                    op::SUB => !fails_above,
+                    _ => false,
+                };
+            /* The largest or the smallest of a signed type with an
+            operand added is the limit older code holds the other
+            operand to. It is part of the test and wraps there. */
+            let bound = |part: &ExprId| {
+                expr::as_const(*part).is_some_and(|c| types::signed_bound(c).is_some())
+            };
+            if other_way || (signed && parts.iter().any(bound)) {
+                return false;
+            }
+            tested(&mut found.ops, x, site);
+            if signed {
+                found.signed.entry(x).or_insert(256);
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+// Solidity up to 0.8.15 tests a sum against max - y and a product against max / y.
+fn older_limit_tested(found: &mut Checked, sides: &Sides) {
+    let Sides {
+        x, y, site, signed, ..
+    } = *sides;
+    let other = match expr::node(y) {
+        Node::Op(op::SUB, w) if expr::is_const(w[0]) => Some((op::ADD, w[1])),
+        Node::Op(op::NOT, w) => Some((op::ADD, w[0])),
+        Node::Op(op::DIV, w) if expr::is_const(w[0]) => Some((op::MUL, w[1])),
+        _ => None,
+    };
+    if let Some((o, z)) = other {
+        /* The number the limit is worked out from is the largest or
+        the smallest of a type, and the sum is tested in that type.
+        Printed on whole words it would be held to the word's limit,
+        so it is taken as tested only where both parts are of the
+        type and the sum can be printed in it. */
+        let from = match expr::node(y) {
+            Node::Op(op::SUB | op::DIV, w) => expr::as_const(w[0]),
+            _ => None,
+        };
+        let fits = |e: ExprId, bits: u32| expr::value_bits(e) <= bits;
+        let bits = match (signed, from) {
+            (true, Some(c)) => types::signed_bound(c).unwrap_or(256),
+            (false, Some(c)) if c.is_low_mask() => c.bits(),
+            _ => 256,
+        };
+        let extended = || sign_extended_to(x, bits) && sign_extended_to(z, bits);
+        for sum in [expr::op2(o, x, z), expr::op2(o, z, x)] {
+            if signed && (bits == 256 || extended()) {
+                tested(&mut found.ops, sum, site);
+                found.signed.entry(sum).or_insert(bits);
+            } else if !signed && bits == 256 {
+                tested(&mut found.ops, sum, site);
+            } else if !signed && fits(x, bits) && fits(z, bits) {
+                tested(&mut found.ops, sum, site);
+                found.narrow.entry(sum).or_insert(bits);
+            }
+        }
+    }
+}
+
+/* What a number an operand is held against says of the step the test guards. `code`
+is the panic the test fails with. */
+fn number_tested(found: &mut Checked, sides: &Sides, c: U256, code: u64) {
+    let Sides {
+        x,
+        site,
+        fails_above,
+        ..
+    } = *sides;
     let max = konst_max();
+    // The largest and the smallest value of a type guard a step by one.
+    if c.is_low_mask() {
+        let stepped = expr::op2(op::ADD, x, expr::konst_u64(1));
+        tested(&mut found.ops, stepped, site);
+        if c.bits() < 256 {
+            found.narrow.entry(stepped).or_insert(c.bits());
+        }
+    }
+    if (!c).is_low_mask() {
+        tested(
+            &mut found.ops,
+            expr::op2(op::SUB, x, expr::konst_u64(1)),
+            site,
+        );
+    }
+    // Only the failure a division by nothing gives says the test is
+    // of a divisor. A test of a sign reads the same and fails otherwise.
+    if c.is_zero() {
+        if code == PANIC_DIV_BY_ZERO {
+            tested(&mut found.divisors, x, site);
+        }
+    } else if c != max {
+        found.limits.entry(x).or_default().push((c, site));
+        /* The limit is the largest value of a type less what is
+        added. The type is not known, so each width stands. A sum in a
+        type narrower than a word says what was tested only when its
+        operand is of that type, so one that may be wider is left to
+        its test. */
+        for bytes in (c.byte_len().max(1) as u32)..=32 {
+            let top = expr::mask_bits(8 * bytes);
+            /* Only a test that fails for a number above the
+            limit holds it under the largest of an unsigned type.
+            One that asks whether the two are the same, or holds
+            them against each other with their signs, does not. */
+            let other = !fails_above || top == c;
+            if other || (bytes < 32 && expr::value_bits(x) > 8 * bytes) {
+                continue;
+            }
+            let sum = expr::op2(op::ADD, x, expr::konst(top.wrapping_sub(c)));
+            tested(&mut found.ops, sum, site);
+            if bytes < 32 {
+                found.narrow.entry(sum).or_insert(8 * bytes);
+            }
+        }
+        /* A number held against the smallest of a signed type is
+        about to be negated, and the negative is tested as a signed
+        one. Sides against any other number it is not. */
+        let negated = expr::op2(op::SUB, expr::konst(U256::ZERO), x);
+        let smallest = types::signed_bound(c).filter(|_| c.is_negative());
+        let extended = |bits: &u32| *bits == 256 || sign_extended_to(x, *bits);
+        if let Some(bits) = smallest.filter(extended) {
+            tested(&mut found.ops, negated, site);
+            found.signed.entry(negated).or_insert(bits);
+        }
+    }
+}
+
+/* What the code tests before it reverts with Panic(0x11), Panic(0x12) or Panic(0x31) says
+which of its sums, differences, products and quotients are checked. The test either holds
+the result itself or compares the two operands. */
+pub fn checked_ops(l: &Lifted) -> Checked {
     let mut found = Checked::default();
-    for (cond, code, site) in guards {
+    for (cond, code, site) in panic_guards(l) {
         // Each part of a test goes with whether the test wants it to be nothing.
         let mut pending = vec![(cond, false)];
         while let Some((e, nothing)) = pending.pop() {
@@ -448,70 +655,16 @@ pub fn checked_ops(l: &Lifted) -> Checked {
                         // one below it, and which says what operator it can be the test of.
                         let reads_less = (o == op::LT) == (x == v[0]);
                         let fails_above = ordered && reads_less != nothing;
-                        match expr::node(x) {
-                            _ if within(x, y) => {}
-                            Node::Op(divided @ (op::DIV | op::SDIV), d) => {
-                                match expr::node(d[0]) {
-                                    Node::Op(op::MUL, m) if m.contains(&d[1]) => {
-                                        tested(&mut found.ops, d[0], site);
-                                        // Divided again with its sign, the product is
-                                        // one of signed numbers.
-                                        if divided == op::SDIV {
-                                            found.signed.entry(d[0]).or_insert(256);
-                                        }
-                                    }
-                                    /* A limit divided by an operand is part of the test
-                                    and tested by nothing itself: by nothing it gives
-                                    nothing, where a file's own division would fail. */
-                                    _ => {}
-                                }
-                            }
-                            // A division by a power of two is lifted as a shift.
-                            Node::Op(op::SHR, d) if doubled_by(d[1], d[0]) => {
-                                tested(&mut found.ops, d[1], site);
-                            }
-                            /* Two numbers of a narrow type differ by more than the
-                            type holds only when the difference wrapped, which is what
-                            a bare difference of words tests. The test has to fail for
-                            a difference above the limit, not for one below it. */
-                            Node::Op(op::SUB, d) if narrow_difference(&d, y) => {
-                                if fails_above {
-                                    tested(&mut found.ops, x, site);
-                                }
-                            }
-                            /* A result held against one of its own operands is the test
-                            of that result. Held against anything else it is only an
-                            operand of the difference the test guards. Held against a
-                            number it is a sum in a type narrower than a word. A bare
-                            operator on whole words would not hold it to that number. */
-                            Node::Op(step, parts) if !expr::is_const(y) && parts.contains(&y) => {
-                                /* A sum that wrapped is less than its operand and a
-                                difference that wrapped is more. A test that fails the
-                                other way round is not the test the operator makes: the
-                                code added a number so large that the sum was lifted as
-                                a difference, or the reverse. */
-                                let other_way = ordered
-                                    && match step {
-                                        op::ADD => fails_above,
-                                        op::SUB => !fails_above,
-                                        _ => false,
-                                    };
-                                /* The largest or the smallest of a signed type with an
-                                operand added is the limit older code holds the other
-                                operand to. It is part of the test and wraps there. */
-                                let bound = |part: &ExprId| {
-                                    expr::as_const(*part)
-                                        .is_some_and(|c| types::signed_bound(c).is_some())
-                                };
-                                if other_way || (signed && parts.iter().any(bound)) {
-                                    continue;
-                                }
-                                tested(&mut found.ops, x, site);
-                                if signed {
-                                    found.signed.entry(x).or_insert(256);
-                                }
-                            }
-                            _ => {}
+                        let sides = Sides {
+                            x,
+                            y,
+                            site,
+                            signed,
+                            ordered,
+                            fails_above,
+                        };
+                        if !result_tested(&mut found, &sides) {
+                            continue;
                         }
                         /* Built from a difference and its own first operand, the
                         difference folds to the second operand, which nothing tested.
@@ -523,102 +676,11 @@ pub fn checked_ops(l: &Lifted) -> Checked {
                         if taken && !signed {
                             tested(&mut found.ops, difference, site);
                         }
-                        /* Solidity up to 0.8.15 tests a sum against max - y and a
-                        product against max / y. */
-                        let other = match expr::node(y) {
-                            Node::Op(op::SUB, w) if expr::is_const(w[0]) => Some((op::ADD, w[1])),
-                            Node::Op(op::NOT, w) => Some((op::ADD, w[0])),
-                            Node::Op(op::DIV, w) if expr::is_const(w[0]) => Some((op::MUL, w[1])),
-                            _ => None,
-                        };
-                        if let Some((o, z)) = other {
-                            /* The number the limit is worked out from is the largest or
-                            the smallest of a type, and the sum is tested in that type.
-                            Printed on whole words it would be held to the word's limit,
-                            so it is taken as tested only where both parts are of the
-                            type and the sum can be printed in it. */
-                            let from = match expr::node(y) {
-                                Node::Op(op::SUB | op::DIV, w) => expr::as_const(w[0]),
-                                _ => None,
-                            };
-                            let fits = |e: ExprId, bits: u32| expr::value_bits(e) <= bits;
-                            let bits = match (signed, from) {
-                                (true, Some(c)) => types::signed_bound(c).unwrap_or(256),
-                                (false, Some(c)) if c.is_low_mask() => c.bits(),
-                                _ => 256,
-                            };
-                            let extended =
-                                || sign_extended_to(x, bits) && sign_extended_to(z, bits);
-                            for sum in [expr::op2(o, x, z), expr::op2(o, z, x)] {
-                                if signed && (bits == 256 || extended()) {
-                                    tested(&mut found.ops, sum, site);
-                                    found.signed.entry(sum).or_insert(bits);
-                                } else if !signed && bits == 256 {
-                                    tested(&mut found.ops, sum, site);
-                                } else if !signed && fits(x, bits) && fits(z, bits) {
-                                    tested(&mut found.ops, sum, site);
-                                    found.narrow.entry(sum).or_insert(bits);
-                                }
-                            }
-                        }
+                        older_limit_tested(&mut found, &sides);
                         let Some(c) = expr::as_const(y) else {
                             continue;
                         };
-                        // The largest and the smallest value of a type guard a step by one.
-                        if c.is_low_mask() {
-                            let stepped = expr::op2(op::ADD, x, expr::konst_u64(1));
-                            tested(&mut found.ops, stepped, site);
-                            if c.bits() < 256 {
-                                found.narrow.entry(stepped).or_insert(c.bits());
-                            }
-                        }
-                        if (!c).is_low_mask() {
-                            tested(
-                                &mut found.ops,
-                                expr::op2(op::SUB, x, expr::konst_u64(1)),
-                                site,
-                            );
-                        }
-                        // Only the failure a division by nothing gives says the test is
-                        // of a divisor. A test of a sign reads the same and fails otherwise.
-                        if c.is_zero() {
-                            if code == PANIC_DIV_BY_ZERO {
-                                tested(&mut found.divisors, x, site);
-                            }
-                        } else if c != max {
-                            found.limits.entry(x).or_default().push((c, site));
-                            /* The limit is the largest value of a type less what is
-                            added. The type is not known, so each width stands. A sum in a
-                            type narrower than a word says what was tested only when its
-                            operand is of that type, so one that may be wider is left to
-                            its test. */
-                            for bytes in (c.byte_len().max(1) as u32)..=32 {
-                                let top = expr::mask_bits(8 * bytes);
-                                /* Only a test that fails for a number above the
-                                limit holds it under the largest of an unsigned type.
-                                One that asks whether the two are the same, or holds
-                                them against each other with their signs, does not. */
-                                let other = !fails_above || top == c;
-                                if other || (bytes < 32 && expr::value_bits(x) > 8 * bytes) {
-                                    continue;
-                                }
-                                let sum = expr::op2(op::ADD, x, expr::konst(top.wrapping_sub(c)));
-                                tested(&mut found.ops, sum, site);
-                                if bytes < 32 {
-                                    found.narrow.entry(sum).or_insert(8 * bytes);
-                                }
-                            }
-                            /* A number held against the smallest of a signed type is
-                            about to be negated, and the negative is tested as a signed
-                            one. Held against any other number it is not. */
-                            let negated = expr::op2(op::SUB, expr::konst(U256::ZERO), x);
-                            let smallest = types::signed_bound(c).filter(|_| c.is_negative());
-                            let extended = |bits: &u32| *bits == 256 || sign_extended_to(x, *bits);
-                            if let Some(bits) = smallest.filter(extended) {
-                                tested(&mut found.ops, negated, site);
-                                found.signed.entry(negated).or_insert(bits);
-                            }
-                        }
+                        number_tested(&mut found, &sides, c, code);
                     }
                 }
                 /* A value that has to be something is about to divide or to be stepped

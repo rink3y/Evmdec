@@ -3811,7 +3811,8 @@ const HELPERS: [(&str, &str); 47] = [
     ),
     (
         "_create(",
-        "    function _create(uint256 sent, uint256 at, uint256 size) private returns (uint256 made) {
+        "    function _create(uint256 sent, uint256 at, uint256 size) private \
+         returns (uint256 made) {
         assembly {
             made := create(sent, at, size)
         }
@@ -3821,7 +3822,8 @@ const HELPERS: [(&str, &str); 47] = [
     ),
     (
         "_create2(",
-        "    function _create2(uint256 sent, uint256 at, uint256 size, uint256 salt) private returns (uint256 made) {
+        "    function _create2(uint256 sent, uint256 at, uint256 size, uint256 salt) \
+         private returns (uint256 made) {
         assembly {
             made := create2(sent, at, size, salt)
         }
@@ -3911,7 +3913,8 @@ const HELPERS: [(&str, &str); 47] = [
     ),
     (
         "_log3(",
-        "    function _log3(uint256 at, uint256 size, uint256 first, uint256 second, uint256 third) private {
+        "    function _log3(uint256 at, uint256 size, uint256 first, uint256 second, \
+         uint256 third) private {
         assembly {
             log3(at, size, first, second, third)
         }
@@ -3921,7 +3924,8 @@ const HELPERS: [(&str, &str); 47] = [
     ),
     (
         "_log4(",
-        "    function _log4(uint256 at, uint256 size, uint256 first, uint256 second, uint256 third, uint256 fourth) private {
+        "    function _log4(uint256 at, uint256 size, uint256 first, uint256 second, \
+         uint256 third, uint256 fourth) private {
         assembly {
             log4(at, size, first, second, third, fourth)
         }
@@ -3929,7 +3933,6 @@ const HELPERS: [(&str, &str); 47] = [
 
 ",
     ),
-
     (
         "_div(",
         "    function _div(uint256 a, uint256 b) private pure returns (uint256 c) {
@@ -4012,7 +4015,8 @@ const HELPERS: [(&str, &str); 47] = [
     ),
     (
         "_item(",
-        "    function _item(uint256[] storage list, uint256 at) private view returns (uint256 value) {
+        "    function _item(uint256[] storage list, uint256 at) private view \
+         returns (uint256 value) {
         assembly {
             mstore(0, list.slot)
             value := sload(add(keccak256(0, 32), at))
@@ -4022,7 +4026,8 @@ const HELPERS: [(&str, &str); 47] = [
     function _item(address[] storage list, uint256 at) private view returns (address value) {
         assembly {
             mstore(0, list.slot)
-            value := and(sload(add(keccak256(0, 32), at)), 0xffffffffffffffffffffffffffffffffffffffff)
+            value := and(sload(add(keccak256(0, 32), at)), \
+         0xffffffffffffffffffffffffffffffffffffffff)
         }
     }
 
@@ -5663,7 +5668,8 @@ fn with_reading_notes(text: String) -> String {
     if marked {
         notes.push(
             "// - Which values of an event are `indexed` is not in its name. They are worked out\n\
-             //   from how the code logs it, and where more than one choice fits the first is taken."
+             //   from how the code logs it, and where more than one choice fits the first is \
+             taken."
                 .to_string(),
         );
     }
@@ -5733,6 +5739,199 @@ fn all_as_code(c: &Contract, name: &str) -> String {
     last
 }
 
+/* What the rounds of a draft settle: which functions are still written as text, and
+what each was given on the way. */
+#[derive(Default)]
+struct Settled {
+    plain: BTreeSet<usize>,
+    relaxed: BTreeMap<usize, Reach>,
+    paid: BTreeSet<usize>,
+    notes: BTreeMap<usize, String>,
+    /* A function refused in its plain text is written once more with every place in
+    memory as the number the code has for it. What it was first refused for, and that
+    text, are kept for the note it gets if the second text is refused too. */
+    numbered: BTreeSet<usize>,
+    tried: BTreeMap<usize, (String, String)>,
+}
+
+/* A header holds each argument to its type and the call to the length of its
+arguments. Code from before 0.8 and Vyper do so their own way, and their files are
+compared on the calls a caller would make. Other code is held to both. */
+fn validating(c: &Contract) -> bool {
+    let first_strict = crate::compiler::Version::new(0, 8, 0);
+    let older = c.compiler.version.is_some_and(|v| v < first_strict)
+        || c.compiler.below.is_some_and(|v| v <= first_strict);
+    c.compiler.kind != Kind::Vyper && !older
+}
+
+/* Text a compiler takes may still say something the code does not. Each function
+written as text is held to what its header and its names promise beyond the body, and
+one that fails is given back with why. `read` has the variables read by a getter. */
+fn unsound(
+    c: &Contract,
+    draft: &Draft,
+    layout: &str,
+    read: &BTreeSet<usize>,
+    settled: &Settled,
+) -> Vec<(usize, String)> {
+    let plain = &settled.plain;
+    // A function whose name is known answers the selector of that name only if its
+    // header has the types the name is known with.
+    let misnamed = |(i, f): (usize, &Function)| {
+        let written = plain.contains(&i) && f.kind == FnKind::External && !f.inlined;
+        (written && !read.contains(&i) && !answers_its_selector(f)).then_some(i)
+    };
+    let named = c.functions.iter().enumerate().filter_map(misnamed);
+    let mut found: Vec<(usize, String)> = named.map(|i| (i, OTHER_SELECTOR.to_string())).collect();
+    let walked = RefCell::default();
+    let mirrors = |name: &str| quiet_helper(c, name, &TAKES, &walked);
+    let twice = events_declared_twice(c);
+    let held = validating(c);
+    for (from, to, i) in draft.spans.iter().filter(|(_, _, i)| plain.contains(i)) {
+        let text = draft.text.get(*from..*to).unwrap_or_default();
+        let outward = c.functions[*i].kind == FnKind::External;
+        // Only a function on its second text is in the list of those tried.
+        let tried = settled.tried.get(i);
+        if let Some((why, _)) = tried.filter(|_| !layout_kept(text, &mirrors)) {
+            found.push((*i, why.clone()));
+            continue;
+        }
+        if let Some(why) = kept_another_way(c, layout, text) {
+            found.push((*i, why.to_string()));
+            continue;
+        }
+        if twice
+            .iter()
+            .any(|event| text.contains(&format!("emit {event}(")))
+        {
+            found.push((*i, TWO_EVENTS.to_string()));
+            continue;
+        }
+        let renamed = outward && c.functions[*i].signature.is_none();
+        let reads_selector = || {
+            let own = std::iter::once(*i).chain(helpers(c, plain, vec![*i]));
+            own.into_iter()
+                .any(|f| reads_its_selector(&text_of(c, draft, f)))
+        };
+        if renamed && reads_selector() {
+            found.push((*i, OWN_SELECTOR.to_string()));
+        } else if renamed && copies_an_argument(text) {
+            found.push((*i, COPIED_BY_GUESS.to_string()));
+        } else if let Some(word) = unwritten_word(text) {
+            let why = format!("It reads `{word}`, a word the text never writes");
+            found.push((*i, why));
+        } else if outward && tests_an_argument_late(text) {
+            found.push((*i, LATE_TEST.to_string()));
+        } else if outward && held && c.functions[*i].unheld {
+            found.push((*i, UNHELD.to_string()));
+        } else if outward && held && !tests_its_length(c, &c.functions[*i]) {
+            found.push((*i, SHORT_CALL.to_string()));
+        }
+    }
+    found
+}
+
+/* A fault a compiler would find is mended where a header can say more: that its
+function takes ether, reads the state or writes it. Any other is a fault of the function
+it lies in, and goes to `failed`. Says whether a header was given more to say. */
+fn eased(
+    draft: &Draft,
+    faults: &[sema::Fault],
+    settled: &mut Settled,
+    failed: &mut Vec<(usize, String)>,
+) -> bool {
+    let mut eased = false;
+    for fault in faults {
+        let within = |(from, to, _): &(usize, usize, usize)| {
+            *from <= fault.span.from && fault.span.from < *to
+        };
+        let Some(at) = draft.spans.iter().position(within) else {
+            continue;
+        };
+        let i = draft.spans[at].2;
+        // What a header has to say is said by the function the header belongs to,
+        // which for a helper written into its caller is the caller.
+        let owner = match headed(draft, i) || at == 0 {
+            true => i,
+            false => draft.spans[at - 1].2,
+        };
+        let more = match fault.needs {
+            Some(syntax::Mutability::Payable) => settled.paid.insert(owner),
+            Some(syntax::Mutability::View) => {
+                let new = !settled.relaxed.contains_key(&owner);
+                if new {
+                    settled.relaxed.insert(owner, Reach::Reads);
+                }
+                new
+            }
+            Some(_) => settled.relaxed.insert(owner, Reach::Writes) != Some(Reach::Writes),
+            None => false,
+        };
+        eased |= more;
+        if !more {
+            let about = draft.text.get(fault.span.from..fault.span.to);
+            failed.push((i, refusal(&fault.message, about.unwrap_or_default())));
+        }
+    }
+    eased
+}
+
+/* Each function that failed is given its second text if it has one, and otherwise
+leaves the plain ones with a note of why, and takes its callers with it. Says whether
+anything changed. */
+fn left(
+    c: &Contract,
+    draft: &Draft,
+    mut failed: Vec<(usize, String)>,
+    settled: &mut Settled,
+) -> bool {
+    let callers = |of: usize| {
+        let pc = c.functions[of].pc;
+        let all = c.functions.iter().enumerate();
+        all.filter(move |(_, f)| f.calls.contains(&pc))
+            .map(|(i, _)| i)
+    };
+    let mut moved = false;
+    // The first fault of a function is the one a reader meets first.
+    failed.reverse();
+    // A function that fails because one it calls did is mended by no other text.
+    let mut followed: BTreeSet<usize> = BTreeSet::new();
+    // A function has one entry for each fault. Its later ones this time round are
+    // faults of the text it is about to leave.
+    let mut retried: BTreeSet<usize> = BTreeSet::new();
+    while let Some((i, why)) = failed.pop() {
+        if !settled.plain.contains(&i) || retried.contains(&i) {
+            continue;
+        }
+        let other_text = c.functions[i].numbered.is_some() && !followed.contains(&i);
+        if other_text && !settled.tried.contains_key(&i) {
+            settled.tried.insert(i, (why, text_of(c, draft, i)));
+            settled.numbered.insert(c.functions[i].pc);
+            retried.insert(i);
+            moved = true;
+            continue;
+        }
+        settled.plain.remove(&i);
+        moved = true;
+        // A helper written into its one caller fails as part of that caller.
+        let own_text = headed(draft, i);
+        let (why, shown) = match settled.tried.remove(&i) {
+            Some(first) => first,
+            None => (why, text_of(c, draft, i)),
+        };
+        if own_text {
+            settled.notes.insert(i, noted(&why, &shown));
+        }
+        let gone = match own_text {
+            true => format!("It calls {}, which is kept as code", c.functions[i].name),
+            false => why,
+        };
+        followed.extend(callers(i));
+        failed.extend(callers(i).map(|caller| (caller, gone.clone())));
+    }
+    moved
+}
+
 /* The Solidity file with no compiler asked and nothing run beside the bytecode. Every
 function is first written in its plain form. What a compiler would refuse in that text
 is found by reading it as a compiler does, and a function it would refuse is left as
@@ -5740,9 +5939,12 @@ the code it was, which says the same thing in a form that is always taken. */
 #[must_use]
 pub fn draft(c: &Contract, name: &str) -> String {
     let mut public = getters(c);
-    let mut plain = printable(c);
+    let mut settled = Settled {
+        plain: printable(c),
+        ..Settled::default()
+    };
     let orphans = c.functions.iter().enumerate();
-    plain.extend(
+    settled.plain.extend(
         orphans
             .filter(|(_, f)| f.kind == FnKind::Orphan)
             .map(|(i, _)| i),
@@ -5757,30 +5959,9 @@ pub fn draft(c: &Contract, name: &str) -> String {
         fallback_only: true,
         ..Shape::default()
     };
-    let mut relaxed: BTreeMap<usize, Reach> = BTreeMap::new();
-    let mut paid: BTreeSet<usize> = BTreeSet::new();
-    let mut notes: BTreeMap<usize, String> = BTreeMap::new();
-    /* A function refused in its plain text is written once more with every place in
-    memory as the number the code has for it. What it was first refused for, and that
-    text, are kept for the note it gets if the second text is refused too. */
-    let mut numbered: BTreeSet<usize> = BTreeSet::new();
-    let mut tried: BTreeMap<usize, (String, String)> = BTreeMap::new();
     // The text each helper was first given, for one that is left with no caller to read.
     let mut first: Option<BTreeMap<usize, String>> = None;
-    let callers = |of: usize| {
-        let pc = c.functions[of].pc;
-        let all = c.functions.iter().enumerate();
-        all.filter(move |(_, f)| f.calls.contains(&pc))
-            .map(|(i, _)| i)
-    };
     let trace = std::env::var_os("EVMDEC_RAISE_TRACE").is_some();
-    /* A header holds each argument to its type and the call to the length of its
-    arguments. Code from before 0.8 and Vyper do so their own way, and their files are
-    compared on the calls a caller would make. Other code is held to both. */
-    let first_strict = crate::compiler::Version::new(0, 8, 0);
-    let older = c.compiler.version.is_some_and(|v| v < first_strict)
-        || c.compiler.below.is_some_and(|v| v <= first_strict);
-    let validating = c.compiler.kind != Kind::Vyper && !older;
     // Each time round a function is given more room or leaves the plain ones.
     for _ in 0..4 * c.functions.len() + 8 {
         crate::clock::check();
@@ -5793,25 +5974,25 @@ pub fn draft(c: &Contract, name: &str) -> String {
         let layout = layout(c, &taken, &public);
         let stands = |i: &usize| {
             let inside = matches!(c.functions[*i].kind, FnKind::Internal | FnKind::Orphan);
-            inside || plain.contains(i) || read.contains(i)
+            inside || settled.plain.contains(i) || read.contains(i)
         };
         /* No helper is kept as code behind a header here, as the checked file keeps
         them. The machine that runs such a helper lays its stack far up in memory,
         which costs more gas than a block holds. A helper that cannot stay text takes
         its callers with it into the code of the whole contract, which runs as it did. */
         let text = Plain {
-            functions: &plain,
+            functions: &settled.plain,
             layout: &layout,
             public: &read,
             clean: printable(c).iter().all(stands),
-            relaxed: &relaxed,
+            relaxed: &settled.relaxed,
             drafted: true,
             packed: &BTreeSet::new(),
             called: &Called::default(),
             bridged: &BTreeMap::new(),
-            paid: &paid,
-            notes: &notes,
-            numbered: &numbered,
+            paid: &settled.paid,
+            notes: &settled.notes,
+            numbered: &settled.numbered,
         };
         let draft = compose(c, name, &shape, Some(&text));
         if c.refused == Refused::LeftAsText {
@@ -5825,59 +6006,8 @@ pub fn draft(c: &Contract, name: &str) -> String {
                 .map(|(_, _, i)| (*i, text_of(c, &draft, *i)))
                 .collect()
         });
-        // A function whose name is known answers the selector of that name only if its
-        // header has the types the name is known with.
-        let misnamed = |(i, f): (usize, &Function)| {
-            let written = plain.contains(&i) && f.kind == FnKind::External && !f.inlined;
-            (written && !read.contains(&i) && !answers_its_selector(f)).then_some(i)
-        };
-        let named = c.functions.iter().enumerate().filter_map(misnamed);
-        let mut unsound: Vec<(usize, String)> =
-            named.map(|i| (i, OTHER_SELECTOR.to_string())).collect();
-        let walked = RefCell::default();
-        let mirrors = |name: &str| quiet_helper(c, name, &TAKES, &walked);
-        let twice = events_declared_twice(c);
-        for (from, to, i) in draft.spans.iter().filter(|(_, _, i)| plain.contains(i)) {
-            let text = draft.text.get(*from..*to).unwrap_or_default();
-            let outward = c.functions[*i].kind == FnKind::External;
-            // Only a function on its second text is in the list of those tried.
-            if let Some((why, _)) = tried.get(i).filter(|_| !layout_kept(text, &mirrors)) {
-                unsound.push((*i, why.clone()));
-                continue;
-            }
-            if let Some(why) = kept_another_way(c, &layout.text, text) {
-                unsound.push((*i, why.to_string()));
-                continue;
-            }
-            if twice
-                .iter()
-                .any(|event| text.contains(&format!("emit {event}(")))
-            {
-                unsound.push((*i, TWO_EVENTS.to_string()));
-                continue;
-            }
-            let renamed = outward && c.functions[*i].signature.is_none();
-            let reads_selector = || {
-                let own = std::iter::once(*i).chain(helpers(c, &plain, vec![*i]));
-                own.into_iter()
-                    .any(|f| reads_its_selector(&text_of(c, &draft, f)))
-            };
-            if renamed && reads_selector() {
-                unsound.push((*i, OWN_SELECTOR.to_string()));
-            } else if renamed && copies_an_argument(text) {
-                unsound.push((*i, COPIED_BY_GUESS.to_string()));
-            } else if let Some(word) = unwritten_word(text) {
-                let why = format!("It reads `{word}`, a word the text never writes");
-                unsound.push((*i, why));
-            } else if outward && tests_an_argument_late(text) {
-                unsound.push((*i, LATE_TEST.to_string()));
-            } else if outward && validating && c.functions[*i].unheld {
-                unsound.push((*i, UNHELD.to_string()));
-            } else if outward && validating && !tests_its_length(c, &c.functions[*i]) {
-                unsound.push((*i, SHORT_CALL.to_string()));
-            }
-        }
-        if faults.is_empty() && unsound.is_empty() {
+        let mut failed = unsound(c, &draft, &layout.text, &read, &settled);
+        if faults.is_empty() && failed.is_empty() {
             if !draft.text.contains(CODE_GOES_HERE) {
                 return with_reading_notes(draft.text);
             }
@@ -5887,99 +6017,29 @@ pub fn draft(c: &Contract, name: &str) -> String {
             let inside = |i: &usize| c.functions[*i].kind == FnKind::Internal;
             let lost = texts.iter().filter(|(i, _)| inside(i) && !written(i));
             let lost: Vec<(usize, String)> = lost
-                .filter(|(i, _)| !notes.contains_key(*i))
+                .filter(|(i, _)| !settled.notes.contains_key(*i))
                 .map(|(i, text)| (*i, noted(UNCALLED, text)))
                 .collect();
             if !lost.is_empty() {
-                notes.extend(lost);
+                settled.notes.extend(lost);
                 continue;
             }
             let own = version(c).filter(|_| shape.own_version);
             let code = unshadowed(&own_translation(c, own), &declared_names(&draft.text));
             let whole = draft.text.replacen(CODE_GOES_HERE, &code, 1);
-            let noted = with_code_noted(whole, notes.len(), plain.len() + notes.len());
+            let kept = settled.notes.len();
+            let noted = with_code_noted(whole, kept, settled.plain.len() + kept);
             return with_reading_notes(noted);
         }
-        let mut failed: Vec<(usize, String)> = Vec::new();
-        let mut eased = false;
-        failed.extend(unsound);
-        for fault in &faults {
-            let within = |(from, to, _): &(usize, usize, usize)| {
-                *from <= fault.span.from && fault.span.from < *to
-            };
-            let Some(at) = draft.spans.iter().position(within) else {
-                continue;
-            };
-            let i = draft.spans[at].2;
-            // What a header has to say is said by the function the header belongs to,
-            // which for a helper written into its caller is the caller.
-            let owner = match headed(&draft, i) || at == 0 {
-                true => i,
-                false => draft.spans[at - 1].2,
-            };
-            let more = match fault.needs {
-                Some(syntax::Mutability::Payable) => paid.insert(owner),
-                Some(syntax::Mutability::View) => {
-                    let new = !relaxed.contains_key(&owner);
-                    if new {
-                        relaxed.insert(owner, Reach::Reads);
-                    }
-                    new
-                }
-                Some(_) => relaxed.insert(owner, Reach::Writes) != Some(Reach::Writes),
-                None => false,
-            };
-            eased |= more;
-            if !more {
-                let about = draft.text.get(fault.span.from..fault.span.to);
-                failed.push((i, refusal(&fault.message, about.unwrap_or_default())));
-            }
-        }
+        let mended = eased(&draft, &faults, &mut settled, &mut failed);
         if trace {
             let said: Vec<&str> = faults.iter().take(4).map(|f| f.message.as_str()).collect();
-            eprintln!("{} faults, {} plain: {said:?}", faults.len(), plain.len());
-        }
-        let mut moved = eased;
-        // The first fault of a function is the one a reader meets first.
-        failed.reverse();
-        // A function that fails because one it calls did is mended by no other text.
-        let mut followed: BTreeSet<usize> = BTreeSet::new();
-        // A function has one entry for each fault. Its later ones this time round are
-        // faults of the text it is about to leave.
-        let mut retried: BTreeSet<usize> = BTreeSet::new();
-        while let Some((i, why)) = failed.pop() {
-            if !plain.contains(&i) || retried.contains(&i) {
-                continue;
-            }
-            let other_text = c.functions[i].numbered.is_some() && !followed.contains(&i);
-            if other_text && !tried.contains_key(&i) {
-                tried.insert(i, (why, text_of(c, &draft, i)));
-                numbered.insert(c.functions[i].pc);
-                retried.insert(i);
-                moved = true;
-                continue;
-            }
-            plain.remove(&i);
-            moved = true;
-            // A helper written into its one caller fails as part of that caller.
-            let own_text = headed(&draft, i);
-            let (why, shown) = match tried.remove(&i) {
-                Some(first) => first,
-                None => (why, text_of(c, &draft, i)),
-            };
-            if own_text {
-                notes.insert(i, noted(&why, &shown));
-            }
-            let gone = match own_text {
-                true => format!("It calls {}, which is kept as code", c.functions[i].name),
-                false => why,
-            };
-            followed.extend(callers(i));
-            failed.extend(callers(i).map(|caller| (caller, gone.clone())));
+            let plain = settled.plain.len();
+            eprintln!("{} faults, {plain} plain: {said:?}", faults.len());
         }
         // A fault that is in no function is in what they share: first the variables
         // that were declared public, then the events.
-        if moved {
+        if left(c, &draft, failed, &mut settled) || mended {
             continue;
         }
         if !public.is_empty() {

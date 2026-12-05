@@ -2518,13 +2518,21 @@ pub struct Tested {
     pub untold: Vec<ExprId>,
 }
 
-/* A test the printer leaves out is told by its operator, and an operator prints where its
-value is used. When a step whose order shows lies between the test and the use, the value
-gets a name where the code tests it. A test whose operator can be put neither beside it
-nor under a name there is told by nothing on the way the code took, and is handed back
-to be printed. */
-pub fn name_tested(l: &Lifted, names: &Names) -> Tested {
-    let g = Graph::new(l);
+// A test the printer leaves out, for its operator to tell.
+fn left_out(st: &Stmt, names: &Names) -> bool {
+    matches!(st, Stmt::Require { cond, data, .. }
+        if emit::is_hidden_require(*cond, data.as_deref(), names))
+}
+
+// The values some left-out test tests: where each is used, in what order they were
+// first met, and where each is tested.
+struct TestedValues {
+    uses: HashMap<ExprId, Vec<(usize, Pos)>>,
+    first_seen: HashMap<ExprId, usize>,
+    sites: HashMap<ExprId, Vec<emit::Site>>,
+}
+
+fn tested_values(l: &Lifted, g: &Graph, names: &Names) -> TestedValues {
     let mut uses: HashMap<ExprId, Vec<(usize, Pos)>> = HashMap::new();
     let mut first_seen: HashMap<ExprId, usize> = HashMap::new();
     let mut sites: HashMap<ExprId, Vec<emit::Site>> = HashMap::new();
@@ -2547,13 +2555,9 @@ pub fn name_tested(l: &Lifted, names: &Names) -> Tested {
             }
         }
     };
-    let hidden = |st: &Stmt| {
-        matches!(st, Stmt::Require { cond, data, .. }
-            if emit::is_hidden_require(*cond, data.as_deref(), names))
-    };
     for nd in l.nodes.iter().filter(|nd| g.reachable[nd.id]) {
         for (i, st) in nd.stmts.iter().enumerate() {
-            if !hidden(st) {
+            if !left_out(st, names) {
                 note(lift::stmt_exprs(st), (nd.id, Pos::Stmt(i)));
             }
         }
@@ -2565,6 +2569,53 @@ pub fn name_tested(l: &Lifted, names: &Names) -> Tested {
         let read = l.edge_assigns[edge].iter().map(|(_, v)| *v);
         note(read.collect(), (edge.0, Pos::Edge));
     }
+    TestedValues {
+        uses,
+        first_seen,
+        sites,
+    }
+}
+
+/* How far past a test its operator still stands beside it: up to the first step whose
+order shows, through each node that has only the one way in. */
+fn beside_reach(
+    l: &Lifted,
+    g: &Graph,
+    (n, i): emit::Site,
+    shows: impl Fn(emit::Site) -> bool,
+) -> HashMap<usize, Pos> {
+    let mut reach: HashMap<usize, Pos> = HashMap::new();
+    let (mut node, mut from) = (n, i + 1);
+    loop {
+        let count = l.nodes[node].stmts.len();
+        if let Some(k) = (from..count).find(|k| shows((node, *k))) {
+            reach.insert(node, Pos::Stmt(k));
+            break;
+        }
+        reach.insert(node, Pos::Edge);
+        match l.nodes[node].term {
+            Term::Jump(t) if g.preds[t].len() == 1 && !reach.contains_key(&t) => {
+                (node, from) = (t, 0);
+            }
+            _ => break,
+        }
+    }
+    reach
+}
+
+/* A test the printer leaves out is told by its operator, and an operator prints where its
+value is used. When a step whose order shows lies between the test and the use, the value
+gets a name where the code tests it. A test whose operator can be put neither beside it
+nor under a name there is told by nothing on the way the code took, and is handed back
+to be printed. */
+pub fn name_tested(l: &Lifted, names: &Names) -> Tested {
+    let g = Graph::new(l);
+    let TestedValues {
+        uses,
+        first_seen,
+        sites,
+    } = tested_values(l, &g, names);
+    let hidden = |st: &Stmt| left_out(st, names);
     let assigned = |x: usize, reads: &HashSet<ExprId>| {
         let by_stmt = l.nodes[x]
             .stmts
@@ -2622,22 +2673,7 @@ pub fn name_tested(l: &Lifted, names: &Names) -> Tested {
                 (other && !made_later(step)) || ordered(s, names)
             };
             let later: Vec<&(usize, Pos)> = at.iter().filter(|u| past((n, i), u)).collect();
-            let mut reach: HashMap<usize, Pos> = HashMap::new();
-            let (mut node, mut from) = (n, i + 1);
-            loop {
-                let count = l.nodes[node].stmts.len();
-                if let Some(k) = (from..count).find(|k| shows((node, *k))) {
-                    reach.insert(node, Pos::Stmt(k));
-                    break;
-                }
-                reach.insert(node, Pos::Edge);
-                match l.nodes[node].term {
-                    Term::Jump(t) if g.preds[t].len() == 1 && !reach.contains_key(&t) => {
-                        (node, from) = (t, 0);
-                    }
-                    _ => break,
-                }
-            }
+            let reach = beside_reach(l, &g, (n, i), shows);
             let beside = |(u, p): &(usize, Pos)| reach.get(u).is_some_and(|last| p <= last);
             if later.iter().any(|u| beside(u)) || made_before(l, &g, at, (n, i), shows) {
                 told.insert((n, i));

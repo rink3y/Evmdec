@@ -426,8 +426,9 @@ impl TypeEnv {
 
     #[must_use]
     pub fn param_proven(&self, pc: usize, word: u32) -> bool {
+        // An argument the function's own code never touches is held to no type by it.
         let class = self.ids.get(&Loc::Param { scope: pc, word });
-        class.is_none_or(|i| proven(&self.classes[*i]))
+        class.is_some_and(|i| proven(&self.classes[*i]))
     }
 
     fn hint(&mut self, loc: Option<Loc>, t: Ty) {
@@ -831,11 +832,14 @@ impl TypeEnv {
     word it turns away is the caller's argument at that place, or a word the caller was
     itself handed the place of. */
     fn decoded(&mut self, functions: &[(usize, &Lifted)], arity: impl Fn(usize) -> Option<usize>) {
+        let plain_decoders = functions.iter().filter(|(_, l)| only_decodes(l));
+        let plain_decoders: HashSet<usize> = plain_decoders.map(|(pc, _)| *pc).collect();
         loop {
             let mut found: Vec<(usize, Decoded)> = Vec::new();
             for (pc, l) in functions {
                 for site in ssa::call_sites(l, &arity) {
                     let read = self.decoders.get(&site.callee);
+                    let read = read.filter(|_| plain_decoders.contains(&site.callee));
                     let (Some(read), Some(k)) = (read, arity(site.callee)) else {
                         continue;
                     };
@@ -1668,6 +1672,28 @@ fn read_through_argument(word: ExprId) -> Option<Place> {
         Node::Arg(slot) => Some(Place { slot, past }),
         _ => None,
     }
+}
+
+/* A header holds an argument to its type before anything else happens. A helper that
+does so for its caller stands for a header only where it does nothing else: it changes
+nothing, calls nothing, and fails only the way a decoder does. A helper that does the
+function's own work reads an argument where it first needs it, after it may have failed
+for something else, and what it turns away there a header would turn away too early. */
+fn only_decodes(l: &Lifted) -> bool {
+    let acts = |s: &Stmt| {
+        matches!(
+            s,
+            Stmt::SStore { .. } | Stmt::Call { .. } | Stmt::Create { .. } | Stmt::Log { .. }
+        )
+    };
+    let says = |t: &Term| match t {
+        Term::Revert { len, .. } => expr::as_const(*len) != Some(U256::ZERO),
+        Term::Return { .. } | Term::Stop | Term::SelfDestruct(..) => true,
+        _ => false,
+    };
+    !l.nodes
+        .iter()
+        .any(|nd| nd.stmts.iter().any(acts) || says(&nd.term))
 }
 
 // The way a decoder turns a call away: a revert that says nothing.

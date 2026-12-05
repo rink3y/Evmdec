@@ -3874,7 +3874,9 @@ fn calls_by_name(code: &str, name: &str) -> bool {
 
 // A type whose values lie somewhere is written with where: a compiler takes no other.
 fn placed(ty: &str, place: &str) -> String {
-    let lies_somewhere = ty == "bytes" || ty == "string" || ty.ends_with(']');
+    // A tuple is a struct to a file, and a struct is always said to lie somewhere.
+    let tuple = ty.starts_with('(');
+    let lies_somewhere = ty == "bytes" || ty == "string" || ty.ends_with(']') || tuple;
     match lies_somewhere && !ty.contains(' ') {
         true => format!("{ty} {place}"),
         false => ty.to_string(),

@@ -981,7 +981,11 @@ fn types_join_evidence_across_keys_fields_and_layouts() {
         ),
         (
             "oneinch_v5.hex",
-            "function func_62e238bb((uint256,address,address,address,address,address,uint256,uint256,uint256,bytes) arg0, bytes calldata arg1, bytes calldata arg2, uint256 arg3, uint256 arg4, uint256 arg5)",
+            "struct Tuple3 { uint256 f0; address f1; address f2; address f3; address f4; address f5; uint256 f6; uint256 f7; uint256 f8; bytes f9; }",
+        ),
+        (
+            "oneinch_v5.hex",
+            "function func_62e238bb(Tuple3 calldata arg0, bytes calldata arg1, bytes calldata arg2, uint256 arg3, uint256 arg4, uint256 arg5)",
         ),
     ] {
         assert!(source(file).contains(header), "{file}: missing `{header}`");

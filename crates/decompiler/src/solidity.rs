@@ -3798,6 +3798,99 @@ pub struct Draft {
     spans: Vec<(usize, usize, usize)>,
 }
 
+/* The tuples the arguments of the contract's functions are made of, each after the ones
+it is made of. A file has no type for a tuple but a struct it declares, so each tuple
+gets one, named by its place in this list. */
+fn tuples(c: &Contract) -> Vec<String> {
+    let outward = c.functions.iter().filter(|f| f.kind == FnKind::External);
+    let types = outward.flat_map(|f| &f.params).map(|p| p.ty.as_str());
+    tuples_in(types)
+}
+
+// A type that starts with a tuple, as the tuple and what follows it: the marks of a list.
+fn tuple_of(ty: &str) -> Option<(&str, &str)> {
+    let inner = ty.strip_prefix('(')?;
+    let closed = "(".len() + close_of(inner)? + ")".len();
+    Some(ty.split_at(closed))
+}
+
+fn tuple_name(at: usize) -> String {
+    format!("Tuple{}", at + 1)
+}
+
+fn tuples_in<'a>(types: impl Iterator<Item = &'a str>) -> Vec<String> {
+    fn within(ty: &str, found: &mut Vec<String>) {
+        let Some((tuple, _)) = tuple_of(ty) else {
+            return;
+        };
+        for part in abi::split_top(&tuple[1..tuple.len() - 1]) {
+            within(part, found);
+        }
+        if !found.iter().any(|known| known == tuple) {
+            found.push(tuple.to_string());
+        }
+    }
+    let mut found = Vec::new();
+    for ty in types {
+        within(ty, &mut found);
+    }
+    found
+}
+
+fn struct_typed(ty: &str, tuples: &[String]) -> Option<String> {
+    let Some((tuple, lists)) = tuple_of(ty) else {
+        return Some(ty.to_string());
+    };
+    let at = tuples.iter().position(|known| known == tuple)?;
+    Some(format!("{}{lists}", tuple_name(at)))
+}
+
+/* An argument that is a tuple is given the struct declared for the tuple. The body
+reads the argument from the call data as the code does, so nothing in it depends on the
+names of the fields. */
+fn drafted_header(f: &Function, tuples: &[String]) -> String {
+    let mut head = crate::decompile::fmt_function_header(f);
+    for p in f.params.iter().filter(|p| p.ty.starts_with('(')) {
+        if let Some(named) = struct_typed(&p.ty, tuples) {
+            let (as_tuple, as_struct) = (format!("{} calldata", p.ty), format!("{named} calldata"));
+            head = head.replace(&as_tuple, &as_struct);
+        }
+    }
+    head
+}
+
+// A struct is declared only where the text names it, or names one made of it.
+fn tuples_declared(tuples: &[String], text: &str) -> String {
+    let fields = |tuple: &str| -> Vec<String> {
+        let inner = &tuple[1..tuple.len() - 1];
+        let parts = abi::split_top(inner).into_iter();
+        parts
+            .filter_map(|part| struct_typed(part, tuples))
+            .collect()
+    };
+    let mut needed: Vec<bool> = (0..tuples.len())
+        .map(|at| mentions(text, &tuple_name(at)))
+        .collect();
+    // A tuple comes after the ones it is made of, so one pass from the last finds them.
+    for at in (0..tuples.len()).rev() {
+        let made_of = fields(&tuples[at]);
+        for inner in 0..at {
+            let part = made_of.iter().any(|f| mentions(f, &tuple_name(inner)));
+            needed[inner] |= needed[at] && part;
+        }
+    }
+    let mut out = String::new();
+    for at in (0..tuples.len()).filter(|at| needed[*at]) {
+        let listed = fields(&tuples[at]).into_iter().enumerate();
+        let listed: String = listed.map(|(k, ty)| format!(" {ty} f{k};")).collect();
+        out.push_str(&format!("    struct {} {{{listed} }}\n", tuple_name(at)));
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
 // A struct of plain words, for each length of one a function keeps in memory.
 fn structs_declared(text: &str) -> String {
     let named = text.match_indices("Words").filter_map(|(at, held)| {
@@ -4354,6 +4447,7 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
     }
     let errors_at = out.len();
     let mut written = BTreeSet::new();
+    let structs = tuples(c);
     for (i, f) in c.functions.iter().enumerate() {
         if plain.is_some_and(|p| p.public.contains(&i)) {
             continue;
@@ -4377,7 +4471,7 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
         let external = f.kind == FnKind::External && !f.inlined;
         let drafted = |p: &&Plain<'_>| p.drafted && external && p.functions.contains(&i);
         if let Some(plain) = plain.filter(drafted) {
-            let head = crate::decompile::fmt_function_header(f);
+            let head = drafted_header(f, &structs);
             let head = widened(head, plain.relaxed.get(&i));
             let (head, text) = taking_value(head, body(c, f, plain), plain.paid.contains(&i));
             let head = held_in_memory(&head, &text);
@@ -4489,7 +4583,8 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
     let modifiers = with_modifiers(&mut out, &mut spans) + &with_locks(&mut out, &mut spans);
     wrappers_filled(&mut out, &mut spans);
     let errors = format!(
-        "{}{}{modifiers}",
+        "{}{}{}{modifiers}",
+        tuples_declared(&structs, &out[errors_at..]),
         structs_declared(&out[errors_at..]),
         errors_declared(&out[errors_at..])
     );
@@ -6347,6 +6442,31 @@ mod tests {
         );
         let line = "if (unchecked(unchecked(a ** b) ** c) > 0 && x) {";
         assert_eq!(wrapping_calls(line), format!("if ({nested} > 0 && x) {{"));
+    }
+
+    #[test]
+    fn a_tuple_is_written_as_the_struct_declared_for_it() {
+        let types = [
+            "(address,uint256)[]",
+            "uint256",
+            "(uint256,(address,uint256)[])",
+        ];
+        let tuples = tuples_in(types.into_iter());
+        assert_eq!(
+            tuples,
+            ["(address,uint256)", "(uint256,(address,uint256)[])"]
+        );
+        let listed = struct_typed("(address,uint256)[]", &tuples);
+        assert_eq!(listed.as_deref(), Some("Tuple1[]"));
+        // The struct a text names is declared, and so is one it is made of.
+        let declared = tuples_declared(&tuples, "function f(Tuple2 calldata a) external {");
+        let both = "    struct Tuple1 { address f0; uint256 f1; }\n    \
+                    struct Tuple2 { uint256 f0; Tuple1[] f1; }\n\n";
+        assert_eq!(declared, both);
+        assert_eq!(
+            tuples_declared(&tuples, "function f(uint256 a) external {"),
+            ""
+        );
     }
 
     #[test]

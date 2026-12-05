@@ -18,8 +18,8 @@ fn compared(name: &str, how: &[&str], kept: usize) {
     let code = format!("{dir}/{name}.hex");
     let names = format!("{dir}/signatures.txt");
     for (sigs, asked) in [
-        (names.as_str(), vec!["decompile"]),
-        ("", vec!["decompile", "--no-sigs"]),
+        (names.as_str(), vec!["decompile", "--exact"]),
+        ("", vec!["decompile", "--exact", "--no-sigs"]),
     ] {
         let run = |args: &[&str]| {
             Command::new(env!("CARGO_BIN_EXE_evmdec"))

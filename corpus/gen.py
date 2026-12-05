@@ -217,7 +217,7 @@ def written(source): return hashlib.sha256(source.encode()).hexdigest()[:12]
 
 def compared(tag, code, env, old, named, hashes):
     result = {"build": tag, "mode": "named" if named else "bare", "functions": {}}
-    run = logic.ran([logic.BIN, "decompile", code] + ([] if named else ["--no-sigs"]), env)
+    run = logic.ran([logic.BIN, "decompile", "--exact", code] + ([] if named else ["--no-sigs"]), env)
     if run.returncode != 0:
         result["failed"] = "decompile: " + run.stderr.strip()[-200:]
         return result

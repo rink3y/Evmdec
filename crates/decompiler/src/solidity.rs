@@ -696,7 +696,13 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
         let long_enough = code.strip_prefix("require(msg.data.length - 4 >= ");
         let counted = long_enough.and_then(|rest| rest.strip_suffix(");"));
         let sized = counted.is_some_and(|n| n.parse::<usize>().is_ok());
-        let made = external && (sized || decoder_test(code));
+        /* Text that is only read leaves a decoder's tests to the header, whose words
+        say them, also where the code makes them in steps that wrap. A file that is
+        built keeps those: there the header's tests have to be the code's. */
+        let read_only = c.refused == Refused::LeftAsText;
+        let unmarked = code.replace("unchecked(", "(");
+        let decoded = decoder_test(code) || (read_only && decoder_test(&unmarked));
+        let made = external && (sized || decoded);
         // Framed code tests each address it is given, as the compiler does for a header.
         let high = code.strip_prefix("require(");
         let high = high.and_then(|rest| rest.strip_suffix(" >> 160 == 0);"));
@@ -5091,8 +5097,9 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
         }
     }
     let declared = declared_names(&out);
-    let as_called =
-        (!renamed.is_empty() && reads_before_the_arguments(&out)).then(|| read_as_called(&renamed));
+    // Only a file that is built answers other selectors than the code did.
+    let built = c.refused == Refused::KeptAsCode && !renamed.is_empty();
+    let as_called = (built && reads_before_the_arguments(&out)).then(|| read_as_called(&renamed));
     for (used, helper) in HELPERS {
         if out.contains(used) {
             let read = as_called.as_deref().filter(|_| used == "_calldata(");

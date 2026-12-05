@@ -8,6 +8,14 @@ fn as_text() -> Options {
     }
 }
 
+// The file that always builds, where a function a compiler would refuse is kept as code.
+fn exact() -> Options {
+    Options {
+        refused: Refused::KeptAsCode,
+        ..Options::default()
+    }
+}
+
 fn text(code_hex: &str) -> String {
     let code = evmdec::hex::decode(code_hex).expect("valid hex");
     decompile(&code, &as_text()).source
@@ -33,7 +41,7 @@ fn a_function_that_reaches_an_old_start_of_free_memory_is_kept_as_code() {
     let read_back = "60806040526004361061001d5760003560e01c631122334414610023575b60006000fd5b6024361061001d576040516005815260043515610044576040516040016040525b60405180602001604052600990525160005260206000f3fea2646970667358221220000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f64736f6c634300081a0033";
     for code in [looped, branched, read_back] {
         let code = evmdec::hex::decode(code).expect("valid hex");
-        let out = decompile(&code, &Options::default()).source;
+        let out = decompile(&code, &exact()).source;
         let why = "Kept as the code it was. It reaches memory through a place where free \
                    memory started once";
         assert!(out.contains(why), "{out}");
@@ -49,7 +57,7 @@ fn a_read_of_the_call_that_may_reach_the_selector_finds_the_one_the_code_saw() {
         "6080604052600436106100295760003560e01c8063112233441461002f5780635566778814610038575b60006000fd5b60005435600155005b602436106100295760043560005500fea2646970667358221220000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f64736f6c634300081a0033",
     )
     .expect("valid hex");
-    let out = decompile(&code, &Options::default()).source;
+    let out = decompile(&code, &exact()).source;
     assert!(out.contains("stor_1 = _calldata(stor_0);"), "{out}");
     assert!(
         out.contains("if (msg.sig == 0x31113f2b) return 0x11223344;"),

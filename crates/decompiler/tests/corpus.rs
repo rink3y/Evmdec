@@ -8,6 +8,14 @@ fn as_text() -> evmdec::decompile::Options {
     }
 }
 
+// The file that always builds, where a function a compiler would refuse is kept as code.
+fn exact() -> evmdec::decompile::Options {
+    evmdec::decompile::Options {
+        refused: evmdec::decompile::Refused::KeptAsCode,
+        ..evmdec::decompile::Options::default()
+    }
+}
+
 fn fixture(path: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);
     evmdec::hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap()
@@ -558,7 +566,7 @@ fn own_file(source: &str) -> &str {
 #[test]
 fn the_file_given_out_is_one_a_compiler_takes() {
     let asked = ["weth9", "usdt", "univ2_pair", "maker_vat", "multicall3"];
-    let given = evmdec::decompile::Options::default();
+    let given = exact();
     for (name, code) in corpus()
         .into_iter()
         .filter(|(n, _)| asked.contains(&n.as_str()))
@@ -572,11 +580,25 @@ fn the_file_given_out_is_one_a_compiler_takes() {
     }
 }
 
+/* Asked for nothing more, the file is made to be read: every function is text, also one
+a compiler would refuse, and nothing in it is the bytecode or a comment on it. */
+#[test]
+fn the_file_given_out_unasked_is_text_all_through() {
+    let code = corpus().into_iter().find(|(name, _)| name == "maker_vat");
+    let (_, code) = code.expect("the contract is in the corpus");
+    let given = evmdec::decompile::Options::default();
+    let source = evmdec::decompile::decompile(&code, &given).source;
+    for kept in ["_original", "Kept as the code", "kept as the code"] {
+        assert!(!source.contains(kept), "{kept}:\n{source}");
+    }
+    assert!(!evmdec::sema::faults(own_file(&source)).is_empty());
+}
+
 #[test]
 fn a_function_a_compiler_would_refuse_is_its_code_under_its_text() {
     let code = corpus().into_iter().find(|(name, _)| name == "maker_vat");
     let (_, code) = code.expect("the contract is in the corpus");
-    let source = evmdec::decompile::decompile(&code, &evmdec::decompile::Options::default()).source;
+    let source = evmdec::decompile::decompile(&code, &exact()).source;
     let kept = "    // Kept as the code it was. A compiler would refuse this text: ";
     let at = source.find(kept).expect("a function is kept as code");
     let note: Vec<&str> = source[at..]

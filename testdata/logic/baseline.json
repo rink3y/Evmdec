@@ -4,16 +4,16 @@
    "Abi": {
     "both": 34,
     "here": 1,
-    "neither": 780
+    "neither": 769
    },
    "Arith256": {
     "neither": 536
    },
    "ArithLegacy": {
-    "neither": 90
+    "neither": 87
    },
    "ArithUnchecked": {
-    "neither": 197
+    "neither": 189
    },
    "Bits": {
     "both": 2,
@@ -21,31 +21,31 @@
    },
    "Calls": {
     "both": 57,
-    "neither": 728
+    "neither": 717
    },
    "Dyn": {
-    "both": 172,
-    "neither": 342
+    "both": 150,
+    "neither": 353
    },
    "ErrArgs": {
     "both": 5,
-    "neither": 161
+    "neither": 154
    },
    "Errors08": {
-    "both": 62,
+    "both": 55,
     "neither": 378
    },
    "Fixed": {
     "both": 2,
-    "neither": 330
+    "neither": 319
    },
    "Flow": {
-    "both": 43,
-    "neither": 355
+    "both": 35,
+    "neither": 363
    },
    "Guard": {
     "both": 11,
-    "neither": 632
+    "neither": 621
    },
    "Mods": {
     "neither": 183
@@ -60,11 +60,11 @@
    },
    "Old05": {
     "both": 4,
-    "neither": 36
+    "neither": 35
    },
    "Store": {
-    "both": 204,
-    "neither": 702
+    "both": 186,
+    "neither": 709
    },
    "Structs": {
     "both": 42,
@@ -107,24 +107,24 @@
     "neither": 650
    },
    "Dyn": {
-    "both": 172,
-    "neither": 314
+    "both": 150,
+    "neither": 336
    },
    "ErrArgs": {
     "both": 5,
     "neither": 133
    },
    "Errors08": {
-    "both": 62,
-    "neither": 345
+    "both": 55,
+    "neither": 352
    },
    "Fixed": {
     "both": 2,
     "neither": 297
    },
    "Flow": {
-    "both": 43,
-    "neither": 333
+    "both": 35,
+    "neither": 341
    },
    "Guard": {
     "both": 11,
@@ -146,8 +146,8 @@
     "neither": 27
    },
    "Store": {
-    "both": 204,
-    "neither": 643
+    "both": 186,
+    "neither": 661
    },
    "Structs": {
     "both": 42,
@@ -193,8 +193,8 @@
     "unproven": 9
    },
    "Dyn": {
-    "code": 155,
-    "equal": 133,
+    "code": 131,
+    "equal": 157,
     "unproven": 9
    },
    "ErrArgs": {
@@ -203,8 +203,8 @@
     "unproven": 2
    },
    "Errors08": {
-    "code": 59,
-    "equal": 163,
+    "code": 52,
+    "equal": 170,
     "unproven": 2
    },
    "Fixed": {
@@ -213,8 +213,8 @@
     "unproven": 2
    },
    "Flow": {
-    "code": 34,
-    "equal": 307
+    "code": 26,
+    "equal": 315
    },
    "Guard": {
     "code": 22,
@@ -239,8 +239,8 @@
     "unproven": 1
    },
    "Store": {
-    "code": 202,
-    "equal": 474,
+    "code": 184,
+    "equal": 492,
     "unproven": 6
    },
    "Structs": {
@@ -286,8 +286,8 @@
     "unproven": 14
    },
    "Dyn": {
-    "code": 155,
-    "equal": 133,
+    "code": 131,
+    "equal": 157,
     "unproven": 9
    },
    "ErrArgs": {
@@ -296,8 +296,8 @@
     "unproven": 2
    },
    "Errors08": {
-    "code": 40,
-    "equal": 182,
+    "code": 33,
+    "equal": 189,
     "unproven": 2
    },
    "Fixed": {
@@ -306,8 +306,8 @@
     "unproven": 2
    },
    "Flow": {
-    "code": 34,
-    "equal": 307
+    "code": 26,
+    "equal": 315
    },
    "Guard": {
     "code": 11,
@@ -332,8 +332,8 @@
     "unproven": 1
    },
    "Store": {
-    "code": 202,
-    "equal": 474,
+    "code": 184,
+    "equal": 492,
     "unproven": 6
    },
    "Structs": {

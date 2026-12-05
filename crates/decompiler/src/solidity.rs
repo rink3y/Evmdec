@@ -3166,9 +3166,10 @@ fn wrapping(text: &str) -> String {
     if let Some(inner) = whole("unchecked(").or_else(|| whole("(")) {
         return wrapping(inner);
     }
+    // A step that is neither may still hold one further in, under a shift or a call.
     match whole("checked(") {
-        Some(inner) => format!("({inner})"),
-        None => text.to_string(),
+        Some(inner) => format!("({})", wrapping_calls(inner)),
+        None => wrapping_calls(text),
     }
 }
 
@@ -6358,6 +6359,13 @@ mod tests {
                     require(a == uint8(a));\n        total = a;\n        \
                     require(b == uint8(b));\n    }";
         assert!(tests_an_argument_late(late), "{late}");
+    }
+
+    #[test]
+    fn a_sum_under_a_shift_is_wrapped_inside_the_sum_around_it() {
+        let line = "while (i < unchecked(base + (unchecked(n + 31) >> 5))) {";
+        let wrapped = "while (i < _wrapping_add(base, _wrapping_add(n, 31) >> 5)) {";
+        assert_eq!(wrapping_calls(line), wrapped);
     }
 
     #[test]

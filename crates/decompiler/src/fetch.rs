@@ -45,8 +45,14 @@ pub fn fetch(
     cache: &mut CodeCache,
     log: &mut dyn FnMut(&str),
 ) -> Result<Contract, String> {
+    // Code fetched from Tron is Tron's, also where it has none of the signs of it.
+    let dialect = match crate::rpc::is_tron(chain) {
+        true => crate::decompile::Dialect::Tron,
+        false => opts.dialect,
+    };
     let opts = &Options {
         embedded: true,
+        dialect,
         ..opts.clone()
     };
     let mut fetcher = Fetcher {

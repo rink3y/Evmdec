@@ -289,7 +289,10 @@ fn decompiled(asked: Asked, shown: &Shown) -> Result<()> {
         refused,
         ..Options::default()
     };
-    let is_addr = evmdec::rpc::is_address(&input);
+    // An address written Tron's way is taken as the hex a node wants, on Tron.
+    let on_chain = evmdec::rpc::asked_for(&input, &chain);
+    let is_addr = on_chain.is_some();
+    let (input, chain) = on_chain.unwrap_or((input, chain));
     let code = if is_addr {
         None
     } else {

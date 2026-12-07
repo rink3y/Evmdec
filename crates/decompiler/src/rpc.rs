@@ -218,7 +218,57 @@ pub const CHAINS: &[Chain] = &[
             "https://etc.etcdesktop.com",
         ],
     },
+    // Tron's nodes speak the same JSON-RPC under their own paths.
+    Chain {
+        name: "tron",
+        id: TRON,
+        endpoints: &[
+            "https://tron-rpc.publicnode.com/jsonrpc",
+            "https://tron-evm-rpc.publicnode.com",
+            "https://api.trongrid.io/jsonrpc",
+            "https://tron.rpc.sentio.xyz",
+            "https://tron-mainnet.gateway.tatum.io/jsonrpc",
+            "https://tron.api.pocket.network",
+        ],
+    },
+    Chain {
+        name: "tron-nile",
+        id: TRON_NILE,
+        endpoints: &["https://nile.trongrid.io/jsonrpc"],
+    },
+    Chain {
+        name: "tron-shasta",
+        id: TRON_SHASTA,
+        endpoints: &["https://api.shasta.trongrid.io/jsonrpc"],
+    },
 ];
+
+const TRON: u64 = 728_126_428;
+const TRON_NILE: u64 = 3_448_148_188;
+const TRON_SHASTA: u64 = 2_494_104_990;
+
+#[must_use]
+pub fn is_tron(chain: &str) -> bool {
+    let tron = [TRON, TRON_NILE, TRON_SHASTA];
+    chain_by_name(chain).is_some_and(|c| tron.contains(&c.id))
+}
+
+/* What a caller asked for, as the program works with it: the address in the forty hex
+digits a node takes, and the chain it is on. An address written Tron's way is on Tron
+whatever chain was named beside it, since no other chain writes one so. */
+#[must_use]
+pub fn asked_for(address: &str, chain: &str) -> Option<(String, String)> {
+    let t = address.trim();
+    if is_address(t) {
+        return Some((t.to_string(), chain.to_string()));
+    }
+    let hex = crate::tron::to_hex(t)?;
+    let chain = match is_tron(chain) {
+        true => chain,
+        false => "tron",
+    };
+    Some((hex, chain.to_string()))
+}
 
 pub fn chain_by_name(name: &str) -> Option<&'static Chain> {
     CHAINS
@@ -924,5 +974,30 @@ impl<'a> AbiReader<'a> {
             ));
         }
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_written_trons_way_is_asked_for_on_tron() {
+        let hex = "0xa614f803b6fd780986a42c78ec9c7f77e6ded13c";
+        let on = |address: &str, chain: &str| asked_for(address, chain);
+        let tron = Some((hex.to_string(), "tron".to_string()));
+        assert_eq!(on("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t", "mainnet"), tron);
+        assert_eq!(on("41a614f803b6fd780986a42c78ec9c7f77e6ded13c", "1"), tron);
+        // A test network of Tron's that was named stays the one asked.
+        let nile = on("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t", "tron-nile");
+        assert_eq!(nile.map(|(_, chain)| chain).as_deref(), Some("tron-nile"));
+        // The hex a node takes says nothing of the chain, so the chain named stands.
+        assert_eq!(
+            on(hex, "mainnet"),
+            Some((hex.to_string(), "mainnet".to_string()))
+        );
+        assert_eq!(on(hex, "tron"), tron);
+        assert_eq!(on("TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6u", "tron"), None);
+        assert!(is_tron("728126428") && is_tron("tron-shasta") && !is_tron("mainnet"));
     }
 }

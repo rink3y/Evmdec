@@ -217,10 +217,33 @@ fn run(source: &Source<'_>) -> Result<Value, String> {
     if !linked.is_empty() {
         v["linked"] = Value::Array(linked);
     }
+    if matches!(source, Source::Address { chain, .. } if evmdec::rpc::is_tron(chain)) {
+        v["tron_addresses"] = Value::Object(as_tron_writes(&v));
+    }
     if !parts_disassembly.is_empty() {
         v["parts_disassembly"] = json!(parts_disassembly);
     }
     Ok(v)
+}
+
+/* Every address in an answer, with the form Tron writes it in. The answer keeps the hex
+a node takes, which is what its parts are matched on, and a reader of Tron is shown the
+other. */
+fn as_tron_writes(answer: &Value) -> serde_json::Map<String, Value> {
+    let mut found = serde_json::Map::new();
+    let mut left = vec![answer];
+    while let Some(v) = left.pop() {
+        match v {
+            Value::Array(items) => left.extend(items),
+            Value::Object(fields) => left.extend(fields.values()),
+            Value::String(s) if evmdec::rpc::is_address(s) => {
+                let written = evmdec::tron::from_hex(s).map(Value::String);
+                found.extend(written.map(|t| (s.to_ascii_lowercase(), t)));
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 enum Input {
@@ -228,12 +251,13 @@ enum Input {
     Code(Vec<u8>),
 }
 
-fn input_of(req: &DecompileReq) -> Result<Input, String> {
+// What was sent to be decompiled, and for an address the chain it turned out to be on.
+fn input_of(req: &DecompileReq, chain: &str) -> Result<(Input, String), String> {
     if let Some(address) = req.address.as_deref().map(str::trim) {
         if !address.is_empty() {
-            return match evmdec::rpc::is_address(address) {
-                true => Ok(Input::Address(address.to_ascii_lowercase())),
-                false => Err("invalid address".into()),
+            return match evmdec::rpc::asked_for(address, chain) {
+                Some((hex, on)) => Ok((Input::Address(hex.to_ascii_lowercase()), on)),
+                None => Err("invalid address".into()),
             };
         }
     }
@@ -241,7 +265,7 @@ fn input_of(req: &DecompileReq) -> Result<Input, String> {
     match code.len() {
         0 => Err("empty bytecode".into()),
         n if n > MAX_CODE => Err("bytecode too large".into()),
-        _ => Ok(Input::Code(code)),
+        _ => Ok((Input::Code(code), chain.to_string())),
     }
 }
 
@@ -259,7 +283,7 @@ fn asked(request: Result<Json<DecompileReq>, JsonRejection>) -> Result<Asked, Re
     let Json(req) = request.map_err(|r| (r.status(), r.body_text()))?;
     let named = req.chain.clone().unwrap_or_else(|| "mainnet".into());
     let chain = req.chainid.map_or(named, |id| id.to_string());
-    let input = input_of(&req).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    let (input, chain) = input_of(&req, &chain).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     if evmdec::rpc::chain_by_name(&chain).is_none() {
         let said = format!("unknown chain '{chain}', GET /v1/chains lists the ones there are");
         return Err((StatusCode::BAD_REQUEST, said));
@@ -407,6 +431,8 @@ struct Lean {
     contracts: Vec<Shown>,
     not_fetched: Vec<Missed>,
     checked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tron_addresses: Option<Value>,
 }
 
 fn text(of: &Value) -> String {
@@ -533,6 +559,7 @@ fn lean(full: &Value, chain: &str) -> Lean {
         not_fetched,
         // The text is written as first made. No compiler has taken it and nothing ran it.
         checked: false,
+        tron_addresses: full.get("tron_addresses").cloned(),
     }
 }
 
@@ -558,15 +585,16 @@ const DESCRIBED: &str = r#"{
   },
   "request": {
     "bytecode": "Hex of the code, with or without 0x, at most 1 MiB. Give this or address.",
-    "address": "A contract address, 0x and 40 hex digits. Give this or bytecode.",
-    "chainid": "Number of the chain the address is on, such as 1 or 56. Default 1.",
+    "address": "A contract address, 0x and 40 hex digits, or one of Tron's as T... or 41 and 40 hex digits. Give this or bytecode.",
+    "chainid": "Number of the chain the address is on, such as 1 or 56. Default 1. An address of Tron's is looked up on Tron.",
     "depth": "How many calls away from the address other contracts are followed, 0 to 5. Default 5.",
     "no_follow_proxy": "true to leave a proxy without its implementation. Default false.",
     "full": "true for every detail the decompiler has, with the disassembly. Default false."
   },
   "answer": {
-    "address": "The address asked for. Absent for bytecode.",
+    "address": "The address asked for, as 0x and 40 hex digits. Absent for bytecode.",
     "chainid": "The chain it is on. Absent for bytecode.",
+    "tron_addresses": "On Tron only: each address in the answer with the T... form of it.",
     "summary": "One sentence saying what came back.",
     "contracts": "Every contract in one list, the one a reader came for first.",
     "contracts[].role": "contract, proxy, implementation, diamond, facet, library or linked.",
@@ -789,8 +817,23 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{lean, Pool, DAY};
+    use super::{as_tron_writes, lean, Pool, DAY};
     use serde_json::json;
+
+    #[test]
+    fn every_address_of_an_answer_gets_the_form_tron_writes() {
+        let usdt = "0xa614f803b6fd780986a42c78ec9c7f77e6ded13c";
+        let answer = json!({
+            "contract": {
+                "address": usdt,
+                "stored_targets": [usdt.to_uppercase().replace("0X", "0x")],
+            },
+            "linked": [{"link": {"from": usdt, "depth": 1}, "slot": "0x02"}],
+        });
+        let written = as_tron_writes(&answer);
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[usdt], "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t");
+    }
 
     #[test]
     fn the_pool_runs_out_and_is_full_again_the_next_day() {

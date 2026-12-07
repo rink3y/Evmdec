@@ -214,7 +214,7 @@ pre{margin:0;padding:16px;font:13px/1.5 var(--mono);white-space:pre;overflow:aut
   <a class="brand" href="/" aria-label="evmdec home">evmdec</a>
   <form class="query" id="form" role="search" aria-label="Decompile a contract">
     <label for="q" class="sr">Contract address or raw bytecode hex</label>
-    <input id="q" name="q" type="text" placeholder="Contract address (0x…) or raw bytecode hex" autocomplete="off" spellcheck="false" autofocus>
+    <input id="q" name="q" type="text" placeholder="Contract address (0x… or T…) or raw bytecode hex" autocomplete="off" spellcheck="false" autofocus>
     <label for="chain" class="sr">Chain</label>
     <span class="chainwrap"><select id="chain" name="chain"><option value="mainnet">mainnet (1)</option></select></span>
     <button class="primary" id="go" type="submit">Decompile</button>
@@ -230,6 +230,7 @@ pre{margin:0;padding:16px;font:13px/1.5 var(--mono);white-space:pre;overflow:aut
       <li><button type="button" data-try="0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2" data-chain="mainnet">WETH</button></li>
       <li><button type="button" data-try="0xdAC17F958D2ee523a2206206994597C13D831ec7" data-chain="mainnet">USDT</button></li>
       <li><button type="button" data-try="0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" data-chain="mainnet">USDC proxy</button></li>
+      <li><button type="button" data-try="TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t" data-chain="tron">USDT on Tron</button></li>
     </ul>
     <div id="landing-err"></div>
     <div class="foot"><span>Proxies and diamonds assembled with their implementation and facets</span><span>Every block checked against a concrete EVM</span><span>Security analyzer: coming later</span></div>
@@ -316,15 +317,22 @@ async function copySupport(btn){const addr=btn.dataset.addr;let ok=false;
  clearTimeout(btn._t);btn._t=setTimeout(()=>{w.textContent=was;btn.classList.remove('done')},1800)}
 document.querySelectorAll('#support,.sup-foot').forEach(b=>b.addEventListener('click',()=>copySupport(b)));
 $('#dl').addEventListener('click',()=>{if(!DATA)return;const blob=new Blob([DATA.contract.source],{type:'text/plain'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=(DATA.contract.address||'contract')+'.sol';a.click();say('Downloaded '+a.download)});
-function fromUrl(){const p=new URLSearchParams(location.search);const a=p.get('address');if(a&&/^0x[0-9a-fA-F]{40}$/.test(a)){$('#q').value=a;const sel=$('#chain'),c=p.get('chain');if(c&&[...sel.options].some(o=>o.value===c))sel.value=c;go()}}
+// An address as Ethereum writes it, or one of the two ways Tron does.
+const ADDR=/^(0x[0-9a-fA-F]{40}|T[1-9A-HJ-NP-Za-km-z]{33}|41[0-9a-fA-F]{40})$/;
+// On Tron: each address of the answer with the T… form a reader of Tron knows it by.
+let TRON={};
+function seen(a){a=a||'';return TRON[a.toLowerCase()]||a}
+function fromUrl(){const p=new URLSearchParams(location.search);const a=p.get('address');if(a&&ADDR.test(a)){$('#q').value=a;const sel=$('#chain'),c=p.get('chain');if(c&&[...sel.options].some(o=>o.value===c))sel.value=c;go()}}
 
 let REQ=0;
-async function go(){const q=$('#q').value.trim();if(!q)return;const mine=++REQ;const chain=$('#chain').value;const btn=$('#go');btn.disabled=true;btn.textContent='Decompiling…';say('Decompiling');document.body.setAttribute('aria-busy','true');
+async function go(){const q=$('#q').value.trim();if(!q)return;const mine=++REQ;let chain=$('#chain').value;
+ // An address written Tron's way is on Tron, whatever chain the list still shows.
+ if(ADDR.test(q)&&!/^0x/.test(q)&&!/^tron/.test(chain)){const sel=$('#chain');if([...sel.options].some(o=>o.value==='tron'))sel.value='tron';chain='tron'}const btn=$('#go');btn.disabled=true;btn.textContent='Decompiling…';say('Decompiling');document.body.setAttribute('aria-busy','true');
  try{
-  const isAddr=/^0x[0-9a-fA-F]{40}$/.test(q);const body=isAddr?{address:q,chain}:{bytecode:q};
+  const isAddr=ADDR.test(q);const body=isAddr?{address:q,chain}:{bytecode:q};
   const r=await fetch('/api/decompile',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
   const j=await r.json();if(mine!==REQ)return;if(!r.ok)throw new Error(j.error||r.statusText);
-  DATA=j;CUR=null;document.body.dataset.state='loaded';$('#landing-err').innerHTML='';
+  DATA=j;TRON=j.tron_addresses||{};CUR=null;document.body.dataset.state='loaded';$('#landing-err').innerHTML='';
   if(isAddr){history.replaceState(null,'','?chain='+encodeURIComponent(chain)+'&address='+q)}
   ROOT=j;ENTRIES=buildEntries(j);show(0);
   document.title=(isAddr?q.slice(0,10)+'…'+q.slice(-4)+' on '+chain:'pasted bytecode')+' · evmdec';
@@ -346,7 +354,7 @@ function buildEntries(root){const c=root.contract;const parts=c.parts||[];const 
  (root.linked||[]).forEach((e,i)=>{const a=e.contract.address||'';out.push({label:/^library/.test(howLinked(c,a,e.contract))?'Library':'Linked contract',address:a,data:{contract:e.contract,disassembly:e.disassembly||[]},linked:i})});
  return out}
 function show(i){CURRENT=i;DATA=ENTRIES[i].data;CUR=null;rerender()}
-function shortA(a){a=a||'';return a.length>12?a.slice(0,6)+'…'+a.slice(-4):a}
+function shortA(a){a=seen(a);return a.length>12?a.slice(0,6)+'…'+a.slice(-4):a}
 function howLinked(c,addr,lc){const a=(addr||'').toLowerCase();const lk=lc&&lc.link;if(lk){const far=lk.depth>1?' · called by '+shortA(lk.from)+' · '+lk.depth+' calls away':'';const ok=(lc.admits||[]).some(x=>x.toLowerCase()===(lk.from||'').toLowerCase());return lk.how+far+(ok?' · its storage approves that caller':'')}const st=(c.stored_targets||[]).find(([,x])=>x.toLowerCase()===a);if(st)return 'held in storage slot '+(st[0].replace(/^0x0*/,'0x')||'0x0');if((c.call_targets||[]).some(x=>x.toLowerCase()===a))return 'hard-coded in the code';if((c.library_targets||[]).some(x=>x.toLowerCase()===a))return 'library, run in this contract\'s storage';return 'linked'}
 function depsBand(){const el=$('#deps');if(ENTRIES.length<2){el.hidden=true;return}
  let out='';ENTRIES.forEach((e,i)=>{const cur=i===CURRENT;out+='<button type="button" class="dep'+(cur?' cur':'')+'" data-entry="'+i+'"'+(cur?' aria-current="true"':'')+' aria-label="'+esc(e.label+' '+e.address+(cur?', shown':''))+'"><b>'+esc(e.label)+'</b><code>'+esc(shortA(e.address))+'</code></button>'});
@@ -360,12 +368,12 @@ function graphPanel(){const root=ROOT||DATA;const c=root.contract;const linked=r
  if(parts.length){out+='<li><h2>Runs in this contract\'s storage</h2><ul>';parts.forEach((p,i)=>{out+='<li><div class="edge">delegatecall · '+esc(p.role)+(p.selectors.length?' · '+p.selectors.length+' selectors':'')+'</div>'+node('',p.role,p.address,esc(p.compiler||''),null).replace(/<\/div>$/,'<button type="button" class="open" data-part="'+(i+1)+'">Open</button></div>')+'</li>'});out+='</ul></li>'}
  if(linked.length){out+='<li><h2>Contracts it calls</h2><ul>';linked.forEach((e,i)=>{const a=e.contract.address||'';
    out+='<li><div class="edge">'+esc(howLinked(c,a,e.contract))+'</div>'+node('','contract',a,'',i)+'</li>'});out+='</ul></li>'}
- const left=c.unfollowed||[];if(left.length){out+='<li><h2>Call targets not fetched</h2><ul>';left.forEach(u=>{out+='<li><div class="edge">called by '+esc(shortA(u.from))+'</div><div class="node"><div><b>not fetched</b><code>'+esc(u.target)+'</code></div><span></span><div class="why">'+esc(u.reason)+'</div></div></li>'});out+='</ul></li>'}
+ const left=c.unfollowed||[];if(left.length){out+='<li><h2>Call targets not fetched</h2><ul>';left.forEach(u=>{out+='<li><div class="edge">called by '+esc(shortA(u.from))+'</div><div class="node"><div><b>not fetched</b><code>'+esc(seen(u.target))+'</code></div><span></span><div class="why">'+esc(u.reason)+'</div></div></li>'});out+='</ul></li>'}
  out+='</ol></div>';return out}
 function titleBlock(){const c=DATA.contract,s=c.stats;const meta=(c.info&&c.info.metadata)||{};
  const vp=c.view_part,pp=vp==null?null:(c.parts||[])[vp];$('#tb-sheet').textContent=c.composite?((vp==null?'':vp===0?'Proxy contract of ':(pp&&pp.role==='implementation'?'Implementation of ':'Facet '+vp+' of '))+c.composite.kind.charAt(0).toUpperCase()+c.composite.kind.slice(1)):c.proxy?'Proxy, '+c.proxy.kind:(c.kind&&c.kind!=='unclassified'?c.kind.charAt(0).toUpperCase()+c.kind.slice(1)+' code':'Contract');
  $('#tb-chain').textContent=c.chain||$('#chain').selectedOptions[0].textContent;
- const a=c.address||'';$('#tb-address').textContent=a?a.slice(0,10)+'…'+a.slice(-6):'pasted bytecode';$('#tb-address').title=a;
+ const a=seen(c.address);$('#tb-address').textContent=a?a.slice(0,10)+'…'+a.slice(-6):'pasted bytecode';$('#tb-address').title=a;
  $('#tb-compiler').textContent=c.language||(meta.compiler?meta.compiler+' '+(meta.version||''):'unknown');
  $('#tb-code').textContent=s.code_bytes.toLocaleString()+' bytes · '+s.external_functions+' ext / '+s.internal_functions+' int';
  $('#tb-coverage').textContent=s.covered_blocks+'/'+s.code_blocks+' blocks · '+s.unresolved_jumps+' unresolved · '+s.time_ms+' ms';
@@ -432,7 +440,7 @@ function scrollTable(label,inner){return '<div class="tscroll" role="region" ari
 function fmtType(t){return esc(t).split(' =&gt; ').join(' =&gt;<wbr> ')}
 function hashCell(t){if(t.length<=24)return '<code>'+esc(t).split('_').join('_<wbr>')+'</code>';const m=t.match(/^(.*?)(0x[0-9a-fA-F]{40,})(.*)$/);if(!m)return '<code class="hash">'+esc(t)+'</code>';const short=m[2].slice(0,6)+'…'+m[2].slice(-4);return '<code><span aria-hidden="true">'+esc(m[1]+short+m[3])+'</span><span class="sr">'+esc(t)+'</span></code>'}
 function partLabel(c,p){if(!p)return '?';if(p.role==='shell')return 'shell';if(p.role==='implementation')return 'impl';const i=(c.parts||[]).indexOf(p);return 'facet '+(i<0?'?':i)}
-function shortAddr(p){if(!p)return '?';if(p.role==='shell')return 'shell';if(p.role==='implementation')return 'impl';const a=p.address||'';return a.length>12?a.slice(0,6)+'…'+a.slice(-4):a}
+function shortAddr(p){if(!p)return '?';if(p.role==='shell')return 'shell';if(p.role==='implementation')return 'impl';return shortA(p.address)}
 function partsOf(c,slot){const parts=c.parts||[];return parts.filter(p=>(p.storage||[]).some(v=>v.slot===slot)).map(p=>'<span class="pt">'+esc(partLabel(c,p))+'</span>').join('<br>')}
 function renderAll(){const c=DATA.contract;renderCode();$('#panel-report').innerHTML=SOON;
  $('#panel-storage').innerHTML=storagePanel(c);

@@ -3434,6 +3434,8 @@ fn env_name(o: u8, seq: u32, n: &Names) -> String {
         op::ORIGIN => "tx.origin".into(),
         op::CALLER => "msg.sender".into(),
         op::CALLVALUE => "msg.value".into(),
+        op::CALLTOKENVALUE => "msg.tokenvalue".into(),
+        op::CALLTOKENID => "msg.tokenid".into(),
         op::CALLDATASIZE => "msg.data.length".into(),
         op::CODESIZE => "address(this).code.length".into(),
         op::GASPRICE => "tx.gasprice".into(),
@@ -3873,6 +3875,31 @@ fn fmt_op(o: u8, v: &[ExprId], n: &Names) -> (String, u8) {
             P_PRIMARY,
         ),
         (op::BLOCKHASH, 1) => (format!("blockhash({})", fmt_expr(v[0], n)), P_PRIMARY),
+        // What one of Tron's two withdrawals gave back, under the number of its call.
+        (op::WITHDRAWREWARD | op::WITHDRAWEXPIREUNFREEZE, 1) => match expr::node(v[0]) {
+            Node::CallResult(seq) => (format!("withdrawn_{}", n.seq(seq)), P_PRIMARY),
+            _ => (fmt_prec(v[0], P_PRIMARY, n), P_PRIMARY),
+        },
+        (op::ISCONTRACT, 1 | 2) => (
+            format!("{}.isContract", fmt_prec(v[0], P_PRIMARY, n)),
+            P_PRIMARY,
+        ),
+        (op::TOKENBALANCE, 2 | 3) => (
+            format!(
+                "{}.tokenBalance({})",
+                fmt_prec(v[0], P_PRIMARY, n),
+                fmt_expr(v[1], n)
+            ),
+            P_PRIMARY,
+        ),
+        (op::FREEZEEXPIRETIME, 2 | 3) => (
+            format!(
+                "{}.freezeExpireTime({})",
+                fmt_prec(v[0], P_PRIMARY, n),
+                fmt_expr(v[1], n)
+            ),
+            P_PRIMARY,
+        ),
         (op::BLOBHASH, 1) => (format!("blobhash({})", fmt_expr(v[0], n)), P_PRIMARY),
         (op::ADD, 2) => (
             format!(
@@ -4642,9 +4669,76 @@ fn typed_values(sig: &str, values: &[crate::lift::Arg], n: &Names) -> Option<Vec
     given.filter(|_| params.len() == values.len())
 }
 
+/* Tron's instructions that stake, vote and withdraw, in the words Tron's Solidity has
+for them. `given` is what the instruction took off the stack, first taken first: the kind
+of resource before the amount, and the account last. */
+fn fmt_tron_call(
+    kind: u8,
+    given: Option<&[lift::Arg]>,
+    result: ExprId,
+    n: &Names,
+) -> Option<String> {
+    let word = |at: usize| match given?.get(at)? {
+        lift::Arg::Word(e) => Some(fmt_expr(*e, n)),
+        _ => None,
+    };
+    let account = |at: usize| match given?.get(at)? {
+        lift::Arg::Word(e) => Some(format!("payable({})", as_address(*e, n))),
+        _ => None,
+    };
+    let call = match kind {
+        op::FREEZE => format!("{}.freeze({}, {})", account(2)?, word(1)?, word(0)?),
+        op::UNFREEZE => format!("{}.unfreeze({})", account(1)?, word(0)?),
+        op::VOTEWITNESS => {
+            // The accounts voted for and the votes for each, as the places and lengths
+            // of the two lists in memory.
+            format!(
+                "vote({}, {}, {}, {})",
+                word(3)?,
+                word(2)?,
+                word(1)?,
+                word(0)?
+            )
+        }
+        op::WITHDRAWREWARD => "withdrawreward()".to_string(),
+        op::FREEZEBALANCEV2 => format!("freezebalancev2({}, {})", word(1)?, word(0)?),
+        op::UNFREEZEBALANCEV2 => format!("unfreezebalancev2({}, {})", word(1)?, word(0)?),
+        op::CANCELALLUNFREEZEV2 => "cancelallunfreezev2()".to_string(),
+        op::WITHDRAWEXPIREUNFREEZE => "withdrawexpireunfreeze()".to_string(),
+        op::DELEGATERESOURCE => {
+            format!(
+                "{}.delegateResource({}, {})",
+                account(2)?,
+                word(1)?,
+                word(0)?
+            )
+        }
+        op::UNDELEGATERESOURCE => {
+            format!(
+                "{}.unDelegateResource({}, {})",
+                account(2)?,
+                word(1)?,
+                word(0)?
+            )
+        }
+        _ => return None,
+    };
+    let answer = match kind {
+        op::WITHDRAWREWARD | op::WITHDRAWEXPIREUNFREEZE => {
+            fmt_expr(expr::intern(Node::Op(kind, vec![result])), n)
+        }
+        _ => fmt_expr(result, n),
+    };
+    Some(format!("{answer} = {call};"))
+}
+
 fn precompile_name(addr: U256) -> Option<&'static str> {
     if !addr.fits_u64() {
         return None;
+    }
+    // Tron has two of its own where the EVM later put others.
+    if let Some(tron) = crate::tron::built_in(addr.low_u64()).filter(|_| op::tron()) {
+        return Some(tron);
     }
     Some(match addr.low_u64() {
         1 => "ecrecover",
@@ -4992,15 +5086,23 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
             result,
             ..
         } => {
+            if let Some(staked) = fmt_tron_call(*kind, decoded.as_deref(), *result, n) {
+                return staked;
+            }
             let target = match expr::as_const(*addr).and_then(precompile_name) {
                 Some(name) => name.to_string(),
                 None => fmt_prec(*addr, P_PRIMARY, n),
             };
             let mut opts = Vec::new();
-            if let Some(v) = value {
-                if expr::as_const(*v) != Some(U256::ZERO) {
-                    opts.push(format!("value: {}", fmt_expr(*v, n)));
+            match value.map(|v| (v, expr::node(v))) {
+                Some((_, Node::Op(op::CALLTOKEN, sent))) => {
+                    opts.push(format!("tokenValue: {}", fmt_expr(sent[0], n)));
+                    opts.push(format!("tokenId: {}", fmt_expr(sent[1], n)));
                 }
+                Some((v, _)) if expr::as_const(v) != Some(U256::ZERO) => {
+                    opts.push(format!("value: {}", fmt_expr(v, n)));
+                }
+                _ => {}
             }
             if !forwards_all_gas(*gas) {
                 opts.push(format!("gas: {}", fmt_expr(*gas, n)));
@@ -5115,11 +5217,15 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
                 _ => None,
             };
             if let Some(seq) = answered {
+                // One of Tron's own built-in contracts is said by name beside its number.
+                let built_in = expr::as_const(*addr).filter(|a| op::tron() && a.fits_u64());
+                let named = built_in.and_then(|a| crate::tron::built_in(a.low_u64()));
                 return format!(
-                    "({}, returned_{}) = {}.{method}{opts_s}({payload});",
+                    "({}, returned_{}) = {}.{method}{opts_s}({payload});{}",
                     fmt_expr(*result, n),
                     n.seq(seq),
-                    as_address(*addr, n)
+                    as_address(*addr, n),
+                    named.map_or(String::new(), |name| format!(" // {name}"))
                 );
             }
             match fname {

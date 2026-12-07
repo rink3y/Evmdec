@@ -708,7 +708,13 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
         let high = high.and_then(|rest| rest.strip_suffix(" >> 160 == 0);"));
         let address = |name: &str| f.params.iter().any(|p| p.name == name && p.ty == "address");
         let tested = external && f.framed.is_some() && high.is_some_and(address);
-        (payable || code != "require(msg.value == 0);") && !made && !tested
+        // Tron's compiler also turns away tokens for a function that takes no value.
+        let tokens = [
+            "require(msg.tokenid == 0);",
+            "require(msg.tokenvalue == 0);",
+        ];
+        let unpaid = code == "require(msg.value == 0);" || tokens.contains(&code);
+        (payable || !unpaid) && !made && !tested
     };
     /* A function that takes no ether is not let read the value sent, and the compiler
     has already refused a call that sent any. Where framed code tests the value together
@@ -3743,7 +3749,9 @@ fn declarations(c: &Contract, f: &Function, text: &str) -> String {
             out.push_str(&format!("        uint256 {name};\n"));
         }
     }
-    for name in words.iter().filter(|w| numbered(w, "deployed_")) {
+    let amounts = ["deployed_", "withdrawn_"];
+    let amount = |w: &str| amounts.iter().any(|prefix| numbered(w, prefix));
+    for name in words.iter().filter(|w| amount(w)) {
         out.push_str(&format!("        uint256 {name};\n"));
     }
     // A word the function kept in memory for itself is a local value, and a run of them

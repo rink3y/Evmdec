@@ -1080,6 +1080,7 @@ impl TypeEnv {
                 }
             }
             op::BALANCE | op::EXTCODESIZE | op::EXTCODEHASH => self.account(v[0], scope),
+            op::ISCONTRACT | op::TOKENBALANCE | op::FREEZEEXPIRETIME => self.account(v[0], scope),
             op::SHL
                 if konst(v[0]).is_some_and(|k| k.fits_u64() && (1..8).contains(&k.low_u64())) =>
             {

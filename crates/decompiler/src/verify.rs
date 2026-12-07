@@ -117,6 +117,8 @@ impl<'a> Eval<'a> {
                 op::ORIGIN => self.host.origin,
                 op::CALLER => self.host.caller,
                 op::CALLVALUE => self.host.callvalue,
+                // No tokens come with a call made here, as the machine beside this has it.
+                op::CALLTOKENVALUE | op::CALLTOKENID => U256::ZERO,
                 op::CALLDATASIZE => U256::from(self.host.calldata.len()),
                 op::CODESIZE => U256::from(self.code.len()),
                 op::GASPRICE => self.host.gasprice,
@@ -280,6 +282,17 @@ impl<'a> Eval<'a> {
                         }
                     }
                     (op::EXTCODEHASH, 1 | 2) => self.host.extcodehash(a[0]),
+                    // Tron's own: the machine beside this answers each the same way.
+                    (op::ISCONTRACT, 1 | 2) => {
+                        let size = match a[0] == self.host.address {
+                            true => U256::from(self.code.len()),
+                            false => self.host.extcodesize(a[0]),
+                        };
+                        U256::from_u64(u64::from(!size.is_zero()))
+                    }
+                    (op::TOKENBALANCE | op::FREEZEEXPIRETIME, 2 | 3) => U256::ZERO,
+                    (op::CALLTOKEN, 2) => a[0],
+                    (op::WITHDRAWREWARD | op::WITHDRAWEXPIREUNFREEZE, 1) => a[0],
                     (op::BLOCKHASH, 1) => self.host.blockhash(a[0]),
                     (op::BLOBHASH, 1) => self.host.blobhash(a[0]),
                     _ => computed(o, &a).unwrap_or_else(|| {

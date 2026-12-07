@@ -487,7 +487,7 @@ pub fn exec_block(prog: &Program, b: &Block, state: &AState, counted: bool) -> B
     let mut flow: Option<Flow> = None;
     let insns = prog.block_insns(b);
     for ins in insns {
-        let o = ins.opcode;
+        let o = op::read(ins.opcode);
         match o {
             _ if op::is_push(o) => st.push(AVal::Const(ins.imm.unwrap_or(U256::ZERO))),
             _ if op::is_dup(o) => {
@@ -668,11 +668,11 @@ pub fn exec_block(prog: &Program, b: &Block, state: &AState, counted: bool) -> B
                     }
                 }
             }
-            op::CALL | op::CALLCODE | op::DELEGATECALL | op::STATICCALL => {
-                let n = if o == op::CALL || o == op::CALLCODE {
-                    7
-                } else {
-                    6
+            op::CALL | op::CALLCODE | op::DELEGATECALL | op::STATICCALL | op::CALLTOKEN => {
+                let n = match o {
+                    op::CALLTOKEN => 8,
+                    op::CALL | op::CALLCODE => 7,
+                    _ => 6,
                 };
                 let mut args = Vec::new();
                 for _ in 0..n {

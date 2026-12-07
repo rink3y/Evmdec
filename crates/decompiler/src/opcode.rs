@@ -97,6 +97,22 @@ pub const SWAP1: u8 = 0x90;
 pub const SWAP16: u8 = 0x9f;
 pub const LOG0: u8 = 0xa0;
 pub const LOG4: u8 = 0xa4;
+pub const CALLTOKEN: u8 = 0xd0;
+pub const TOKENBALANCE: u8 = 0xd1;
+pub const CALLTOKENVALUE: u8 = 0xd2;
+pub const CALLTOKENID: u8 = 0xd3;
+pub const ISCONTRACT: u8 = 0xd4;
+pub const FREEZE: u8 = 0xd5;
+pub const UNFREEZE: u8 = 0xd6;
+pub const FREEZEEXPIRETIME: u8 = 0xd7;
+pub const VOTEWITNESS: u8 = 0xd8;
+pub const WITHDRAWREWARD: u8 = 0xd9;
+pub const FREEZEBALANCEV2: u8 = 0xda;
+pub const UNFREEZEBALANCEV2: u8 = 0xdb;
+pub const CANCELALLUNFREEZEV2: u8 = 0xdc;
+pub const WITHDRAWEXPIREUNFREEZE: u8 = 0xdd;
+pub const DELEGATERESOURCE: u8 = 0xde;
+pub const UNDELEGATERESOURCE: u8 = 0xdf;
 pub const CREATE: u8 = 0xf0;
 pub const CALL: u8 = 0xf1;
 pub const CALLCODE: u8 = 0xf2;
@@ -108,8 +124,87 @@ pub const REVERT: u8 = 0xfd;
 pub const INVALID: u8 = 0xfe;
 pub const SELFDESTRUCT: u8 = 0xff;
 
+/* Tron's machine is the EVM with sixteen instructions more, for the tokens and the
+stake the chain itself keeps. On the EVM the same bytes are no instruction and end a
+block, so a code is read with them only where it is Tron's. Each has the stack use
+java-tron gives it in OperationRegistry. */
+const TRON: [OpInfo; 16] = [
+    op("CALLTOKEN", 8, 1, 100),
+    op("TOKENBALANCE", 2, 1, 20),
+    op("CALLTOKENVALUE", 0, 1, 2),
+    op("CALLTOKENID", 0, 1, 2),
+    op("ISCONTRACT", 1, 1, 20),
+    op("FREEZE", 3, 1, 20000),
+    op("UNFREEZE", 2, 1, 20000),
+    op("FREEZEEXPIRETIME", 2, 1, 50),
+    op("VOTEWITNESS", 4, 1, 30000),
+    op("WITHDRAWREWARD", 0, 1, 20000),
+    op("FREEZEBALANCEV2", 2, 1, 10000),
+    op("UNFREEZEBALANCEV2", 2, 1, 10000),
+    op("CANCELALLUNFREEZEV2", 0, 1, 10000),
+    op("WITHDRAWEXPIREUNFREEZE", 0, 1, 10000),
+    op("DELEGATERESOURCE", 3, 1, 10000),
+    op("UNDELEGATERESOURCE", 3, 1, 10000),
+];
+
+thread_local! {
+    static AS_TRON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Dialect {
+    // Tron's where the code tests for tokens as Tron's compiler does, the EVM's otherwise.
+    #[default]
+    Detected,
+    Evm,
+    Tron,
+}
+
+/* Settles how code is read on this thread from here on, and says which way it settled.
+Code that holds other code passes the answer on, so that a part without the test for
+tokens is not read another way than the whole. */
+pub fn read_as(dialect: Dialect, code: &[u8]) -> Dialect {
+    let settled = match dialect {
+        Dialect::Detected if tron_guard(code) => Dialect::Tron,
+        Dialect::Detected => Dialect::Evm,
+        told => told,
+    };
+    AS_TRON.with(|read| read.set(settled == Dialect::Tron));
+    settled
+}
+
+#[must_use]
+pub fn tron() -> bool {
+    AS_TRON.with(std::cell::Cell::get)
+}
+
+/* A function Tron's compiler builds to take no tokens starts by asking how many came
+with the call and of which kind, and fails unless both are nothing. Nearly every
+contract has such a function, and no code for the EVM has these bytes where an
+instruction stands, so the test says whose code it is. */
+#[must_use]
+pub fn tron_guard(code: &[u8]) -> bool {
+    let guarded = |(at, o): (usize, u8)| {
+        let tested = code.get(at + 1..at + 4) == Some(&[DUP1, ISZERO, PUSH1 + 1]);
+        matches!(o, CALLTOKENVALUE | CALLTOKENID) && tested
+    };
+    each(code).any(guarded)
+}
+
+/* The instruction a byte is, as the code is read. One of Tron's is none where the code
+is not Tron's, and stands for the instruction that is never valid, so that whoever steps
+through code by its bytes does there what the table says. */
+#[must_use]
+pub fn read(opcode: u8) -> u8 {
+    match (CALLTOKEN..=UNDELEGATERESOURCE).contains(&opcode) && !tron() {
+        true => INVALID,
+        false => opcode,
+    }
+}
+
 pub fn info(opcode: u8) -> Option<OpInfo> {
     Some(match opcode {
+        CALLTOKEN..=UNDELEGATERESOURCE if tron() => TRON[usize::from(opcode - CALLTOKEN)],
         0x00 => op("STOP", 0, 0, 0),
         0x01 => op("ADD", 2, 1, 3),
         0x02 => op("MUL", 2, 1, 5),
@@ -300,6 +395,47 @@ mod tests {
         assert_eq!(shape(0x7f), Some((0, 1, 32)));
         assert!(is_push(0x7f) && !is_push(0x80));
         assert!(is_dup(0x80) && is_swap(0x90));
+    }
+
+    #[test]
+    fn trons_instructions_are_read_only_where_the_code_is_trons() {
+        assert!(info(CALLTOKENVALUE).is_none() && is_terminator(CALLTOKENVALUE));
+        assert_eq!(read(CALLTOKENVALUE), INVALID);
+        read_as(Dialect::Tron, &[]);
+        assert_eq!(shape(CALLTOKEN), Some((8, 1, 0)));
+        assert_eq!((read(CALLTOKEN), read(ADD)), (CALLTOKEN, ADD));
+        assert_eq!(shape(CALLTOKENVALUE), Some((0, 1, 0)));
+        assert_eq!(shape(UNDELEGATERESOURCE), Some((3, 1, 0)));
+        assert_eq!(name(VOTEWITNESS), "VOTEWITNESS");
+        read_as(Dialect::Evm, &[]);
+        assert!(info(UNDELEGATERESOURCE).is_none());
+        // Left to the code, it settles on one of the two, which a caller can pass on.
+        let guarded = [CALLTOKENID, DUP1, ISZERO, PUSH1 + 1, 0, 9, JUMPI];
+        assert_eq!(read_as(Dialect::Detected, &guarded), Dialect::Tron);
+        assert!(tron());
+        assert_eq!(read_as(Dialect::Tron, &[ADD]), Dialect::Tron);
+        assert_eq!(read_as(Dialect::Detected, &[ADD]), Dialect::Evm);
+        assert!(!tron());
+        // The test for tokens as Tron's compiler writes it, and the same byte as data.
+        assert!(tron_guard(&[
+            CALLTOKENVALUE,
+            DUP1,
+            ISZERO,
+            PUSH1 + 1,
+            0,
+            9,
+            JUMPI
+        ]));
+        assert!(!tron_guard(&[
+            PUSH1 + 1,
+            CALLTOKENVALUE,
+            DUP1,
+            ISZERO,
+            PUSH1 + 1,
+            0,
+            9
+        ]));
+        assert!(!tron_guard(&[CALLTOKENVALUE, STOP]));
     }
 
     #[test]

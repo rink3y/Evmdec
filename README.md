@@ -729,6 +729,7 @@ cargo build --release
 ./target/release/evmdec decompile 0xdAC17F958D2ee523a2206206994597C13D831ec7
 ./target/release/evmdec decompile 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48 --chain mainnet
 ./target/release/evmdec decompile 0x... --chain arbitrum --rpc https://my.node/
+./target/release/evmdec decompile TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t
 ./target/release/evmdec decompile 0x... --depth 1
 
 solc --bin MyContract.sol | tail -1 > my.hex
@@ -747,13 +748,43 @@ The compiler release is pinned in `rust-toolchain.toml`; rustup installs it on t
 
 Chains: mainnet, sepolia, arbitrum, optimism, base, polygon, bsc, avalanche, gnosis, fantom,
 linea, scroll, blast, pulsechain, classic, opbnb, unichain, sonic, cronos, mantle, mode, celo,
-sei, robinhood. zkSync Era is not listed: its nodes return code for a different
+sei, robinhood, tron, tron-nile, tron-shasta. zkSync Era is not listed: its nodes return code for a different
 machine, which would be decompiled as if it were EVM bytecode. Public endpoints are tried in order; an endpoint that
 returns empty code or zero storage falls through to the next.
 
 Docker: `docker build -t evmdec . && docker run -p 8080:8080 evmdec`. The image builds the full
 signature index in its own stage; `--build-arg SIGS=0` skips it, and the names are then
 asked for online.
+
+### Tron
+
+Tron runs the EVM with sixteen instructions of its own, for the tokens and the stake the
+chain itself keeps, and its contracts are decompiled like any other. An address is taken as
+Tron writes it, `T...` or `41` and forty hex digits, and is then looked up on Tron whatever
+chain was named, since no other chain writes an address so. The web app shows every address
+of a Tron answer in the `T...` form.
+
+Code is read with Tron's instructions when it comes from Tron, and for a file of bytecode
+when it has the test Tron's compiler writes at the head of a function that takes no tokens.
+On the EVM the same bytes end a block, so other code is read as before. What the
+instructions do is said in the words Tron's Solidity has:
+
+- `msg.tokenvalue` and `msg.tokenid` for the tokens that came with a call, and
+  `to.call{tokenValue: v, tokenId: id}(...)` for a call that sends some.
+- `account.isContract` and `account.tokenBalance(id)`.
+- `freezebalancev2`, `unfreezebalancev2`, `cancelallunfreezev2`, `withdrawexpireunfreeze`,
+  `withdrawreward`, `vote`, and on an account `delegateResource`, `unDelegateResource`,
+  `freeze`, `unfreeze` and `freezeExpireTime`.
+- A call to one of Tron's built-in contracts names it in a comment, such as
+  `// getChainParameter`, and is not followed as a contract the code calls.
+
+A function that takes no tokens says so in its header as it does of ether, and the test for
+it has no line of its own. The block oracle runs on Tron code too: on the four contracts in
+`testdata/tron` it finds no block that differs.
+
+`decompile --exact` and `check` build the printed file with solc, which has none of these
+words. A function that uses one is kept as its code there, and that code cannot be built
+either, so for Tron the plain text is the form to read.
 
 ### Full signature index
 
@@ -892,6 +923,7 @@ cargo clippy --workspace --all-targets --all-features
 cargo test --workspace
 python3 corpus/bench.py
 RUNS=8 ./corpus/verify_all.sh
+DIR=testdata/tron RUNS=8 ./corpus/verify_all.sh
 ./corpus/exact_all.sh
 ```
 

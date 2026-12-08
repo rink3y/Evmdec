@@ -748,7 +748,7 @@ The compiler release is pinned in `rust-toolchain.toml`; rustup installs it on t
 
 Chains: mainnet, sepolia, arbitrum, optimism, base, polygon, bsc, avalanche, gnosis, fantom,
 linea, scroll, blast, pulsechain, classic, opbnb, unichain, sonic, cronos, mantle, mode, celo,
-sei, robinhood, tron, tron-nile, tron-shasta. zkSync Era is not listed: its nodes return code for a different
+sei, robinhood, tron. zkSync Era is not listed: its nodes return code for a different
 machine, which would be decompiled as if it were EVM bytecode. Public endpoints are tried in order; an endpoint that
 returns empty code or zero storage falls through to the next.
 

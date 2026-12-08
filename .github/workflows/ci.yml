@@ -27,6 +27,8 @@ jobs:
       - run: cargo build --release -p evmdec-cli
       - run: python3 corpus/bench.py
       - run: RUNS=8 ./corpus/verify_all.sh
+      # Contracts from Tron, whose code has instructions the EVM does not.
+      - run: DIR=testdata/tron RUNS=8 ./corpus/verify_all.sh
       - run: ./corpus/exact_all.sh
       # Every fixture is decompiled and run beside its code, and the counts are held to
       # the ones kept in testdata/logic/baseline.json: none may get worse.

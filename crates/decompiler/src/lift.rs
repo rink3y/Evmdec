@@ -2849,6 +2849,54 @@ impl<'a> Lifter<'a> {
         }
     }
 
+    /* Tron's instructions that stake, vote and withdraw change what the chain keeps for
+    the contract, as a call out does, and answer whether they did or how much came back.
+    Each is stated as a call with no data of its own, known by its instruction and by
+    what it took off the stack, beside what it leaves there. */
+    fn staked(&self, o: u8, seq: u32, given: Vec<ExprId>, gen: u32) -> (Stmt, ExprId) {
+        let result = expr::intern(Node::CallResult(seq));
+        let nothing = konst(U256::ZERO);
+        /* The text reads what was handed over as arguments. The oracle holds it against
+        the machine beside it, which keeps it as the data of the call, a word for each. */
+        let (input, in_len, args) = match self.oracle {
+            true => (
+                Some(given.clone()),
+                konst_u64(32 * given.len() as u64),
+                None,
+            ),
+            false => (
+                None,
+                nothing,
+                Some(given.into_iter().map(Arg::Word).collect()),
+            ),
+        };
+        let call = Stmt::Call {
+            seq,
+            kind: o,
+            gas: nothing,
+            addr: expr::env(op::ADDRESS),
+            value: None,
+            in_off: nothing,
+            in_len,
+            out_off: nothing,
+            out_len: nothing,
+            input,
+            input_head: Vec::new(),
+            layout: None,
+            args,
+            result,
+            gen: Some(gen),
+        };
+        let left = match o {
+            // These two answer with the amount, not with whether they did.
+            op::WITHDRAWREWARD | op::WITHDRAWEXPIREUNFREEZE => {
+                expr::intern(Node::Op(o, vec![result]))
+            }
+            _ => result,
+        };
+        (call, left)
+    }
+
     fn run_node(&self, unit: &Unit, nid: usize, entry: &State, hidden: &Hidden) -> (LNode, State) {
         let prog = self.prog;
         let un = &unit.nodes[nid];
@@ -2899,7 +2947,7 @@ impl<'a> Lifter<'a> {
 
         for ins in prog.block_insns(blk) {
             crate::clock::check();
-            let o = ins.opcode;
+            let o = op::read(ins.opcode);
             macro_rules! pop {
                 () => {
                     st.pop()
@@ -2958,8 +3006,24 @@ impl<'a> Lifter<'a> {
                 | op::GASLIMIT
                 | op::CHAINID
                 | op::BASEFEE
-                | op::BLOBBASEFEE => {
+                | op::BLOBBASEFEE
+                | op::CALLTOKENVALUE
+                | op::CALLTOKENID => {
                     st.stack.push(expr::env(o));
+                }
+                // What an account is and holds on Tron changes with a call or a create,
+                // as a balance does, so a read after one is stamped apart from one before.
+                op::ISCONTRACT | op::TOKENBALANCE | op::FREEZEEXPIRETIME => {
+                    let asked = pop!();
+                    let mut read = match o {
+                        op::ISCONTRACT => vec![asked],
+                        // The token or the kind of stake comes off first, the account after.
+                        _ => vec![pop!(), asked],
+                    };
+                    if st.sgen > 0 {
+                        read.push(konst_u64(u64::from(st.sgen)));
+                    }
+                    st.stack.push(expr::intern(Node::Op(o, read)));
                 }
                 op::SELFBALANCE => {
                     st.stack
@@ -3340,13 +3404,18 @@ impl<'a> Lifter<'a> {
                         data,
                     });
                 }
-                op::CALL | op::CALLCODE | op::DELEGATECALL | op::STATICCALL => {
+                op::CALL | op::CALLCODE | op::DELEGATECALL | op::STATICCALL | op::CALLTOKEN => {
                     let gas = pop!();
                     let addr = pop!();
-                    let value = if o == op::CALL || o == op::CALLCODE {
-                        Some(pop!())
-                    } else {
-                        None
+                    let value = match o {
+                        op::CALL | op::CALLCODE => Some(pop!()),
+                        // Tron's call with tokens sends an amount of one kind of token,
+                        // and the two are what the call carries in place of a value.
+                        op::CALLTOKEN => {
+                            let sent = vec![pop!(), pop!()];
+                            Some(expr::intern(Node::Op(op::CALLTOKEN, sent)))
+                        }
+                        _ => None,
                     };
                     let in_off = pop!();
                     let in_len = pop!();
@@ -3451,6 +3520,30 @@ impl<'a> Lifter<'a> {
                     st.stack.push(result);
                     st.called = true;
                     st.returned = answered;
+                }
+                op::FREEZE
+                | op::UNFREEZE
+                | op::VOTEWITNESS
+                | op::WITHDRAWREWARD
+                | op::FREEZEBALANCEV2
+                | op::UNFREEZEBALANCEV2
+                | op::CANCELALLUNFREEZEV2
+                | op::WITHDRAWEXPIREUNFREEZE
+                | op::DELEGATERESOURCE
+                | op::UNDELEGATERESOURCE => {
+                    let taken = op::info(o).map_or(0, |i| i.pops);
+                    let mut given = Vec::new();
+                    for _ in 0..taken {
+                        given.push(pop!());
+                    }
+                    let seq = seq_at(ins.pc, seq_ctr);
+                    seq_ctr += 1;
+                    let (call, left) = self.staked(o, seq, given, st.sgen);
+                    stmts.push(call);
+                    // What the contract holds has changed, so a balance read after this
+                    // is not the one read before.
+                    st.sgen += 1;
+                    st.stack.push(left);
                 }
                 op::CREATE | op::CREATE2 => {
                     let value = pop!();

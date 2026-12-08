@@ -47,6 +47,9 @@ fn kind_of(o: u8) -> Option<usize> {
         op::SSTORE | op::TSTORE => Some(0),
         op::MSTORE | op::MSTORE8 => Some(1),
         op::CALL | op::CALLCODE | op::DELEGATECALL | op::STATICCALL => Some(2),
+        // Tron's call with tokens and its instructions that stake are stated as calls.
+        op::CALLTOKEN | op::FREEZE | op::UNFREEZE => Some(2),
+        op::VOTEWITNESS..=op::UNDELEGATERESOURCE => Some(2),
         op::LOG0..=op::LOG4 => Some(3),
         _ => None,
     }
@@ -63,7 +66,9 @@ impl<'a> Read<'a> {
                 continue;
             };
             let made = prog.insns[block.first..=block.last].iter();
-            let made: Vec<usize> = made.filter_map(|insn| kind_of(insn.opcode)).collect();
+            let made: Vec<usize> = made
+                .filter_map(|insn| kind_of(op::read(insn.opcode)))
+                .collect();
             let kept = |kind: usize| {
                 let of_kind = |s: &Stmt| match s {
                     Stmt::SStore { .. } => kind == 0,
@@ -165,6 +170,7 @@ impl<'a> Values<'a> {
                 op::ORIGIN => Some(host.origin),
                 op::CALLER => Some(host.caller),
                 op::CALLVALUE => Some(host.callvalue),
+                op::CALLTOKENVALUE | op::CALLTOKENID => Some(U256::ZERO),
                 op::CALLDATASIZE => Some(U256::from(host.calldata.len())),
                 op::CODESIZE => Some(U256::from(m.code.len())),
                 op::GASPRICE => Some(host.gasprice),
@@ -621,6 +627,7 @@ impl<'a> Walker<'a> {
         let (Some(n), Some(o)) = (values.node, m.code.get(m.pc).copied()) else {
             return;
         };
+        let o = op::read(o);
         let nd = &values.read.lifted.nodes[n];
         let top = |k: usize| m.stack.len().checked_sub(1 + k).map(|at| m.stack[at]);
         let mut memo = HashMap::new();
@@ -683,7 +690,12 @@ impl<'a> Walker<'a> {
                 }) if *kind == o => {
                     let low = |x: U256| x & expr::mask_bits(160);
                     let said = values.value(*addr, m, &mut memo).map(low);
-                    held.push(("the address of a call", said, top(1).map(low)));
+                    // One of Tron's that stake acts on the contract itself, and has no
+                    // address on the stack to hold the text against.
+                    let stakes = matches!(o, op::FREEZE..=op::UNDELEGATERESOURCE);
+                    if !stakes {
+                        held.push(("the address of a call", said, top(1).map(low)));
+                    }
                     if let Some(value) = value.filter(|_| matches!(o, op::CALL | op::CALLCODE)) {
                         held.push((
                             "the value of a call",

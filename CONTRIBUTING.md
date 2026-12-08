@@ -8,12 +8,14 @@ cargo clippy --workspace --all-targets --all-features
 cargo test --workspace
 python3 corpus/bench.py
 RUNS=8 ./corpus/verify_all.sh
+DIR=testdata/tron RUNS=8 ./corpus/verify_all.sh
 ./corpus/exact_all.sh
 ```
 
 Clippy is kept at zero warnings. `bench.py` measures interface recovery on the audited corpus.
 `verify_all.sh` runs the block oracle, where every block must agree with the interpreter, and
-walks the graph beside whole runs, where no step, call, value or statement may be off.
+walks the graph beside whole runs, where no step, call, value or statement may be off. It is
+run once more on `testdata/tron`, contracts whose code has the instructions only Tron has.
 The numbers those print are the ones in the README. A change that moves them has to say so.
 
 A report from the walk names a function and a place in the code. It is either a wrong read

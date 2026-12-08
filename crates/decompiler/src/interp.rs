@@ -272,7 +272,8 @@ pub(crate) fn holds_no_code(addr: U256) -> bool {
 }
 
 pub(crate) fn built_in(addr: U256) -> bool {
-    addr.fits_u64() && (1..=LAST_PRECOMPILE).contains(&addr.low_u64())
+    let tron = |a: u64| op::tron() && crate::tron::built_in(a).is_some();
+    addr.fits_u64() && ((1..=LAST_PRECOMPILE).contains(&addr.low_u64()) || tron(addr.low_u64()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -501,7 +502,7 @@ impl<'a> Machine<'a> {
     }
 
     pub fn step(&mut self) -> Result<Option<Outcome>, String> {
-        let o = self.code[self.pc];
+        let o = op::read(self.code[self.pc]);
         let info = op::info(o);
         self.gas = self
             .gas
@@ -825,13 +826,65 @@ impl<'a> Machine<'a> {
                 self.returndata = Vec::new();
                 self.push(addr)?;
             }
-            op::CALL | op::CALLCODE | op::DELEGATECALL | op::STATICCALL => {
+            /* What Tron's machine says of tokens and stake. A call made here brings no
+            tokens and the account holds none, so each of these is nothing, and whether
+            an account is a contract is whether it has code. */
+            op::CALLTOKENVALUE | op::CALLTOKENID => self.push(U256::ZERO)?,
+            op::TOKENBALANCE | op::FREEZEEXPIRETIME => {
+                self.pop()?;
+                self.pop()?;
+                self.push(U256::ZERO)?;
+            }
+            op::ISCONTRACT => {
+                let a = self.pop()?;
+                let size = match a == self.host.address {
+                    true => U256::from(self.code.len()),
+                    false => self.host.extcodesize(a),
+                };
+                self.push(U256::from_u64(u64::from(!size.is_zero())))?;
+            }
+            // Staking, voting and withdrawing are calls to the chain: what was handed
+            // over is kept as the call's data, and the answer is the next call's.
+            op::FREEZE
+            | op::UNFREEZE
+            | op::VOTEWITNESS
+            | op::WITHDRAWREWARD
+            | op::FREEZEBALANCEV2
+            | op::UNFREEZEBALANCEV2
+            | op::CANCELALLUNFREEZEV2
+            | op::WITHDRAWEXPIREUNFREEZE
+            | op::DELEGATERESOURCE
+            | op::UNDELEGATERESOURCE => {
+                let mut input = Vec::new();
+                for _ in 0..info.map_or(0, |i| i.pops) {
+                    input.extend_from_slice(&self.pop()?.to_be_bytes());
+                }
+                let idx = self.calls.len();
+                self.call_sites.push(self.pc);
+                self.calls.push(CallRecord {
+                    kind: o,
+                    gas: U256::ZERO,
+                    addr: self.host.address,
+                    value: U256::ZERO,
+                    input,
+                    out_off: U256::ZERO,
+                    out_len: U256::ZERO,
+                });
+                let (done, _) = self.host.call_result(idx);
+                self.push(U256::from_u64(u64::from(done)))?;
+            }
+            op::CALL | op::CALLCODE | op::DELEGATECALL | op::STATICCALL | op::CALLTOKEN => {
                 let gas = self.pop()?;
                 let addr = self.pop()?;
-                let value = if o == op::CALL || o == op::CALLCODE {
-                    self.pop()?
-                } else {
-                    U256::ZERO
+                let value = match o {
+                    op::CALL | op::CALLCODE => self.pop()?,
+                    // The amount of tokens is what the call carries. Which token is not kept.
+                    op::CALLTOKEN => {
+                        let amount = self.pop()?;
+                        self.pop()?;
+                        amount
+                    }
+                    _ => U256::ZERO,
                 };
                 let in_off = self.pop()?;
                 let in_len = self.pop()?;

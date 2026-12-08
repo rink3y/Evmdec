@@ -8,6 +8,7 @@ use crate::lift::{self, Lifted, Lifter, Stmt, Term};
 use crate::metadata::{self, BytecodeInfo, CodeKind};
 use crate::naming;
 use crate::opcode as op;
+pub use crate::opcode::Dialect;
 use crate::sigs;
 use crate::ssa::{self, Shape, ShapeStep, Step};
 use crate::types::{self, Decoder, Ty, TypeEnv};
@@ -20,6 +21,7 @@ pub struct Options {
     pub embedded: bool,
     pub no_sigs: bool,
     pub refused: Refused,
+    pub dialect: Dialect,
 }
 
 /* What becomes of a function whose text a compiler would refuse. Left as text, every
@@ -613,6 +615,10 @@ pub struct Unfollowed {
 pub fn decompile(code: &[u8], opts: &Options) -> Contract {
     let t0 = std::time::Instant::now();
     let code: &[u8] = if code.is_empty() { &[op::STOP] } else { code };
+    let opts = &Options {
+        dialect: op::read_as(opts.dialect, code),
+        ..opts.clone()
+    };
     let info = metadata::analyze(code);
     let mut c = decompile_runtime(&info.runtime, &info, opts);
     if info.kind == CodeKind::Creation && !info.constructor.is_empty() {
@@ -762,7 +768,11 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
         }
     }
     let profile = compiler::profile(code, info.metadata.as_ref());
-    let language = profile.to_string();
+    // Tron's compiler is solc with Tron's instructions added, under solc's own numbers.
+    let language = match op::tron() {
+        true => format!("{profile} for Tron"),
+        false => profile.to_string(),
+    };
     let layout = profile.layout;
 
     let tick = |label: &str, t: &mut std::time::Instant| {

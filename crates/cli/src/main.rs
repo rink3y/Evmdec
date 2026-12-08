@@ -133,6 +133,13 @@ enum Cmd {
 }
 
 fn load(file: &PathBuf) -> Result<Vec<u8>> {
+    let code = read(file)?;
+    // Every command reads Tron's code with Tron's instructions, not only the decompiler.
+    evmdec::opcode::read_as(evmdec::opcode::Dialect::Detected, &code);
+    Ok(code)
+}
+
+fn read(file: &PathBuf) -> Result<Vec<u8>> {
     let raw = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     // Hex is often folded into lines. Read as raw bytes, the line ends and digits would
     // decompile as code that is not there.
@@ -280,8 +287,12 @@ fn decompiled(asked: Asked, shown: &Shown) -> Result<()> {
         embedded,
         no_sigs,
         refused,
+        ..Options::default()
     };
-    let is_addr = evmdec::rpc::is_address(&input);
+    // An address written Tron's way is taken as the hex a node wants, on Tron.
+    let on_chain = evmdec::rpc::asked_for(&input, &chain);
+    let is_addr = on_chain.is_some();
+    let (input, chain) = on_chain.unwrap_or((input, chain));
     let code = if is_addr {
         None
     } else {

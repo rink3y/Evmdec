@@ -1262,13 +1262,20 @@ fn a_test_settled_on_one_way_in_is_still_made_after_a_join() {
     let dvn = evmdec::decompile::decompile(&code, &as_text()).source;
     let start = dvn.find("function func_0x176e(").expect("the batch call");
     let body = &dvn[start..start + dvn[start..].find("\n    }").unwrap()];
-    let cleared = body.split("if (ret_5_0) {\n").skip(1);
+    let join = body
+        .find("if (!success_8) {")
+        .expect("failed call check after join");
+    assert!(
+        body[..join].contains("if (_returndatasize() == 0) {"),
+        "both returndatasize paths join before checking call failure: {body}"
+    );
+    let cleared = body[join..].split("if (ret_5_0) {\n").skip(1);
     assert_eq!(
         cleared
             .filter(|rest| rest.trim_start().starts_with("stor_8[ret_3_0] = false;"))
             .count(),
-        2,
-        "a failed call frees its hash again on both ways out: {body}"
+        1,
+        "a failed call frees its hash again after the join: {body}"
     );
 }
 

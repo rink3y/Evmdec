@@ -1,7 +1,7 @@
 use crate::opcode as op;
 use crate::u256::U256;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct ExprId(pub u32);
@@ -57,6 +57,8 @@ struct Arena {
     kinds: Vec<u16>,
     seq: u32,
     pieces: HashMap<ExprId, Vec<(ExprId, u8)>>,
+    truncated: u64,
+    truncated_ids: HashSet<ExprId>,
 }
 
 thread_local! {
@@ -135,11 +137,17 @@ impl Arena {
                 op::AND => bits(v[0]).min(bits(v[1])),
                 op::OR | op::XOR => bits(v[0]).max(bits(v[1])),
                 op::SHR => match self.konst(v[0]) {
-                    Some(s) => bits(v[1]).saturating_sub(s.low_u64().min(256) as u32),
+                    Some(s) if s.fits_u64() && s.low_u64() < 256 => {
+                        bits(v[1]).saturating_sub(s.low_u64() as u32)
+                    }
+                    Some(_) => 0,
                     None => 256,
                 },
                 op::SHL => match self.konst(v[0]) {
-                    Some(s) => (bits(v[1]) + s.low_u64().min(256) as u32).min(256),
+                    Some(s) if s.fits_u64() && s.low_u64() < 256 => {
+                        (bits(v[1]) + s.low_u64() as u32).min(256)
+                    }
+                    Some(_) => 0,
                     None => 256,
                 },
                 op::DIV => match self.konst(v[1]) {
@@ -147,7 +155,11 @@ impl Arena {
                     Some(c) => bits(v[0]).saturating_sub(c.bits() - 1),
                     None => bits(v[0]),
                 },
-                op::MOD => self.konst(v[1]).map_or(256, |c| c.bits()),
+                op::MOD => match self.konst(v[1]) {
+                    Some(c) if c.is_zero() => 0,
+                    Some(c) => c.wrapping_sub(U256::ONE).bits().min(bits(v[0])),
+                    None => bits(v[0]),
+                },
                 op::BYTE => 8,
                 _ => 256,
             },
@@ -173,10 +185,23 @@ impl Arena {
         };
         match n {
             Node::Const(c) => *c,
+            // Yellow Paper defines these as full 256-bit stack words. Keep bitwise may-bits
+            // 256-bit safe so explicit masks and shifts are never stripped or zero-folded.
+            Node::Env(op::TIMESTAMP | op::NUMBER | op::GASLIMIT | op::GAS, _) => U256::MAX,
             Node::Op(op::AND, v) => may(v[0]) & may(v[1]),
             Node::Op(op::OR | op::XOR, v) => may(v[0]) | may(v[1]),
             Node::Op(op::SHL, v) => shift(v, true),
             Node::Op(op::SHR, v) => shift(v, false),
+            Node::Op(op::DIV, v) => match self.konst(v[1]) {
+                Some(c) if c.is_zero() => U256::ZERO,
+                Some(c) => mask_bits(may(v[0]).bits().saturating_sub(c.bits() - 1)),
+                None => mask_bits(may(v[0]).bits()),
+            },
+            Node::Op(op::MOD, v) => match self.konst(v[1]) {
+                Some(c) if c.is_zero() => U256::ZERO,
+                Some(c) => mask_bits(c.wrapping_sub(U256::ONE).bits().min(may(v[0]).bits())),
+                None => mask_bits(may(v[0]).bits()),
+            },
             _ => mask_bits(bits),
         }
     }
@@ -189,8 +214,10 @@ pub fn intern(n: Node) -> ExprId {
             return *id;
         }
         let mut depth = a.depth_below(&n) + 1;
-        let n = if depth > MAX_DEPTH {
+        let truncated = depth > MAX_DEPTH;
+        let n = if truncated {
             a.seq += 1;
+            a.truncated += 1;
             depth = 1;
             Node::Unknown(a.seq)
         } else {
@@ -206,8 +233,40 @@ pub fn intern(n: Node) -> ExprId {
         a.depth.push(depth);
         a.kinds.push(kinds);
         a.map.insert(n, id);
+        if truncated {
+            a.truncated_ids.insert(id);
+        }
         id
     })
+}
+
+pub fn truncated_count() -> u64 {
+    ARENA.with(|a| a.borrow().truncated)
+}
+
+pub fn was_truncated(id: ExprId) -> bool {
+    ARENA.with(|a| a.borrow().truncated_ids.contains(&id))
+}
+
+pub fn has_truncated(e: ExprId) -> bool {
+    let any = ARENA.with(|a| !a.borrow().truncated_ids.is_empty());
+    if !any || !holds(e, kind::UNKNOWN) {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    let mut stack = vec![e];
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) || seen.len() > 20_000 {
+            continue;
+        }
+        if was_truncated(x) {
+            return true;
+        }
+        if holds(x, kind::UNKNOWN) {
+            stack.extend(children(x));
+        }
+    }
+    false
 }
 
 pub fn node(id: ExprId) -> Node {
@@ -566,9 +625,6 @@ pub fn op2(o: u8, a: ExprId, b: ExprId) -> ExprId {
                         return op2(op::AND, v[0], konst(m1 & m));
                     }
                 }
-                if m.is_low_mask() && m.bits() >= value_bits(a) {
-                    return a;
-                }
                 let may = may_bits(a);
                 if (may & !m).is_zero() {
                     return a;
@@ -622,7 +678,10 @@ pub fn op2(o: u8, a: ExprId, b: ExprId) -> ExprId {
                 }
                 if let Node::Op(op::SHL, v) = node(b) {
                     if let Some(j) = as_const(v[0]) {
-                        return op2(op::SHL, konst(s.wrapping_add(j)), v[1]);
+                        if j >= U256::from_u64(256) || s.low_u64() + j.low_u64() >= 256 {
+                            return konst(U256::ZERO);
+                        }
+                        return op2(op::SHL, konst_u64(s.low_u64() + j.low_u64()), v[1]);
                     }
                 }
                 // Only the side that survives the shift is rebuilt.
@@ -653,7 +712,10 @@ pub fn op2(o: u8, a: ExprId, b: ExprId) -> ExprId {
                 }
                 if let Node::Op(op::SHR, v) = node(b) {
                     if let Some(j) = as_const(v[0]) {
-                        return op2(op::SHR, konst(s.wrapping_add(j)), v[1]);
+                        if j >= U256::from_u64(256) || s.low_u64() + j.low_u64() >= 256 {
+                            return konst(U256::ZERO);
+                        }
+                        return op2(op::SHR, konst_u64(s.low_u64() + j.low_u64()), v[1]);
                     }
                 }
                 if let (Node::Op(op::OR, v), true) = (node(b), s.fits_u64()) {
@@ -964,5 +1026,54 @@ mod tests {
             op2(op::SUB, op2(op::ADD, x, konst_u64(10)), konst_u64(4)),
             op2(op::ADD, x, konst_u64(6))
         );
+    }
+
+    #[test]
+    fn block_and_gas_env_values_are_256_bit_safe() {
+        let low64 = konst(mask_bits(64));
+        let high = konst(!mask_bits(64));
+        for o in [op::TIMESTAMP, op::NUMBER, op::GASLIMIT, op::GAS] {
+            let e = if o == op::GAS { env_seq(o) } else { env(o) };
+            assert_eq!(may_bits(e), U256::MAX);
+            assert_ne!(op2(op::AND, e, low64), e);
+            assert_ne!(op2(op::AND, e, high), konst(U256::ZERO));
+            assert_ne!(op2(op::SHR, konst_u64(64), e), konst(U256::ZERO));
+            let half = op2(op::DIV, e, konst_u64(2));
+            assert_eq!(may_bits(half), mask_bits(255));
+        }
+        let caller = env(op::CALLER);
+        assert_eq!(value_bits(caller), 160);
+        assert_eq!(op2(op::AND, caller, konst(mask_bits(160))), caller);
+    }
+
+    #[test]
+    fn large_shifts_have_zero_bits_and_do_not_wrap() {
+        let x = arg(7);
+        let huge = konst(U256::ONE << 64);
+        let raw_shr = intern(Node::Op(op::SHR, vec![huge, x]));
+        let raw_shl = intern(Node::Op(op::SHL, vec![huge, x]));
+        assert_eq!(value_bits(raw_shr), 0);
+        assert_eq!(may_bits(raw_shr), U256::ZERO);
+        assert_eq!(value_bits(raw_shl), 0);
+        assert_eq!(may_bits(raw_shl), U256::ZERO);
+        let inner = intern(Node::Op(op::SHL, vec![konst(U256::MAX), x]));
+        assert_eq!(op2(op::SHL, konst_u64(1), inner), konst(U256::ZERO));
+    }
+
+    #[test]
+    fn max_depth_truncation_is_observable() {
+        let before = truncated_count();
+        let mut e = arg(99);
+        assert!(!was_truncated(e));
+        assert!(!has_truncated(e));
+        for i in 0..MAX_DEPTH {
+            e = op2(op::XOR, e, konst_u64(i as u64 + 1));
+        }
+        assert!(truncated_count() > before);
+        assert!(was_truncated(e));
+        assert!(has_truncated(e));
+        let wrapped = op2(op::ADD, e, konst_u64(1));
+        assert!(!was_truncated(wrapped));
+        assert!(has_truncated(wrapped));
     }
 }

@@ -24,25 +24,44 @@ pub struct VerifyStats {
     pub mismatches: Vec<String>,
 }
 
+struct AccessRange {
+    base: Option<ExprId>,
+    start: u64,
+    end: u64,
+    write: bool,
+}
+
 #[derive(Default)]
 struct Accesses {
-    ranges: Vec<(Option<ExprId>, u64, u64)>,
+    ranges: Vec<AccessRange>,
 }
 
 impl Accesses {
-    fn note(&mut self, off: ExprId, start: U256, len: usize) {
+    fn note(&mut self, off: ExprId, start: U256, len: usize, write: bool) {
         if len == 0 {
             return;
         }
         let (base, _) = expr::split_offset(off);
         if let Some(s) = start.as_usize() {
-            self.ranges.push((base, s as u64, s as u64 + len as u64));
+            let start = s as u64;
+            self.ranges.push(AccessRange {
+                base,
+                start,
+                end: start.saturating_add(len as u64),
+                write,
+            });
         }
+    }
+    fn note_read(&mut self, off: ExprId, start: U256, len: usize) {
+        self.note(off, start, len, false);
+    }
+    fn note_write(&mut self, off: ExprId, start: U256, len: usize) {
+        self.note(off, start, len, true);
     }
     fn aliased(&self) -> bool {
         for (i, a) in self.ranges.iter().enumerate() {
             for b in &self.ranges[i + 1..] {
-                if a.0 != b.0 && a.1 < b.2 && b.1 < a.2 {
+                if (a.write || b.write) && a.base != b.base && a.start < b.end && b.start < a.end {
                     return true;
                 }
             }
@@ -54,6 +73,7 @@ impl Accesses {
 struct Eval<'a> {
     host: &'a Host,
     stack0: Vec<U256>,
+    vars: HashMap<u32, U256>,
     mem_snapshots: Vec<Vec<u8>>,
     kept: usize,
     stor_snapshots: Vec<HashMap<U256, U256>>,
@@ -260,7 +280,14 @@ impl<'a> Eval<'a> {
                     }
                 }
             }
-            Node::Var(_) | Node::IntRet(..) | Node::Unknown(_) => {
+            Node::Var(id) => match self.vars.get(&id) {
+                Some(v) => *v,
+                None => {
+                    self.inconclusive = Some("unexpected variable".into());
+                    U256::ZERO
+                }
+            },
+            Node::IntRet(..) | Node::Unknown(_) => {
                 self.inconclusive = Some("unexpected variable".into());
                 U256::ZERO
             }
@@ -434,8 +461,402 @@ pub struct VerifyOptions {
     pub verbose: bool,
 }
 
+struct NodeRun {
+    outcome: Outcome,
+    exit_stack: Vec<U256>,
+    mem: Vec<u8>,
+    storage: HashMap<U256, U256>,
+    transient: HashMap<U256, U256>,
+    logs: Vec<crate::interp::LogRecord>,
+    calls: Vec<crate::interp::CallRecord>,
+    creates: Vec<crate::interp::CreateRecord>,
+    aliased: bool,
+    inconclusive: Option<String>,
+}
+
+fn eval_len(v: U256, ev: &mut Eval<'_>) -> usize {
+    match v.as_usize().filter(|l| *l <= (1 << 24)) {
+        Some(l) => l,
+        None => {
+            ev.inconclusive = Some("length too large".into());
+            0
+        }
+    }
+}
+
+fn eval_lifted_node(
+    ln: &crate::lift::LNode,
+    terminator_is_op: bool,
+    ev: &mut Eval<'_>,
+    mem0: &[u8],
+) -> NodeRun {
+    let mut memo: HashMap<ExprId, U256> = HashMap::new();
+    let mut mem = mem0.to_vec();
+    let mut storage: HashMap<U256, U256> = HashMap::new();
+    let mut transient: HashMap<U256, U256> = HashMap::new();
+    let mut logs = Vec::new();
+    let mut calls = Vec::new();
+    let mut creates = Vec::new();
+    let mut acc = Accesses::default();
+    let mut early_outcome: Option<Outcome> = None;
+
+    for s in &ln.stmts {
+        match s {
+            Stmt::Assign { var, value } => {
+                let v = ev.eval(*value, &mut memo);
+                if let Node::Var(id) = expr::node(*var) {
+                    if ev.vars.insert(id, v).is_some() {
+                        memo.clear();
+                    }
+                    memo.insert(*var, v);
+                } else {
+                    ev.inconclusive = Some("unexpected assign target".into());
+                }
+            }
+            Stmt::MStore {
+                off, val, width, ..
+            } => {
+                let o = ev.eval(*off, &mut memo);
+                let v = ev.eval(*val, &mut memo);
+                let bytes = v.to_be_bytes();
+                let data: &[u8] = if *width == 32 {
+                    &bytes[..]
+                } else {
+                    &bytes[31..]
+                };
+                acc.note_write(*off, o, data.len());
+                if !write_mem(&mut mem, o, data) {
+                    ev.inconclusive = Some("memory offset".into());
+                }
+                ev.keep_memory(&mem);
+            }
+            Stmt::SStore {
+                key,
+                val,
+                transient: t,
+                ..
+            } => {
+                let k = ev.eval(*key, &mut memo);
+                let v = ev.eval(*val, &mut memo);
+                if *t {
+                    transient.insert(k, v);
+                    ev.tstor_snapshots.push(transient.clone());
+                } else {
+                    storage.insert(k, v);
+                    ev.stor_snapshots.push(storage.clone());
+                }
+            }
+            Stmt::Log {
+                off,
+                len,
+                topics,
+                data,
+            } => {
+                let tv: Vec<U256> = topics.iter().map(|t| ev.eval(*t, &mut memo)).collect();
+                let lv = ev.eval(*len, &mut memo);
+                let l = eval_len(lv, ev);
+                let o = ev.eval(*off, &mut memo);
+                let bytes = match data {
+                    Some(words) => words_to_bytes(words, l, ev, &mut memo),
+                    None => copy_from(&mem, o, l),
+                };
+                acc.note_read(*off, o, l);
+                expand_mem(&mut mem, o, l);
+                logs.push(crate::interp::LogRecord {
+                    topics: tv,
+                    data: bytes,
+                });
+            }
+            Stmt::Call {
+                kind,
+                gas,
+                addr,
+                value,
+                in_off,
+                in_len,
+                out_off,
+                out_len,
+                input,
+                ..
+            } => {
+                let g = ev.eval(*gas, &mut memo);
+                let a = ev.eval(*addr, &mut memo);
+                let v = value.map(|v| ev.eval(v, &mut memo)).unwrap_or(U256::ZERO);
+                let io = ev.eval(*in_off, &mut memo);
+                let ilv = ev.eval(*in_len, &mut memo);
+                let il = eval_len(ilv, ev);
+                let oo = ev.eval(*out_off, &mut memo);
+                let olv = ev.eval(*out_len, &mut memo);
+                let ol = eval_len(olv, ev);
+                let input_bytes = match input {
+                    Some(words) => words_to_bytes(words, il, ev, &mut memo),
+                    None => copy_from(&mem, io, il),
+                };
+                acc.note_read(*in_off, io, il);
+                acc.note_write(*out_off, oo, ol);
+                expand_mem(&mut mem, io, il);
+                let idx = calls.len();
+                calls.push(crate::interp::CallRecord {
+                    kind: *kind,
+                    gas: g,
+                    addr: a,
+                    value: v,
+                    input: input_bytes.clone(),
+                    out_off: oo,
+                    out_len: olv,
+                });
+                let (ok, data) = if a == U256::from_u64(crate::interp::IDENTITY) {
+                    (true, input_bytes)
+                } else {
+                    ev.host.call_result(idx)
+                };
+                ev.calls.push((ok, data.clone()));
+                if ol > 0 {
+                    let mut buf = data.clone();
+                    buf.truncate(ol);
+                    expand_mem(&mut mem, oo, ol);
+                    if !write_mem(&mut mem, oo, &buf) {
+                        ev.inconclusive = Some("memory offset".into());
+                    }
+                }
+                ev.returndata = data;
+                ev.keep_memory(&mem);
+                if *kind != op::STATICCALL {
+                    ev.stor_snapshots.push(storage.clone());
+                }
+            }
+            Stmt::Create {
+                kind,
+                value,
+                off,
+                len,
+                salt,
+                init,
+                ..
+            } => {
+                let v = ev.eval(*value, &mut memo);
+                let o = ev.eval(*off, &mut memo);
+                let lv = ev.eval(*len, &mut memo);
+                let l = eval_len(lv, ev);
+                let sv = salt.map(|s| ev.eval(s, &mut memo));
+                let bytes = match init {
+                    Some(words) => words_to_bytes(words, l, ev, &mut memo),
+                    None => copy_from(&mem, o, l),
+                };
+                acc.note_read(*off, o, l);
+                expand_mem(&mut mem, o, l);
+                let idx = creates.len();
+                creates.push(crate::interp::CreateRecord {
+                    kind: *kind,
+                    value: v,
+                    init: bytes,
+                    salt: sv,
+                });
+                ev.creates.push(ev.host.create_result(idx));
+                ev.returndata = Vec::new();
+                ev.stor_snapshots.push(storage.clone());
+                ev.keep_memory(&mem);
+            }
+            Stmt::Copy {
+                kind,
+                dest,
+                src,
+                len,
+                addr,
+                ..
+            } => {
+                let d = ev.eval(*dest, &mut memo);
+                let sv = ev.eval(*src, &mut memo);
+                let lv = ev.eval(*len, &mut memo);
+                let l = eval_len(lv, ev);
+                if sv.wrapping_add(U256::from(l as u64)) < sv {
+                    ev.inconclusive = Some("copy source wraps the address space".into());
+                }
+                let data = match *kind {
+                    op::CALLDATACOPY => copy_from(&ev.host.calldata, sv, l),
+                    op::CODECOPY => copy_from(ev.code, sv, l),
+                    op::RETURNDATACOPY => copy_from(&ev.returndata, sv, l),
+                    op::MCOPY => copy_from(&mem, sv, l),
+                    op::EXTCODECOPY => {
+                        let a = addr.map(|a| ev.eval(a, &mut memo)).unwrap_or(U256::ZERO);
+                        let c = if a == ev.host.address {
+                            ev.code.to_vec()
+                        } else {
+                            ev.host.extcode(a)
+                        };
+                        copy_from(&c, sv, l)
+                    }
+                    _ => vec![0u8; l],
+                };
+                acc.note_write(*dest, d, l);
+                if *kind == op::MCOPY {
+                    acc.note_read(*src, sv, l);
+                    expand_mem(&mut mem, sv, l);
+                }
+                if !write_mem(&mut mem, d, &data) {
+                    ev.inconclusive = Some("memory offset".into());
+                }
+                ev.keep_memory(&mem);
+            }
+            Stmt::Drop(e) => {
+                let _ = ev.eval(*e, &mut memo);
+            }
+            Stmt::Require {
+                cond,
+                data,
+                invalid,
+            } => {
+                let c = ev.eval(*cond, &mut memo);
+                if c.is_zero() {
+                    early_outcome = Some(if *invalid {
+                        Outcome::Invalid
+                    } else {
+                        let bytes = match data {
+                            Some(words) => words_to_bytes(words, words.len() * 32, ev, &mut memo),
+                            None => Vec::new(),
+                        };
+                        Outcome::Revert(bytes)
+                    });
+                    break;
+                }
+            }
+            Stmt::Internal { .. } => {
+                ev.inconclusive = Some("internal call".into());
+            }
+        }
+    }
+
+    let exit_stack: Vec<U256> = if early_outcome.is_none() {
+        ln.exit_stack
+            .iter()
+            .map(|e| ev.eval(*e, &mut memo))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    {
+        let mut seen = std::collections::HashSet::new();
+        let mut stack: Vec<ExprId> = crate::lift::node_exprs(ln);
+        stack.extend(ln.exit_stack.iter().copied());
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) || seen.len() > 50_000 {
+                continue;
+            }
+            match expr::node(x) {
+                Node::MLoad(off, _) => {
+                    let o = ev.eval(off, &mut memo);
+                    acc.note_read(off, o, 32);
+                }
+                Node::KeccakMem(off, len, _) => {
+                    let o = ev.eval(off, &mut memo);
+                    let l = ev.eval(len, &mut memo).as_usize().unwrap_or(0).min(1 << 24);
+                    acc.note_read(off, o, l);
+                }
+                Node::CopiedWord(op::MCOPY, src, _) => {
+                    let s = ev.eval(src, &mut memo);
+                    acc.note_read(src, s, 32);
+                }
+                _ => {}
+            }
+            stack.extend(expr::children(x));
+        }
+    }
+
+    let outcome = if let Some(early) = early_outcome {
+        early
+    } else {
+        match &ln.term {
+            Term::Unresolved(t) => Outcome::Jump(ev.eval(*t, &mut memo)),
+            Term::CondJump { cond, target } => {
+                let t = ev.eval(*target, &mut memo);
+                let c = ev.eval(*cond, &mut memo);
+                Outcome::JumpI(t, c)
+            }
+            Term::Return { off, len, data } | Term::Revert { off, len, data } => {
+                let lv = ev.eval(*len, &mut memo);
+                let l = eval_len(lv, ev);
+                let o = ev.eval(*off, &mut memo);
+                let bytes = match data {
+                    Some(words) => words_to_bytes(words, l, ev, &mut memo),
+                    None => copy_from(&mem, o, l),
+                };
+                acc.note_read(*off, o, l);
+                expand_mem(&mut mem, o, l);
+                if matches!(&ln.term, Term::Return { .. }) {
+                    Outcome::Return(bytes)
+                } else {
+                    Outcome::Revert(bytes)
+                }
+            }
+            Term::ReturnDyn { ptr, words } => {
+                let p = ev.eval(*ptr, &mut memo);
+                let count = Eval::read_word(&mem, p);
+                let byte_len = if *words {
+                    count.as_usize().and_then(|c| c.checked_mul(32))
+                } else {
+                    count.as_usize()
+                };
+                match byte_len.filter(|l| *l <= (1 << 20)) {
+                    Some(n) => {
+                        acc.note_read(*ptr, p, 32 + n);
+                        let padded_len = n.div_ceil(32) * 32;
+                        let mut bytes = Vec::with_capacity(64 + padded_len);
+                        bytes.extend_from_slice(&U256::from_u64(32).to_be_bytes());
+                        bytes.extend_from_slice(&count.to_be_bytes());
+                        let payload = copy_from(&mem, p.wrapping_add(U256::from_u64(32)), n);
+                        bytes.extend_from_slice(&payload);
+                        bytes.resize(64 + padded_len, 0);
+                        Outcome::Return(bytes)
+                    }
+                    None => {
+                        ev.inconclusive = Some("dynamic return length".into());
+                        Outcome::Fallthrough
+                    }
+                }
+            }
+            Term::Stop => {
+                if terminator_is_op {
+                    Outcome::Stop
+                } else {
+                    Outcome::Fallthrough
+                }
+            }
+            Term::Invalid => Outcome::Invalid,
+            Term::SelfDestruct(a) => Outcome::SelfDestruct(ev.eval(*a, &mut memo)),
+            Term::Jump(_) => {
+                ev.inconclusive = Some("resolved jump terminator".into());
+                Outcome::Fallthrough
+            }
+            Term::Infeasible => {
+                ev.inconclusive = Some("infeasible terminator".into());
+                Outcome::Fallthrough
+            }
+            other => {
+                ev.inconclusive = Some(format!("terminator {:?}", std::mem::discriminant(other)));
+                Outcome::Fallthrough
+            }
+        }
+    };
+
+    NodeRun {
+        outcome,
+        exit_stack,
+        mem,
+        storage,
+        transient,
+        logs,
+        calls,
+        creates,
+        aliased: acc.aliased(),
+        inconclusive: ev.inconclusive.clone(),
+    }
+}
+
 pub fn verify(code: &[u8], opts: &VerifyOptions) -> VerifyStats {
     let prog = Program::new(code.to_vec());
+    let md = crate::metadata::analyze(code);
+    let profile = crate::compiler::profile(code, md.metadata.as_ref());
     let lifter = Lifter {
         prog: &prog,
         root: false,
@@ -443,7 +864,7 @@ pub fn verify(code: &[u8], opts: &VerifyOptions) -> VerifyStats {
         footprints: HashMap::new(),
         pointer_keepers: Default::default(),
         memory_readers: Default::default(),
-        free_pointer: true,
+        free_pointer: profile.kind == crate::compiler::Kind::Solc,
         oracle: true,
         copy_loops: Default::default(),
     };
@@ -548,6 +969,7 @@ pub fn verify(code: &[u8], opts: &VerifyOptions) -> VerifyStats {
             let mut ev = Eval {
                 host: &host,
                 stack0: stack0.clone(),
+                vars: HashMap::new(),
                 mem_snapshots: vec![mem0.clone()],
                 kept: 0,
                 stor_snapshots: vec![HashMap::new()],
@@ -562,268 +984,8 @@ pub fn verify(code: &[u8], opts: &VerifyOptions) -> VerifyStats {
                 returndata: returndata0.clone(),
                 inconclusive: None,
             };
-            let mut memo: HashMap<ExprId, U256> = HashMap::new();
-            let mut mem = mem0.clone();
-            let mut storage: HashMap<U256, U256> = HashMap::new();
-            let mut transient: HashMap<U256, U256> = HashMap::new();
-            let mut logs = Vec::new();
-            let mut calls = Vec::new();
-            let mut creates = Vec::new();
-            let mut diverged: Option<String> = None;
-            let mut acc = Accesses::default();
-            for s in &ln.stmts {
-                match s {
-                    Stmt::MStore {
-                        off, val, width, ..
-                    } => {
-                        let o = ev.eval(*off, &mut memo);
-                        let v = ev.eval(*val, &mut memo);
-                        let bytes = v.to_be_bytes();
-                        let data: &[u8] = if *width == 32 {
-                            &bytes[..]
-                        } else {
-                            &bytes[31..]
-                        };
-                        acc.note(*off, o, data.len());
-                        if !write_mem(&mut mem, o, data) {
-                            ev.inconclusive = Some("memory offset".into());
-                        }
-                        ev.keep_memory(&mem);
-                    }
-                    Stmt::SStore {
-                        key,
-                        val,
-                        transient: t,
-                        ..
-                    } => {
-                        let k = ev.eval(*key, &mut memo);
-                        let v = ev.eval(*val, &mut memo);
-                        if *t {
-                            transient.insert(k, v);
-                            ev.tstor_snapshots.push(transient.clone());
-                        } else {
-                            storage.insert(k, v);
-                            ev.stor_snapshots.push(storage.clone());
-                        }
-                    }
-                    Stmt::Log {
-                        off,
-                        len,
-                        topics,
-                        data,
-                    } => {
-                        let tv: Vec<U256> = topics.iter().map(|t| ev.eval(*t, &mut memo)).collect();
-                        let l = ev.eval(*len, &mut memo).as_usize().unwrap_or(0);
-                        let o = ev.eval(*off, &mut memo);
-                        let bytes = match data {
-                            Some(words) => words_to_bytes(words, l, &mut ev, &mut memo),
-                            None => copy_from(&mem, o, l),
-                        };
-                        acc.note(*off, o, l);
-                        expand_mem(&mut mem, o, l);
-                        logs.push(crate::interp::LogRecord {
-                            topics: tv,
-                            data: bytes,
-                        });
-                    }
-                    Stmt::Call {
-                        kind,
-                        gas,
-                        addr,
-                        value,
-                        in_off,
-                        in_len,
-                        out_off,
-                        out_len,
-                        input,
-                        ..
-                    } => {
-                        let g = ev.eval(*gas, &mut memo);
-                        let a = ev.eval(*addr, &mut memo);
-                        let v = value.map(|v| ev.eval(v, &mut memo)).unwrap_or(U256::ZERO);
-                        let io = ev.eval(*in_off, &mut memo);
-                        let il = ev.eval(*in_len, &mut memo).as_usize().unwrap_or(0);
-                        let oo = ev.eval(*out_off, &mut memo);
-                        let olv = ev.eval(*out_len, &mut memo);
-                        let ol = olv.as_usize().unwrap_or(0);
-                        let input_bytes = match input {
-                            Some(words) => words_to_bytes(words, il, &mut ev, &mut memo),
-                            None => copy_from(&mem, io, il),
-                        };
-                        acc.note(*in_off, io, il);
-                        acc.note(*out_off, oo, ol);
-                        expand_mem(&mut mem, io, il);
-                        let idx = calls.len();
-                        calls.push(crate::interp::CallRecord {
-                            kind: *kind,
-                            gas: g,
-                            addr: a,
-                            value: v,
-                            input: input_bytes.clone(),
-                            out_off: oo,
-                            out_len: olv,
-                        });
-                        let (ok, data) = if a == U256::from_u64(crate::interp::IDENTITY) {
-                            (true, input_bytes)
-                        } else {
-                            host.call_result(idx)
-                        };
-                        ev.calls.push((ok, data.clone()));
-                        if ol > 0 {
-                            let mut buf = data.clone();
-                            buf.truncate(ol);
-                            expand_mem(&mut mem, oo, ol);
-                            write_mem(&mut mem, oo, &buf);
-                        }
-                        ev.returndata = data;
-                        ev.keep_memory(&mem);
-                        if *kind != op::STATICCALL {
-                            ev.stor_snapshots.push(storage.clone());
-                        }
-                    }
-                    Stmt::Create {
-                        kind,
-                        value,
-                        off,
-                        len,
-                        salt,
-                        init,
-                        ..
-                    } => {
-                        let v = ev.eval(*value, &mut memo);
-                        let o = ev.eval(*off, &mut memo);
-                        let l = ev.eval(*len, &mut memo).as_usize().unwrap_or(0);
-                        let sv = salt.map(|s| ev.eval(s, &mut memo));
-                        let bytes = match init {
-                            Some(words) => words_to_bytes(words, l, &mut ev, &mut memo),
-                            None => copy_from(&mem, o, l),
-                        };
-                        acc.note(*off, o, l);
-                        expand_mem(&mut mem, o, l);
-                        let idx = creates.len();
-                        creates.push(crate::interp::CreateRecord {
-                            kind: *kind,
-                            value: v,
-                            init: bytes,
-                            salt: sv,
-                        });
-                        ev.creates.push(host.create_result(idx));
-                        ev.returndata = Vec::new();
-                        ev.stor_snapshots.push(storage.clone());
-                        ev.keep_memory(&mem);
-                    }
-                    Stmt::Copy {
-                        kind,
-                        dest,
-                        src,
-                        len,
-                        addr,
-                        ..
-                    } => {
-                        let d = ev.eval(*dest, &mut memo);
-                        let sv = ev.eval(*src, &mut memo);
-                        let l = ev.eval(*len, &mut memo).as_usize().unwrap_or(0);
-                        if sv.wrapping_add(U256::from(l as u64)) < sv {
-                            ev.inconclusive = Some("copy source wraps the address space".into());
-                        }
-                        let data = match *kind {
-                            op::CALLDATACOPY => copy_from(&host.calldata, sv, l),
-                            op::CODECOPY => copy_from(code, sv, l),
-                            op::RETURNDATACOPY => copy_from(&ev.returndata, sv, l),
-                            op::MCOPY => copy_from(&mem, sv, l),
-                            op::EXTCODECOPY => {
-                                let a = addr.map(|a| ev.eval(a, &mut memo)).unwrap_or(U256::ZERO);
-                                let c = if a == host.address {
-                                    code.to_vec()
-                                } else {
-                                    host.extcode(a)
-                                };
-                                copy_from(&c, sv, l)
-                            }
-                            _ => vec![0u8; l],
-                        };
-                        acc.note(*dest, d, l);
-                        if *kind == op::MCOPY {
-                            acc.note(*src, sv, l);
-                        }
-                        if !write_mem(&mut mem, d, &data) {
-                            ev.inconclusive = Some("memory offset".into());
-                        }
-                        ev.keep_memory(&mem);
-                    }
-                    Stmt::Internal { .. }
-                    | Stmt::Assign { .. }
-                    | Stmt::Drop(_)
-                    | Stmt::Require { .. } => {}
-                }
-            }
-            let exit_stack: Vec<U256> = ln
-                .exit_stack
-                .iter()
-                .map(|e| ev.eval(*e, &mut memo))
-                .collect();
-            {
-                let mut seen = std::collections::HashSet::new();
-                let mut stack: Vec<ExprId> = crate::lift::node_exprs(ln);
-                stack.extend(ln.exit_stack.iter().copied());
-                while let Some(x) = stack.pop() {
-                    if !seen.insert(x) || seen.len() > 50_000 {
-                        continue;
-                    }
-                    match expr::node(x) {
-                        Node::MLoad(off, _) => {
-                            let o = ev.eval(off, &mut memo);
-                            acc.note(off, o, 32);
-                        }
-                        Node::KeccakMem(off, len, _) => {
-                            let o = ev.eval(off, &mut memo);
-                            let l = ev.eval(len, &mut memo).as_usize().unwrap_or(0).min(1 << 24);
-                            acc.note(off, o, l);
-                        }
-                        _ => {}
-                    }
-                    stack.extend(expr::children(x));
-                }
-            }
-            let lifted_outcome = match &ln.term {
-                Term::Unresolved(t) => Outcome::Jump(ev.eval(*t, &mut memo)),
-                Term::CondJump { cond, target } => {
-                    let t = ev.eval(*target, &mut memo);
-                    let c = ev.eval(*cond, &mut memo);
-                    Outcome::JumpI(t, c)
-                }
-                Term::Return { off, len, data } | Term::Revert { off, len, data } => {
-                    let l = ev.eval(*len, &mut memo).as_usize().unwrap_or(0);
-                    let o = ev.eval(*off, &mut memo);
-                    let bytes = match data {
-                        Some(words) => words_to_bytes(words, l, &mut ev, &mut memo),
-                        None => copy_from(&mem, o, l),
-                    };
-                    acc.note(*off, o, l);
-                    expand_mem(&mut mem, o, l);
-                    if matches!(&ln.term, Term::Return { .. }) {
-                        Outcome::Return(bytes)
-                    } else {
-                        Outcome::Revert(bytes)
-                    }
-                }
-                Term::Stop => {
-                    if op::is_terminator(b.terminator) {
-                        Outcome::Stop
-                    } else {
-                        Outcome::Fallthrough
-                    }
-                }
-                Term::Invalid => Outcome::Invalid,
-                Term::SelfDestruct(a) => Outcome::SelfDestruct(ev.eval(*a, &mut memo)),
-                Term::Jump(_) | Term::Infeasible | Term::ReturnDyn { .. } => Outcome::Fallthrough,
-                other => {
-                    ev.inconclusive =
-                        Some(format!("terminator {:?}", std::mem::discriminant(other)));
-                    Outcome::Fallthrough
-                }
-            };
-            if let Some(reason) = &ev.inconclusive {
+            let run = eval_lifted_node(ln, op::is_terminator(b.terminator), &mut ev, &mem0);
+            if let Some(reason) = &run.inconclusive {
                 stats.inconclusive += 1;
                 block_inconclusive = true;
                 *stats
@@ -832,21 +994,12 @@ pub fn verify(code: &[u8], opts: &VerifyOptions) -> VerifyStats {
                     .or_default() += 1;
                 continue;
             }
-            if acc.aliased() {
-                stats.inconclusive += 1;
-                block_inconclusive = true;
-                *stats
-                    .inconclusive_reasons
-                    .entry("memory aliasing between symbolic bases".into())
-                    .or_default() += 1;
-                continue;
-            }
             let mut ref_mem = m.memory.clone();
-            let n = ref_mem.len().max(mem.len());
+            let n = ref_mem.len().max(run.mem.len());
             ref_mem.resize(n, 0);
-            let mut our_mem = mem.clone();
+            let mut our_mem = run.mem.clone();
             our_mem.resize(n, 0);
-            let outcome_eq = match (&outcome, &lifted_outcome) {
+            let outcome_eq = match (&outcome, &run.outcome) {
                 (Outcome::Fallthrough, Outcome::Fallthrough) => true,
                 (a, b) => a == b,
             };
@@ -855,25 +1008,26 @@ pub fn verify(code: &[u8], opts: &VerifyOptions) -> VerifyStats {
                 outcome,
                 Outcome::Jump(_) | Outcome::JumpI(..) | Outcome::Fallthrough
             ) {
-                let k = exit_stack.len();
+                let k = run.exit_stack.len();
                 let untouched = stack0.len().saturating_sub(lifted.n_args);
                 ref_stack.len() == untouched + k
-                    && ref_stack[untouched..] == exit_stack[..]
+                    && ref_stack[untouched..] == run.exit_stack[..]
                     && ref_stack[..untouched] == stack0[..untouched]
             } else {
                 true
             };
+            let mut diverged: Option<String> = None;
             if !outcome_eq {
                 diverged = Some(format!(
                     "outcome {:?} vs {:?}",
                     short(&outcome),
-                    short(&lifted_outcome)
+                    short(&run.outcome)
                 ));
             } else if !stack_eq {
                 diverged = Some(format!(
                     "exit stack ref={} ours={}",
                     fmt_stack(ref_stack),
-                    fmt_stack(&exit_stack)
+                    fmt_stack(&run.exit_stack)
                 ));
             } else if ref_mem != our_mem {
                 let first = ref_mem
@@ -882,21 +1036,31 @@ pub fn verify(code: &[u8], opts: &VerifyOptions) -> VerifyStats {
                     .position(|(a, b)| a != b)
                     .unwrap_or(0);
                 diverged = Some(format!("memory differs at offset {:#x}", first));
-            } else if m.storage != storage {
+            } else if m.storage != run.storage {
                 diverged = Some("storage differs".into());
-            } else if m.transient != transient {
+            } else if m.transient != run.transient {
                 diverged = Some("transient storage differs".into());
-            } else if m.logs != logs {
+            } else if m.logs != run.logs {
                 diverged = Some("logs differ".into());
-            } else if m.calls != calls {
+            } else if m.calls != run.calls {
                 diverged = Some("calls differ".into());
-            } else if m.creates != creates {
+            } else if m.creates != run.creates {
                 diverged = Some("creates differ".into());
             }
             match diverged {
                 None => {
                     stats.agree += 1;
                     block_agree += 1;
+                }
+                Some(_) if run.aliased => {
+                    stats.inconclusive += 1;
+                    block_inconclusive = true;
+                    *stats
+                        .inconclusive_reasons
+                        .entry("memory aliasing between symbolic bases".into())
+                        .or_default() += 1;
+                    // Retry so later phases (with spaced non-aliasing pointers) can verify the block.
+                    completed = completed.saturating_sub(1);
                 }
                 Some(d) => {
                     stats.mismatch += 1;
@@ -976,4 +1140,216 @@ fn fmt_stack(s: &[U256]) -> String {
         "[{}]",
         s.iter().map(|v| v.to_hex()).collect::<Vec<_>>().join(", ")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lift::LNode;
+
+    fn test_eval<'a>(host: &'a Host, code: &'a [u8], stack0: Vec<U256>) -> Eval<'a> {
+        Eval {
+            host,
+            stack0,
+            vars: HashMap::new(),
+            mem_snapshots: vec![Vec::new()],
+            kept: 0,
+            stor_snapshots: vec![HashMap::new()],
+            tstor_snapshots: vec![HashMap::new()],
+            calls: Vec::new(),
+            creates: Vec::new(),
+            gas_obs: Vec::new(),
+            msize_obs: Vec::new(),
+            gas_rank: HashMap::new(),
+            msize_rank: HashMap::new(),
+            code,
+            returndata: Vec::new(),
+            inconclusive: None,
+        }
+    }
+
+    fn empty_node(stmts: Vec<Stmt>, term: Term, exit_stack: Vec<ExprId>) -> LNode {
+        LNode {
+            id: 0,
+            block: 0,
+            pc: 0,
+            stmts,
+            term,
+            preds: Vec::new(),
+            succs: Vec::new(),
+            entry_stack: Vec::new(),
+            exit_stack,
+            sgen: 0,
+            mgen: 0,
+        }
+    }
+
+    #[test]
+    fn accesses_distinguishes_read_read_from_write_aliasing() {
+        let a = expr::arg(0);
+        let b = expr::arg(1);
+
+        let mut reads = Accesses::default();
+        reads.note_read(a, U256::from_u64(0x80), 32);
+        reads.note_read(b, U256::from_u64(0x90), 32);
+        assert!(!reads.aliased());
+
+        let mut rw = Accesses::default();
+        rw.note_write(a, U256::from_u64(0x80), 32);
+        rw.note_read(b, U256::from_u64(0x90), 32);
+        assert!(rw.aliased());
+
+        let mut same_base = Accesses::default();
+        same_base.note_write(a, U256::from_u64(0x80), 32);
+        same_base.note_read(a, U256::from_u64(0x90), 32);
+        assert!(!same_base.aliased());
+    }
+
+    #[test]
+    fn assign_and_var_are_evaluated_rather_than_ignored() {
+        let host = Host::controlled(U256::ZERO, U256::ZERO, Vec::new(), U256::ZERO);
+        let var = expr::intern(Node::Var(7));
+        let added = expr::op2(op::ADD, var, expr::konst_u64(5));
+        let ln = empty_node(
+            vec![
+                Stmt::Assign {
+                    var,
+                    value: expr::konst_u64(10),
+                },
+                Stmt::Assign {
+                    var,
+                    value: expr::konst_u64(20),
+                },
+            ],
+            Term::Stop,
+            vec![added],
+        );
+        let mut ev = test_eval(&host, &[], Vec::new());
+        let run = eval_lifted_node(&ln, false, &mut ev, &[]);
+        assert!(run.inconclusive.is_none());
+        assert_eq!(run.exit_stack, vec![U256::from_u64(25)]);
+    }
+
+    #[test]
+    fn require_halts_on_false_and_passes_on_true() {
+        let host = Host::controlled(U256::ZERO, U256::ZERO, Vec::new(), U256::ZERO);
+        let failing = empty_node(
+            vec![
+                Stmt::Require {
+                    cond: expr::konst_u64(0),
+                    data: None,
+                    invalid: true,
+                },
+                Stmt::SStore {
+                    key: expr::konst_u64(1),
+                    val: expr::konst_u64(99),
+                    transient: false,
+                    gen: 1,
+                },
+            ],
+            Term::Stop,
+            Vec::new(),
+        );
+        let mut ev = test_eval(&host, &[], Vec::new());
+        let run = eval_lifted_node(&failing, true, &mut ev, &[]);
+        assert_eq!(run.outcome, Outcome::Invalid);
+        assert!(run.storage.is_empty());
+
+        let passing = empty_node(
+            vec![
+                Stmt::Require {
+                    cond: expr::konst_u64(1),
+                    data: None,
+                    invalid: true,
+                },
+                Stmt::SStore {
+                    key: expr::konst_u64(1),
+                    val: expr::konst_u64(99),
+                    transient: false,
+                    gen: 1,
+                },
+            ],
+            Term::Stop,
+            Vec::new(),
+        );
+        let mut ev2 = test_eval(&host, &[], Vec::new());
+        let run2 = eval_lifted_node(&passing, true, &mut ev2, &[]);
+        assert_eq!(run2.outcome, Outcome::Stop);
+        assert_eq!(run2.storage.get(&U256::ONE), Some(&U256::from_u64(99)));
+    }
+
+    #[test]
+    fn drop_internal_and_infeasible_are_not_silent_noops() {
+        let host = Host::controlled(U256::ZERO, U256::ZERO, Vec::new(), U256::ZERO);
+
+        let dropped = empty_node(
+            vec![Stmt::Drop(expr::intern(Node::Unknown(1)))],
+            Term::Stop,
+            Vec::new(),
+        );
+        let mut ev = test_eval(&host, &[], Vec::new());
+        let run = eval_lifted_node(&dropped, true, &mut ev, &[]);
+        assert!(run.inconclusive.is_some());
+
+        let internal = empty_node(
+            vec![Stmt::Internal {
+                seq: 0,
+                callee: 1,
+                args: Vec::new(),
+                results: Vec::new(),
+                gen: None,
+            }],
+            Term::Stop,
+            Vec::new(),
+        );
+        let mut ev2 = test_eval(&host, &[], Vec::new());
+        let run2 = eval_lifted_node(&internal, true, &mut ev2, &[]);
+        assert_eq!(run2.inconclusive.as_deref(), Some("internal call"));
+
+        let infeasible = empty_node(Vec::new(), Term::Infeasible, Vec::new());
+        let mut ev3 = test_eval(&host, &[], Vec::new());
+        let run3 = eval_lifted_node(&infeasible, false, &mut ev3, &[]);
+        assert_eq!(run3.inconclusive.as_deref(), Some("infeasible terminator"));
+    }
+
+    #[test]
+    fn return_dyn_encodes_abi_payload_instead_of_falling_through() {
+        let host = Host::controlled(U256::ZERO, U256::ZERO, Vec::new(), U256::ZERO);
+        let mut mem0 = vec![0u8; 0xc0];
+        mem0[0x80..0xa0].copy_from_slice(&U256::from_u64(3).to_be_bytes());
+        mem0[0xa0..0xa3].copy_from_slice(b"abc");
+        let ln = empty_node(
+            Vec::new(),
+            Term::ReturnDyn {
+                ptr: expr::konst_u64(0x80),
+                words: false,
+            },
+            Vec::new(),
+        );
+        let mut ev = test_eval(&host, &[], Vec::new());
+        ev.mem_snapshots = vec![mem0.clone()];
+        let run = eval_lifted_node(&ln, true, &mut ev, &mem0);
+        assert!(run.inconclusive.is_none());
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&U256::from_u64(32).to_be_bytes());
+        expected.extend_from_slice(&U256::from_u64(3).to_be_bytes());
+        expected.extend_from_slice(b"abc");
+        expected.resize(96, 0);
+        assert_eq!(run.outcome, Outcome::Return(expected));
+    }
+
+    #[test]
+    fn verify_agrees_on_memory_storage_and_msize_blocks() {
+        let code = [0x60, 0x42, 0x60, 0x00, 0x52, 0x59, 0x60, 0x00, 0x55, 0x00];
+        let st = verify(
+            &code,
+            &VerifyOptions {
+                runs: 4,
+                seed: 11,
+                verbose: false,
+            },
+        );
+        assert_eq!(st.mismatch, 0, "{:?}", st.mismatches);
+        assert_eq!(st.blocks_verified, 1);
+    }
 }

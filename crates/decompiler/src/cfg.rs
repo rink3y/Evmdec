@@ -125,10 +125,24 @@ impl AVal {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AByte {
+    Untouched,
+    Byte(u8),
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Loaded {
+    Val(AVal),
+    Unknown,
+    Untouched,
+}
+
 #[derive(Clone)]
 struct AMem {
     words: Rc<BTreeMap<u32, AVal>>,
-    bytes: Rc<Vec<Option<u8>>>,
+    bytes: Rc<Vec<AByte>>,
     regions: Rc<Vec<(usize, usize, usize)>>,
     unknown: Rc<Vec<(usize, usize)>>,
     clobbered: bool,
@@ -139,6 +153,8 @@ const MAX_AMEM: usize = 1 << 16;
 // and the word of zeros. Code writes them only at their own addresses.
 const RESERVED: u32 = 0x80;
 const MAX_UNKNOWN_RANGES: usize = 32;
+const MAX_REGIONS: usize = 64;
+const MAX_TSTORAGE: usize = 64;
 const MAX_VARIANTS: usize = 8;
 
 impl AMem {
@@ -155,7 +171,7 @@ impl AMem {
     // Memory that was never written reads as zero. A range written with bytes that are
     // not known must not, or a jump through it is taken to go to address zero.
     fn forget(&mut self, off: usize, len: usize) {
-        if len == 0 || self.clobbered {
+        if len == 0 {
             return;
         }
         // Past the limit one range that covers everything stands for the rest.
@@ -168,20 +184,26 @@ impl AMem {
         }
     }
 
-    /* A write to a place that is not known may have gone anywhere. A place to jump to
-    is still trusted where it was kept, as the code that writes by an index tests the
-    index first. A plain number is not, since handing one on as what memory holds would
-    put a wrong value in the caller. */
-    fn overwritten(&mut self, jumpdests: &HashSet<usize>) {
+    /* A write to a place that is not known may have gone anywhere above the reserved words.
+    A code address from PC or a caller token is still kept, while plain constants above
+    RESERVED are dropped along with raw bytes and regions so an overwritten constant that
+    happens to match a JUMPDEST cannot misresolve a jump. */
+    fn overwritten(&mut self) {
         self.clobbered = true;
-        let kept = |at: &u32, v: &AVal| match v {
-            AVal::Const(c) if *at >= RESERVED => {
-                c.as_usize().is_some_and(|pc| jumpdests.contains(&pc))
-            }
-            _ => true,
-        };
+        let kept = |at: &u32, v: &AVal| !matches!(v, AVal::Const(_) if *at >= RESERVED);
         if self.words.iter().any(|(at, v)| !kept(at, v)) {
             Rc::make_mut(&mut self.words).retain(|at, v| kept(at, v));
+        }
+        if self.bytes.len() > RESERVED as usize {
+            Rc::make_mut(&mut self.bytes).truncate(RESERVED as usize);
+        }
+        if self
+            .regions
+            .iter()
+            .any(|(d, _, l)| d.saturating_add(*l) > RESERVED as usize)
+        {
+            Rc::make_mut(&mut self.regions)
+                .retain(|(d, _, l)| d.saturating_add(*l) <= RESERVED as usize);
         }
     }
 
@@ -189,14 +211,49 @@ impl AMem {
         let end = off.saturating_add(32);
         self.unknown.iter().any(|(lo, hi)| *lo < end && off < *hi)
     }
-    fn write_bytes(&mut self, off: usize, data: &[Option<u8>]) {
-        if off > MAX_AMEM || data.is_empty() {
+
+    fn region_overlaps(&self, off: usize, len: usize) -> bool {
+        let end = off.saturating_add(len);
+        self.regions
+            .iter()
+            .any(|(d, _, l)| *d < end && off < d.saturating_add(*l))
+    }
+
+    fn drop_overlapping_regions(&mut self, off: usize, len: usize) {
+        if self.regions.is_empty() || len == 0 {
             return;
         }
-        let end = (off + data.len()).min(MAX_AMEM);
+        let end = off.saturating_add(len);
+        if self
+            .regions
+            .iter()
+            .any(|(d, _, l)| *d < end && off < d.saturating_add(*l))
+        {
+            Rc::make_mut(&mut self.regions)
+                .retain(|(d, _, l)| !(*d < end && off < d.saturating_add(*l)));
+        }
+    }
+
+    fn add_region(&mut self, dest: usize, src: usize, len: usize) {
+        let entry = (dest, src, len);
+        if self.regions.contains(&entry) {
+            return;
+        }
+        let regions = Rc::make_mut(&mut self.regions);
+        if regions.len() >= MAX_REGIONS {
+            regions.remove(0);
+        }
+        regions.push(entry);
+    }
+
+    fn write_bytes(&mut self, off: usize, data: &[AByte]) {
+        if off >= MAX_AMEM || data.is_empty() {
+            return;
+        }
+        let end = off.saturating_add(data.len()).min(MAX_AMEM);
         let v = Rc::make_mut(&mut self.bytes);
         if v.len() < end {
-            v.resize(end, None);
+            v.resize(end, AByte::Untouched);
         }
         for (i, b) in data.iter().enumerate() {
             if off + i < end {
@@ -205,9 +262,10 @@ impl AMem {
         }
     }
     fn store_word(&mut self, off: usize, val: AVal) {
-        if off > MAX_AMEM {
+        if off.checked_add(32).is_none_or(|end| end > MAX_AMEM) {
             return;
         }
+        self.drop_overlapping_regions(off, 32);
         let w = Rc::make_mut(&mut self.words);
         let lo = off.saturating_sub(31) as u32;
         let keys: Vec<u32> = w.range(lo..=(off as u32 + 31)).map(|(k, _)| *k).collect();
@@ -218,29 +276,36 @@ impl AMem {
         match val.konst() {
             Some(c) => {
                 let b = c.to_be_bytes();
-                self.write_bytes(off, &b.iter().map(|x| Some(*x)).collect::<Vec<_>>());
+                let mut data = [AByte::Untouched; 32];
+                for (dst, src) in data.iter_mut().zip(b.iter()) {
+                    *dst = AByte::Byte(*src);
+                }
+                self.write_bytes(off, &data);
             }
-            None => self.write_bytes(off, &[None; 32]),
+            None => self.write_bytes(off, &[AByte::Unknown; 32]),
         }
     }
     fn store_byte(&mut self, off: usize, val: Option<u8>) {
-        if off > MAX_AMEM {
+        if off >= MAX_AMEM {
             return;
         }
+        self.drop_overlapping_regions(off, 1);
         let w = Rc::make_mut(&mut self.words);
         let lo = off.saturating_sub(31) as u32;
         let keys: Vec<u32> = w.range(lo..=(off as u32)).map(|(k, _)| *k).collect();
         for k in keys {
             w.remove(&k);
         }
-        self.write_bytes(off, &[val]);
+        let b = val.map_or(AByte::Unknown, AByte::Byte);
+        self.write_bytes(off, &[b]);
     }
     fn clear(&mut self, off: usize, len: usize) {
-        if off > MAX_AMEM || len == 0 {
+        if off >= MAX_AMEM || len == 0 {
             return;
         }
         self.forget(off, len);
         let end = off.saturating_add(len).min(MAX_AMEM);
+        self.drop_overlapping_regions(off, end - off);
         let w = Rc::make_mut(&mut self.words);
         let lo = off.saturating_sub(31) as u32;
         let keys: Vec<u32> = w.range(lo..end as u32).map(|(k, _)| *k).collect();
@@ -248,22 +313,51 @@ impl AMem {
             w.remove(&k);
         }
         let v = Rc::make_mut(&mut self.bytes);
-        for i in off..end.min(v.len()) {
-            v[i] = None;
+        let limit = end.min(v.len());
+        for item in &mut v[off.min(limit)..limit] {
+            *item = AByte::Unknown;
         }
     }
-    fn load_word(&self, off: usize) -> Option<AVal> {
+    fn load_word(&self, off: usize, zero_unwritten: bool) -> Loaded {
+        if off.checked_add(32).is_none_or(|end| end > MAX_AMEM) {
+            return Loaded::Unknown;
+        }
         if let Some(v) = self.words.get(&(off as u32)) {
-            return Some(*v);
+            return Loaded::Val(*v);
         }
-        if off + 32 <= self.bytes.len() {
-            let mut buf = [0u8; 32];
-            for (i, out) in buf.iter_mut().enumerate() {
-                *out = self.bytes[off + i]?;
+        let mut buf = [0u8; 32];
+        let mut all_known = true;
+        let mut any_known = false;
+        let mut any_unknown = false;
+        for (i, out) in buf.iter_mut().enumerate() {
+            match self.bytes.get(off + i).copied().unwrap_or(AByte::Untouched) {
+                AByte::Byte(b) => {
+                    *out = b;
+                    any_known = true;
+                }
+                AByte::Unknown => {
+                    all_known = false;
+                    any_unknown = true;
+                }
+                AByte::Untouched => {
+                    all_known = false;
+                }
             }
-            return Some(AVal::Const(U256::from_be_bytes(&buf)));
         }
-        None
+        if all_known {
+            return Loaded::Val(AVal::Const(U256::from_be_bytes(&buf)));
+        }
+        if any_unknown || self.forgotten(off) {
+            return Loaded::Unknown;
+        }
+        if any_known {
+            return if zero_unwritten {
+                Loaded::Val(AVal::Const(U256::from_be_bytes(&buf)))
+            } else {
+                Loaded::Unknown
+            };
+        }
+        Loaded::Untouched
     }
 }
 
@@ -272,6 +366,7 @@ pub struct AState {
     pub stack: Vec<AVal>,
     pub consumed: u16,
     mem: AMem,
+    tstorage: Rc<BTreeMap<U256, AVal>>,
     pub root: bool,
 }
 
@@ -287,6 +382,7 @@ impl AState {
             stack: Vec::new(),
             consumed: 0,
             mem: AMem::new(),
+            tstorage: Rc::new(BTreeMap::new()),
             root: false,
         }
     }
@@ -295,6 +391,7 @@ impl AState {
             stack: Vec::new(),
             consumed: 0,
             mem: AMem::new(),
+            tstorage: Rc::new(BTreeMap::new()),
             root: true,
         }
     }
@@ -441,6 +538,24 @@ pub struct BlockExit {
     pub flow: Flow,
     pub mem_written: Vec<u32>,
     pub mem_clobbered: bool,
+    tstorage_clobbered: bool,
+}
+
+fn record_written(mem_written: &mut Vec<u32>, mem_clobbered: &mut bool, off: usize, len: usize) {
+    if len == 0 || off >= MAX_AMEM {
+        return;
+    }
+    let end = off.saturating_add(len).min(MAX_AMEM);
+    if end - off > 256 {
+        *mem_clobbered = true;
+        return;
+    }
+    let mut at = off & !31;
+    let last = (end - 1) & !31;
+    while at <= last {
+        mem_written.push(at as u32);
+        at += 32;
+    }
 }
 
 fn fold_const2(o: u8, a: U256, b: U256) -> Option<U256> {
@@ -484,6 +599,7 @@ pub fn exec_block(prog: &Program, b: &Block, state: &AState, counted: bool) -> B
     let mut st = state.clone();
     let mut mem_written = Vec::new();
     let mut mem_clobbered = false;
+    let mut tstorage_clobbered = false;
     let mut flow: Option<Flow> = None;
     let insns = prog.block_insns(b);
     for ins in insns {
@@ -571,24 +687,39 @@ pub fn exec_block(prog: &Program, b: &Block, state: &AState, counted: bool) -> B
             }
             op::MLOAD => {
                 let off = st.pop();
+                let zero_unwritten = st.root && !st.mem.clobbered;
                 let v = match to_usize(off) {
-                    Some(o) if o < MAX_AMEM => match st.mem.load_word(o) {
-                        Some(v) => v,
-                        None => {
-                            if !st.mem.regions.is_empty() {
-                                AVal::Table
-                            } else if !st.mem.clobbered && st.mem.forgotten(o) {
-                                AVal::Unk
-                            } else if st.root && !st.mem.clobbered {
-                                AVal::Const(U256::ZERO)
-                            } else if o % 32 == 0 {
-                                AVal::Mem(o as u32)
-                            } else {
-                                AVal::Unk
+                    Some(o) if o.checked_add(32).is_some_and(|end| end <= MAX_AMEM) => {
+                        match st.mem.load_word(o, zero_unwritten) {
+                            Loaded::Val(v) => v,
+                            Loaded::Unknown => {
+                                if st.mem.region_overlaps(o, 32) {
+                                    AVal::Table
+                                } else {
+                                    AVal::Unk
+                                }
+                            }
+                            Loaded::Untouched => {
+                                if st.mem.region_overlaps(o, 32) {
+                                    AVal::Table
+                                } else if zero_unwritten {
+                                    AVal::Const(U256::ZERO)
+                                } else if !st.root && o % 32 == 0 {
+                                    AVal::Mem(o as u32)
+                                } else {
+                                    AVal::Unk
+                                }
                             }
                         }
-                    },
-                    _ => {
+                    }
+                    Some(o) => {
+                        if st.mem.region_overlaps(o, 32) {
+                            AVal::Table
+                        } else {
+                            AVal::Unk
+                        }
+                    }
+                    None => {
                         if st.mem.regions.is_empty() {
                             AVal::Unk
                         } else {
@@ -602,19 +733,51 @@ pub fn exec_block(prog: &Program, b: &Block, state: &AState, counted: bool) -> B
                 let off = st.pop();
                 let val = st.pop();
                 match to_usize(off) {
-                    Some(o) if o < MAX_AMEM => {
+                    Some(o) => {
                         if ins.opcode == op::MSTORE {
-                            st.mem.store_word(o, val);
-                            mem_written.push(o as u32);
-                        } else {
+                            if o.checked_add(32).is_some_and(|end| end <= MAX_AMEM) {
+                                st.mem.store_word(o, val);
+                                record_written(&mut mem_written, &mut mem_clobbered, o, 32);
+                            } else if o < MAX_AMEM {
+                                st.mem.clear(o, 32);
+                                record_written(&mut mem_written, &mut mem_clobbered, o, 32);
+                            }
+                        } else if o < MAX_AMEM {
                             st.mem
                                 .store_byte(o, val.konst().map(|c| c.to_be_bytes()[31]));
-                            mem_written.push((o - o % 32) as u32);
+                            record_written(&mut mem_written, &mut mem_clobbered, o, 1);
                         }
                     }
-                    _ => {
-                        st.mem.overwritten(&prog.jumpdests);
+                    None => {
+                        st.mem.overwritten();
                         mem_clobbered = true;
+                    }
+                }
+            }
+            op::TLOAD => {
+                let key = st.pop();
+                let v = key
+                    .konst()
+                    .and_then(|k| st.tstorage.get(&k).copied())
+                    .unwrap_or(AVal::Unk);
+                st.push(v);
+            }
+            op::TSTORE => {
+                let key = st.pop();
+                let val = st.pop();
+                tstorage_clobbered = true;
+                match key.konst() {
+                    Some(k) => {
+                        let ts = Rc::make_mut(&mut st.tstorage);
+                        if ts.len() >= MAX_TSTORAGE && !ts.contains_key(&k) {
+                            ts.clear();
+                        }
+                        ts.insert(k, val);
+                    }
+                    None => {
+                        if !st.tstorage.is_empty() {
+                            Rc::make_mut(&mut st.tstorage).clear();
+                        }
                     }
                 }
             }
@@ -624,9 +787,9 @@ pub fn exec_block(prog: &Program, b: &Block, state: &AState, counted: bool) -> B
                 let len = st.pop();
                 match (to_usize(dest), to_usize(src), to_usize(len)) {
                     (Some(d), Some(s), Some(l)) if d < MAX_AMEM && l <= MAX_AMEM => {
-                        let data: Vec<Option<u8>> = (0..l)
+                        let data: Vec<AByte> = (0..l)
                             .map(|i| {
-                                Some(
+                                AByte::Byte(
                                     s.checked_add(i)
                                         .and_then(|p| prog.code.get(p).copied())
                                         .unwrap_or(0),
@@ -636,16 +799,16 @@ pub fn exec_block(prog: &Program, b: &Block, state: &AState, counted: bool) -> B
                         st.mem.clear(d, l);
                         st.mem.write_bytes(d, &data);
                         if s < prog.code.len() && l >= 2 {
-                            Rc::make_mut(&mut st.mem.regions).push((d, s, l));
+                            st.mem.add_region(d, s, l);
                         }
-                        mem_written.push((d - d % 32) as u32);
+                        record_written(&mut mem_written, &mut mem_clobbered, d, l);
                     }
                     (Some(d), _, Some(l)) => {
                         st.mem.clear(d, l);
-                        mem_written.push((d - d % 32) as u32);
+                        record_written(&mut mem_written, &mut mem_clobbered, d, l);
                     }
                     _ => {
-                        st.mem.overwritten(&prog.jumpdests);
+                        st.mem.overwritten();
                         mem_clobbered = true;
                     }
                 }
@@ -660,10 +823,10 @@ pub fn exec_block(prog: &Program, b: &Block, state: &AState, counted: bool) -> B
                 match (to_usize(dest), to_usize(len)) {
                     (Some(d), Some(l)) => {
                         st.mem.clear(d, l);
-                        mem_written.push((d - d % 32) as u32);
+                        record_written(&mut mem_written, &mut mem_clobbered, d, l);
                     }
                     _ => {
-                        st.mem.overwritten(&prog.jumpdests);
+                        st.mem.overwritten();
                         mem_clobbered = true;
                     }
                 }
@@ -683,14 +846,18 @@ pub fn exec_block(prog: &Program, b: &Block, state: &AState, counted: bool) -> B
                 match (to_usize(out_off), to_usize(out_len)) {
                     (Some(d), Some(l)) => {
                         st.mem.clear(d, l);
-                        if l > 0 {
-                            mem_written.push((d - d % 32) as u32);
-                        }
+                        record_written(&mut mem_written, &mut mem_clobbered, d, l);
                     }
                     _ => {
-                        st.mem.overwritten(&prog.jumpdests);
+                        st.mem.overwritten();
                         mem_clobbered = true;
                     }
+                }
+                if o != op::STATICCALL {
+                    if !st.tstorage.is_empty() {
+                        Rc::make_mut(&mut st.tstorage).clear();
+                    }
+                    tstorage_clobbered = true;
                 }
                 st.push(AVal::Unk);
             }
@@ -702,6 +869,12 @@ pub fn exec_block(prog: &Program, b: &Block, state: &AState, counted: bool) -> B
                 let mut args = Vec::with_capacity(pops);
                 for _ in 0..pops {
                     args.push(st.pop());
+                }
+                if matches!(o, op::CREATE | op::CREATE2) {
+                    if !st.tstorage.is_empty() {
+                        Rc::make_mut(&mut st.tstorage).clear();
+                    }
+                    tstorage_clobbered = true;
                 }
                 if pushes == 1 {
                     let v = match (pops, o) {
@@ -802,6 +975,7 @@ pub fn exec_block(prog: &Program, b: &Block, state: &AState, counted: bool) -> B
         flow,
         mem_written,
         mem_clobbered,
+        tstorage_clobbered,
     }
 }
 
@@ -809,8 +983,8 @@ fn table_targets(prog: &Program, mem: &AMem) -> Vec<usize> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for &(_, src, len) in mem.regions.iter() {
-        let end = (src + len).min(prog.code.len());
-        if end < src + 2 {
+        let end = src.saturating_add(len).min(prog.code.len());
+        if end.saturating_sub(src) < 2 {
             continue;
         }
         for i in src..end - 1 {
@@ -841,6 +1015,7 @@ pub struct Summary {
     pub mem_written: Vec<u32>,
     pub mem_clobbered: bool,
     pub blocks: Vec<usize>,
+    tstorage_clobbered: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -892,16 +1067,22 @@ const MAX_PROVISIONAL_RECOMPUTES: u32 = 6;
 fn resolve(v: AVal, st: &mut AState) -> AVal {
     match v {
         AVal::Slot(i) => st.at(i as usize),
-        AVal::Mem(o) => match st.mem.load_word(o as usize) {
-            Some(x) => x,
-            None => {
-                if st.root && !st.mem.clobbered {
-                    AVal::Const(U256::ZERO)
-                } else {
-                    AVal::Mem(o)
+        AVal::Mem(o) => {
+            let zero_unwritten = st.root && !st.mem.clobbered;
+            match st.mem.load_word(o as usize, zero_unwritten) {
+                Loaded::Val(x) => x,
+                Loaded::Unknown => AVal::Unk,
+                Loaded::Untouched => {
+                    if zero_unwritten {
+                        AVal::Const(U256::ZERO)
+                    } else if !st.root {
+                        AVal::Mem(o)
+                    } else {
+                        AVal::Unk
+                    }
                 }
             }
-        },
+        }
         other => other,
     }
 }
@@ -1027,7 +1208,8 @@ impl<'a> Analysis<'a> {
                     || old.unresolved != summary.unresolved
                     || old.mem_clobbered != summary.mem_clobbered
                     || old.mem_written != summary.mem_written
-                    || old.blocks != summary.blocks;
+                    || old.blocks != summary.blocks
+                    || old.tstorage_clobbered != summary.tstorage_clobbered;
                 s[b] = summary;
                 changed
             };
@@ -1114,6 +1296,7 @@ impl<'a> Analysis<'a> {
             let exit = exec_block(prog, &prog.blocks[blk], &st, counted);
             mem_written.extend(exit.mem_written.iter().copied());
             summary.mem_clobbered |= exit.mem_clobbered;
+            summary.tstorage_clobbered |= exit.tstorage_clobbered;
             let st = exit.state;
             let follow_consts = |targets: &[usize],
                                  st: &AState,
@@ -1187,11 +1370,21 @@ impl<'a> Analysis<'a> {
                     summary.may_halt |= sub.may_halt;
                     summary.unresolved |= sub.unresolved;
                     summary.mem_clobbered |= sub.mem_clobbered;
+                    summary.tstorage_clobbered |= sub.tstorage_clobbered;
                     mem_written.extend(sub.mem_written.iter().copied());
                     for ex in &sub.exits {
                         let mut s2 = st.clone();
                         let via = resolve(ex.via, &mut s2);
                         apply_exit(ex, &mut s2);
+                        for &o in &sub.mem_written {
+                            s2.mem.clear(o as usize, 32);
+                        }
+                        if sub.mem_clobbered {
+                            s2.mem.overwritten();
+                        }
+                        if sub.tstorage_clobbered && !s2.tstorage.is_empty() {
+                            Rc::make_mut(&mut s2.tstorage).clear();
+                        }
                         if let Some(pc) = to_usize(via) {
                             if let Some(cb) = prog.target_block(pc) {
                                 self.call_targets.borrow_mut().insert(t);
@@ -1416,10 +1609,24 @@ impl<'a> Analysis<'a> {
                     changed = true;
                 }
             }
+            if !entry.tstorage.is_empty() {
+                let drop_any = entry
+                    .tstorage
+                    .iter()
+                    .any(|(k, v)| st.tstorage.get(k) != Some(v));
+                if drop_any {
+                    Rc::make_mut(&mut entry.tstorage).retain(|k, v| st.tstorage.get(k) == Some(v));
+                    changed = true;
+                }
+            }
             let mut variants = variants.borrow_mut();
             if changed || variants.contains_key(&id) {
                 let kept = variants.entry(id).or_insert_with(|| vec![first]);
-                if kept.len() <= MAX_VARIANTS && !kept.iter().any(|v| v.stack == st.stack) {
+                if kept.len() <= MAX_VARIANTS
+                    && !kept
+                        .iter()
+                        .any(|v| v.stack == st.stack && v.tstorage == st.tstorage)
+                {
                     kept.push(st.clone());
                     changed = true;
                 }
@@ -1598,11 +1805,13 @@ impl<'a> Analysis<'a> {
                                     let mut s2 = st.clone();
                                     apply_exit(ex, &mut s2);
                                     for &o in &sub.mem_written {
-                                        Rc::make_mut(&mut s2.mem.words).remove(&o);
-                                        s2.mem.forget(o as usize, 32);
+                                        s2.mem.clear(o as usize, 32);
                                     }
                                     if sub.mem_clobbered {
-                                        s2.mem.overwritten(&prog.jumpdests);
+                                        s2.mem.overwritten();
+                                    }
+                                    if sub.tstorage_clobbered && !s2.tstorage.is_empty() {
+                                        Rc::make_mut(&mut s2.tstorage).clear();
                                     }
                                     let id = intern(*cb, &s2, nodes, index, work);
                                     if !succs.contains(&(id, Edge::Return)) {
@@ -1907,5 +2116,74 @@ mod tests {
         assert_eq!(starts, vec![0, 5, 6, 10]);
         assert!(prog.blocks[2].is_jumpdest && !prog.blocks[1].is_jumpdest);
         assert_eq!(prog.block_at_pc.get(&6), Some(&2));
+    }
+
+    #[test]
+    fn tload_tstore_tracking_and_clobbering() {
+        let prog = Program::new(crate::hex::decode("60005c00").expect("hex"));
+        let ex = exec_block(&prog, &prog.blocks[0], &AState::root(), false);
+        assert_eq!(ex.state.stack, vec![AVal::Unk]);
+
+        let prog = Program::new(crate::hex::decode("600960005d60005c565b00").expect("hex"));
+        let ex = exec_block(&prog, &prog.blocks[0], &AState::root(), false);
+        assert!(matches!(ex.flow, Flow::Jump(ref t) if t == &vec![1]));
+
+        let prog = Program::new(crate::hex::decode("604260005d60016000355d60005c00").expect("hex"));
+        let ex = exec_block(&prog, &prog.blocks[0], &AState::root(), false);
+        assert_eq!(ex.state.stack, vec![AVal::Unk]);
+
+        // STATICCALL cannot modify transient storage, while CALL may re-enter.
+        let static_prog = Program::new(
+            crate::hex::decode("604260005d600060006000600060015afa5060005c00").expect("hex"),
+        );
+        let static_ex = exec_block(&static_prog, &static_prog.blocks[0], &AState::root(), false);
+        assert_eq!(
+            static_ex.state.stack,
+            vec![AVal::Const(U256::from_u64(0x42))]
+        );
+
+        let call_prog = Program::new(
+            crate::hex::decode("604260005d6000600060006000600060015af15060005c00").expect("hex"),
+        );
+        let call_ex = exec_block(&call_prog, &call_prog.blocks[0], &AState::root(), false);
+        assert_eq!(call_ex.state.stack, vec![AVal::Unk]);
+    }
+
+    #[test]
+    fn overwritten_drops_const_jumpdest_above_reserved_and_raw_bytes() {
+        let prog =
+            Program::new(crate::hex::decode("600f608052600060003552608051565b00").expect("hex"));
+        assert!(prog.jumpdests.contains(&0x0f));
+        let ex = exec_block(&prog, &prog.blocks[0], &AState::root(), false);
+        assert!(matches!(ex.flow, Flow::Return(AVal::Unk)));
+    }
+
+    #[test]
+    fn unknown_byte_or_unaligned_word_does_not_read_as_zero() {
+        let prog = Program::new(crate::hex::decode("60003560805360805100").expect("hex"));
+        let ex = exec_block(&prog, &prog.blocks[0], &AState::root(), false);
+        assert_eq!(ex.state.stack, vec![AVal::Unk]);
+
+        let prog2 = Program::new(crate::hex::decode("60003560805260815100").expect("hex"));
+        let ex2 = exec_block(&prog2, &prog2.blocks[0], &AState::root(), false);
+        assert_eq!(ex2.state.stack, vec![AVal::Unk]);
+
+        let prog3 = Program::new(crate::hex::decode("61112260805260815100").expect("hex"));
+        let ex3 = exec_block(&prog3, &prog3.blocks[0], &AState::root(), false);
+        assert_eq!(
+            ex3.state.stack,
+            vec![AVal::Const(U256::from_u64(0x1122) << 8)]
+        );
+    }
+
+    #[test]
+    fn disjoint_mload_after_codecopy_is_not_table_and_table_targets_no_overflow() {
+        let prog = Program::new(crate::hex::decode("600460006102003960005100").expect("hex"));
+        let ex = exec_block(&prog, &prog.blocks[0], &AState::root(), false);
+        assert_eq!(ex.state.stack, vec![AVal::Const(U256::ZERO)]);
+
+        let mut mem = AMem::new();
+        mem.add_region(0, usize::MAX - 1, 16);
+        assert!(table_targets(&prog, &mem).is_empty());
     }
 }

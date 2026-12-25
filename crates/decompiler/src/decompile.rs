@@ -695,6 +695,7 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
     prune_embedded(&mut rec);
     let mut table_entries: Vec<(u32, usize)> = Vec::new();
     let mut refuse_value: HashSet<u32> = HashSet::new();
+    let mut dropped_jump_targets = false;
     if !rec.unresolved_jumps.is_empty() {
         let oracle = Lifter {
             prog: &prog,
@@ -729,13 +730,15 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
                 Term::CondJump { target, .. } => *target,
                 _ => continue,
             };
+            if expr::has_truncated(target) {
+                dropped_jump_targets = true;
+                continue;
+            }
             let pcs = lift::jump_candidates(target, &prog.jumpdests, code_end);
-            let cands: Vec<usize> = pcs
-                .iter()
-                .filter_map(|pc| prog.block_at_pc.get(pc).copied())
-                .collect();
-            if !cands.is_empty() && cands.len() <= 512 {
+            if let Some(cands) = select_jump_candidates(&pcs, &prog.block_at_pc) {
                 computed.insert(b.id, cands);
+            } else if !pcs.is_empty() {
+                dropped_jump_targets = true;
             }
         }
         if !computed.is_empty() {
@@ -744,7 +747,7 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
             prune_embedded(&mut rec);
         }
     }
-    if info.metadata.is_none() {
+    if info.metadata.is_none() && !dropped_jump_targets {
         let reached: BTreeSet<usize> = std::iter::once(&rec.main)
             .chain(rec.functions.values())
             .flat_map(|u| u.nodes.iter().map(|n| n.block))
@@ -1205,13 +1208,16 @@ pub fn decompile_runtime(code: &[u8], info: &BytecodeInfo, opts: &Options) -> Co
         mut strings,
         selectors: selectors_called,
     } = inventories(&functions, layout, &string_slots);
-    let parts = parts_read(&functions, layout);
-    refine_storage_types(&mut storage, &env, &parts);
+    let (parts, signed_parts) = parts_read(&functions, layout);
+    let array_info = array_access_info(&functions);
+    refine_storage_types(&mut storage, &env, &parts, &array_info.shifted);
     struct_members(
         &mut storage,
         &env,
         &hashed_slots(&functions, layout),
         &parts,
+        &signed_parts,
+        &array_info.strides,
     );
     name_storage_from_getters(&functions, &mut storage, layout);
     naming::name_storage(&functions, &mut storage, layout, !opts.no_sigs);
@@ -1666,6 +1672,24 @@ fn table_jumps(
     targets
 }
 
+// Bounded so hostile jump tables cannot blow up CFG recovery. Returning None keeps the
+// jump in `rec.unresolved_jumps` instead of silently truncating targets.
+const MAX_JUMP_CANDIDATES: usize = 512;
+
+fn select_jump_candidates(
+    pcs: &[usize],
+    block_at_pc: &BTreeMap<usize, usize>,
+) -> Option<Vec<usize>> {
+    if pcs.is_empty() || pcs.len() > MAX_JUMP_CANDIDATES {
+        return None;
+    }
+    let cands: Vec<usize> = pcs
+        .iter()
+        .filter_map(|pc| block_at_pc.get(pc).copied())
+        .collect();
+    (cands.len() == pcs.len()).then_some(cands)
+}
+
 fn embedded_regions(prog: &Program, rec: &Recovered) -> Vec<(usize, usize)> {
     let mut out: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut read: HashSet<usize> = HashSet::new();
@@ -1998,7 +2022,11 @@ fn name_storage_from_getters(
                 Node::Const(k) => emit::array_element(k).map(|(s, _)| s).or(Some(k)),
                 _ => emit::element_root(key).or_else(|| {
                     ssa::slot_path(key, layout)
-                        .filter(|p| p.steps.iter().all(|s| matches!(s, ssa::Step::Key(_))))
+                        .filter(|p| {
+                            p.steps
+                                .iter()
+                                .all(|s| matches!(s, ssa::Step::Key(_) | ssa::Step::Index(_)))
+                        })
                         .map(|p| p.root)
                 }),
             },
@@ -2026,12 +2054,12 @@ fn name_storage_from_getters(
                 fld.name = name.clone();
             }
             None => {
-                let bare =
-                    matches!(expr::node(word), Node::SLoad(key, false, _) if expr::is_const(key));
-                if !var.name.starts_with("stor_")
-                    || !var.fields.is_empty()
-                    || (bare && var.ty.ends_with("[]"))
-                {
+                let shallow = match expr::node(word) {
+                    Node::SLoad(key, false, _) => ssa::slot_path(key, layout)
+                        .is_some_and(|p| p.steps.len() < element_depth(&var.ty)),
+                    _ => false,
+                };
+                if !var.name.starts_with("stor_") || !var.fields.is_empty() || shallow {
                     continue;
                 }
                 var.name = name.clone();
@@ -2299,8 +2327,8 @@ fn refine_types(functions: &mut [Function], env: &TypeEnv) {
         let Some(l) = &f.lifted else { continue };
         match f.kind {
             FnKind::External => {
-                refine_params(f.pc, &mut f.params, env);
                 if f.signature.is_none() {
+                    refine_params(f.pc, &mut f.params, env);
                     whole_words(f.pc, &mut f.params, env);
                 }
                 refine_returns(&mut f.returns, l, f.pc, env);
@@ -2705,7 +2733,12 @@ fn bool_vars(pc: usize, l: &Lifted, env: &TypeEnv) -> Vec<u32> {
     vars
 }
 
-fn refine_storage_types(storage: &mut [StorageVar], env: &TypeEnv, parts: &PartsRead) {
+fn refine_storage_types(
+    storage: &mut [StorageVar],
+    env: &TypeEnv,
+    parts: &PartsRead,
+    shifted_arrays: &BTreeSet<U256>,
+) {
     fn refine(
         ty: &str,
         root: U256,
@@ -2776,6 +2809,12 @@ fn refine_storage_types(storage: &mut [StorageVar], env: &TypeEnv, parts: &Parts
         let Some(root) = U256::from_hex_str(&var.slot) else {
             continue;
         };
+        // Shifted-index arrays read whole words at the divided slot. Declaring them narrow
+        // would divide the index a second time in Solidity.
+        if shifted_arrays.contains(&root) && var.ty.ends_with("[]") && !var.fixed_array {
+            var.ty = "uint256[]".to_string();
+            continue;
+        }
         var.ty = refine(&var.ty, root, &mut Vec::new(), env, parts);
     }
 }
@@ -2784,10 +2823,67 @@ fn hashed_slots(functions: &[Function], layout: MappingLayout) -> BTreeSet<Shape
     let mut seen: HashSet<ExprId> = HashSet::new();
     let mut found = BTreeSet::new();
     let mut pending: Vec<ExprId> = Vec::new();
+    // Helpers often hash a struct member slot passed as an argument, which callers would
+    // otherwise miss.
+    let mut helper_hashed_params: HashMap<usize, Vec<usize>> = HashMap::new();
     for f in functions {
         let Some(l) = &f.lifted else { continue };
+        let arity = (f.kind == FnKind::Internal).then(|| ssa::arity(l));
+        let mut fn_seen: HashSet<ExprId> = HashSet::new();
+        let mut fn_stack: Vec<ExprId> = Vec::new();
         for nd in &l.nodes {
-            pending.extend(lift::roots(nd).into_iter().map(|r| r.expr));
+            for r in lift::roots(nd) {
+                pending.push(r.expr);
+                if arity.is_some() {
+                    fn_stack.push(r.expr);
+                }
+            }
+        }
+        for (_, value) in l.edge_assigns.values().flatten() {
+            pending.push(*value);
+            if arity.is_some() {
+                fn_stack.push(*value);
+            }
+        }
+        if let Some(k) = arity {
+            while let Some(e) = fn_stack.pop() {
+                if !fn_seen.insert(e) {
+                    continue;
+                }
+                if let Node::Keccak(words, 0) = expr::node(e) {
+                    if let [head] = words.as_slice() {
+                        if let Node::Arg(depth) = expr::node(*head) {
+                            if let Some(param_idx) = k.checked_sub(1 + depth as usize) {
+                                helper_hashed_params
+                                    .entry(f.pc)
+                                    .or_default()
+                                    .push(param_idx);
+                            }
+                        }
+                    }
+                }
+                fn_stack.extend(expr::children(e));
+            }
+        }
+    }
+    if !helper_hashed_params.is_empty() {
+        for f in functions {
+            let Some(l) = &f.lifted else { continue };
+            for nd in &l.nodes {
+                for st in &nd.stmts {
+                    if let Stmt::Internal { callee, args, .. } = st {
+                        if let Some(idxs) = helper_hashed_params.get(callee) {
+                            for &idx in idxs {
+                                if let Some(arg) = args.get(idx) {
+                                    if let Some(path) = ssa::slot_path(*arg, layout) {
+                                        found.insert(path.shape(SlotSpace::Persistent));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     while let Some(e) = pending.pop() {
@@ -2804,6 +2900,268 @@ fn hashed_slots(functions: &[Function], layout: MappingLayout) -> BTreeSet<Shape
         pending.extend(expr::children(e));
     }
     found
+}
+
+#[derive(Default)]
+struct ArrayAccessInfo {
+    strides: BTreeMap<U256, u64>,
+    shifted: BTreeSet<U256>,
+}
+
+enum ArrayIndex {
+    Const(u64),
+    Scaled(u64, u64),
+    Shifted,
+    Plain,
+}
+
+fn scaled_term(e: ExprId) -> Option<(u64, u64)> {
+    match expr::node(e) {
+        Node::Op(op::MUL, v) => [(v[0], v[1]), (v[1], v[0])].into_iter().find_map(|(_, c)| {
+            let k = expr::as_const(c)?.as_usize()? as u64;
+            (2..=64).contains(&k).then_some((k, 0))
+        }),
+        Node::Op(op::SHL, v) => {
+            let s = expr::as_const(v[0])?.as_usize()? as u32;
+            (1..=6).contains(&s).then_some((1u64 << s, 0))
+        }
+        Node::Op(op::OR, v) => [(v[0], v[1]), (v[1], v[0])].into_iter().find_map(|(a, b)| {
+            let Node::Op(op::SHL, w) = expr::node(a) else {
+                return None;
+            };
+            let s = expr::as_const(w[0])?.as_usize()? as u32;
+            if !(1..=6).contains(&s) {
+                return None;
+            }
+            let k = 1u64 << s;
+            let c = expr::as_const(b)?.as_usize()? as u64;
+            (c < k).then_some((k, c))
+        }),
+        _ => None,
+    }
+}
+
+fn classify_array_key(key: ExprId) -> Option<(U256, ArrayIndex)> {
+    if let Some(c) = expr::as_const(key) {
+        return emit::array_element(c).map(|(root, off)| (root, ArrayIndex::Const(off)));
+    }
+    match expr::node(key) {
+        Node::Keccak(words, 0) if words.len() == 1 => {
+            let root = expr::as_const(words[0])?;
+            Some((root, ArrayIndex::Const(0)))
+        }
+        Node::Op(op::ADD, _) => {
+            fn flatten_add(e: ExprId, out: &mut Vec<ExprId>) {
+                match expr::node(e) {
+                    Node::Op(op::ADD, v) => {
+                        flatten_add(v[0], out);
+                        flatten_add(v[1], out);
+                    }
+                    _ => out.push(e),
+                }
+            }
+            struct ArrayBase {
+                index: usize,
+                root: U256,
+                offset: u64,
+            }
+            let mut terms = Vec::new();
+            flatten_add(key, &mut terms);
+            let mut base: Option<ArrayBase> = None;
+            for (index, &t) in terms.iter().enumerate() {
+                let found = match expr::node(t) {
+                    Node::Const(c) => emit::hashed_slot(c)
+                        .filter(|(_, k)| *k >= 0)
+                        .map(|(root, k)| (root, k as u64)),
+                    Node::Keccak(w, 0) if w.len() == 1 => {
+                        expr::as_const(w[0]).map(|root| (root, 0))
+                    }
+                    _ => None,
+                };
+                if let Some((root, offset)) = found {
+                    if base.is_some() {
+                        return None;
+                    }
+                    base = Some(ArrayBase {
+                        index,
+                        root,
+                        offset,
+                    });
+                }
+            }
+            let ArrayBase {
+                index: base_idx,
+                root,
+                mut offset,
+            } = base?;
+            let mut non_const = Vec::new();
+            for (idx, &t) in terms.iter().enumerate() {
+                if idx == base_idx {
+                    continue;
+                }
+                if let Some(c) = expr::as_const(t) {
+                    if c.fits_u64() && c.low_u64() < 1 << 16 {
+                        offset = offset.checked_add(c.low_u64())?;
+                    } else {
+                        return None;
+                    }
+                } else {
+                    non_const.push(t);
+                }
+            }
+            if non_const.is_empty() {
+                return Some((root, ArrayIndex::Const(offset)));
+            }
+            if non_const.len() == 1 {
+                let t = non_const[0];
+                let shifted = match expr::node(t) {
+                    Node::Op(op::SHR, v) => expr::as_const(v[0]).is_some_and(|s| !s.is_zero()),
+                    Node::Op(op::DIV, v) => expr::as_const(v[1]).is_some_and(|d| d > U256::ONE),
+                    _ => false,
+                };
+                if shifted {
+                    return Some((root, ArrayIndex::Shifted));
+                }
+                if let Some((k, extra)) = scaled_term(t) {
+                    return Some((root, ArrayIndex::Scaled(k, offset + extra)));
+                }
+                return Some((root, ArrayIndex::Plain));
+            }
+            let first = scaled_term(non_const[0]);
+            if let Some((k, extra0)) = first {
+                let mut total_extra = extra0;
+                let mut all_same = true;
+                for &t in &non_const[1..] {
+                    match scaled_term(t) {
+                        Some((k2, ex)) if k2 == k => total_extra += ex,
+                        _ => {
+                            all_same = false;
+                            break;
+                        }
+                    }
+                }
+                if all_same {
+                    return Some((root, ArrayIndex::Scaled(k, offset + total_extra)));
+                }
+            }
+            Some((root, ArrayIndex::Plain))
+        }
+        _ => None,
+    }
+}
+
+fn array_access_info(functions: &[Function]) -> ArrayAccessInfo {
+    #[derive(Default)]
+    struct Acc {
+        strides: BTreeSet<u64>,
+        scaled_offsets: BTreeSet<u64>,
+        const_offsets: BTreeSet<u64>,
+        shifted: bool,
+    }
+    let mut by_root: BTreeMap<U256, Acc> = BTreeMap::new();
+    let mut note = |key: ExprId| {
+        if let Some((root, kind)) = classify_array_key(key) {
+            let acc = by_root.entry(root).or_default();
+            match kind {
+                ArrayIndex::Const(off) => {
+                    acc.const_offsets.insert(off);
+                }
+                ArrayIndex::Scaled(k, off) => {
+                    acc.strides.insert(k);
+                    acc.scaled_offsets.insert(off);
+                }
+                ArrayIndex::Shifted => {
+                    acc.shifted = true;
+                    acc.strides.insert(1);
+                }
+                ArrayIndex::Plain => {
+                    acc.strides.insert(1);
+                }
+            }
+        }
+    };
+    for f in functions {
+        let Some(l) = &f.lifted else { continue };
+        let mut seen = HashSet::new();
+        let mut stack = Vec::new();
+        for nd in &l.nodes {
+            for st in &nd.stmts {
+                if let Stmt::SStore {
+                    key,
+                    transient: false,
+                    ..
+                } = st
+                {
+                    note(*key);
+                }
+            }
+            stack.extend(lift::roots(nd).into_iter().map(|r| r.expr));
+        }
+        stack.extend(l.edge_assigns.values().flatten().map(|(_, v)| *v));
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) || seen.len() > 50_000 {
+                continue;
+            }
+            if let Node::SLoad(key, false, _) = expr::node(x) {
+                note(key);
+            }
+            stack.extend(read_parts(x));
+        }
+    }
+    let mut info = ArrayAccessInfo::default();
+    for (root, acc) in by_root {
+        if acc.shifted {
+            info.shifted.insert(root);
+        }
+        if acc.strides.len() == 1 {
+            let k = *acc.strides.iter().next().unwrap();
+            let valid_offsets = acc.scaled_offsets.iter().all(|&o| o < k);
+            let multi_field = acc.scaled_offsets.iter().any(|&o| o > 0)
+                || acc.const_offsets.iter().any(|&o| o % k > 0);
+            if k >= 2 && valid_offsets && multi_field {
+                info.strides.insert(root, k);
+            }
+        }
+    }
+    info
+}
+
+fn elementary_bytes(ty: &str) -> Option<u32> {
+    match ty {
+        "bool" => Some(1),
+        "address" => Some(20),
+        _ => {
+            if let Some(bits) = ty
+                .strip_prefix("uint")
+                .or_else(|| ty.strip_prefix("int"))
+                .and_then(|n| n.parse::<u32>().ok())
+            {
+                ((8..=256).contains(&bits) && bits.is_multiple_of(8)).then_some(bits / 8)
+            } else if let Some(n) = ty.strip_prefix("bytes").and_then(|n| n.parse::<u32>().ok()) {
+                (1..=32).contains(&n).then_some(n)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn valid_packed_fields(fields: &[StorageField]) -> bool {
+    if fields.is_empty() {
+        return false;
+    }
+    let mut sorted: Vec<(u32, u32)> = Vec::with_capacity(fields.len());
+    for f in fields {
+        let Some(size) = elementary_bytes(&f.ty) else {
+            return false;
+        };
+        if !f.bits.is_multiple_of(8) || f.bits != 8 * size || f.offset + size > 32 {
+            return false;
+        }
+        sorted.push((f.offset, size));
+    }
+    sorted.sort_by_key(|(off, _)| *off);
+    sorted.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0)
 }
 
 fn element_container(ty: &str, depth: usize) -> String {
@@ -2860,6 +3218,8 @@ fn struct_members(
     env: &TypeEnv,
     hashed: &BTreeSet<Shape>,
     parts: &PartsRead,
+    signed_parts: &SignedParts,
+    array_strides: &BTreeMap<U256, u64>,
 ) {
     #[derive(Default)]
     struct Member {
@@ -2892,6 +3252,24 @@ fn struct_members(
         let Some(root) = U256::from_hex_str(&var.slot) else {
             continue;
         };
+        if var.fields.is_empty()
+            && var.ty.ends_with("[]")
+            && !var.fixed_array
+            && element_depth(&var.ty) == 1
+        {
+            if let Some(&stride) = array_strides.get(&root) {
+                var.ty = "uint256[]".to_string();
+                var.members = (0..stride)
+                    .map(|offset| StructMember {
+                        offset,
+                        name: format!("field{offset}"),
+                        ty: "uint256".to_string(),
+                        fields: Vec::new(),
+                    })
+                    .collect();
+                continue;
+            }
+        }
         let Some(found) = shapes.get(&root) else {
             continue;
         };
@@ -2945,37 +3323,48 @@ fn struct_members(
                         });
                 let fields_seen: Vec<(u32, u32)> = narrowest.into_iter().collect();
                 let packed = fields_seen.len() > 1 || fields_seen.iter().any(|(at, _)| *at > 0);
-                let field_type = |bit_offset: u32, bits: u32| {
-                    let shape = Shape {
-                        root,
-                        steps: steps.clone(),
-                        space: SlotSpace::Persistent,
-                    };
-                    env.info(&types::Loc::Field {
-                        shape,
-                        bit_offset,
-                        bits,
-                    })
-                    .and_then(|i| i.ty.solidity())
-                    .unwrap_or_else(|| match bits {
-                        160 => "address".to_string(),
-                        b if b.is_multiple_of(8) => format!("uint{b}"),
-                        b => format!("uint{}", b.div_ceil(8) * 8),
-                    })
-                };
                 let head = Shape {
                     root,
                     steps: steps.clone(),
                     space: SlotSpace::Persistent,
                 };
+                let field_type = |bit_offset: u32, bits: u32| {
+                    let is_signed = signed_parts.contains(&SignedPart {
+                        shape: head.clone(),
+                        bit_offset,
+                        bits,
+                    });
+                    env.info(&types::Loc::Field {
+                        shape: head.clone(),
+                        bit_offset,
+                        bits,
+                    })
+                    .and_then(|i| i.ty.solidity())
+                    .map(|ty| {
+                        if is_signed && ty.starts_with("uint") && bits.is_multiple_of(8) {
+                            format!("int{bits}")
+                        } else {
+                            ty
+                        }
+                    })
+                    .unwrap_or_else(|| match bits {
+                        b if is_signed && b.is_multiple_of(8) => format!("int{b}"),
+                        160 => "address".to_string(),
+                        b if b.is_multiple_of(8) => format!("uint{b}"),
+                        b => format!("uint{}", b.div_ceil(8) * 8),
+                    })
+                };
+                let whole_scalar = || {
+                    env.slot_type(root, &steps)
+                        .unwrap_or_else(|| "uint256".to_string())
+                };
                 let scalar = match (packed, fields_seen.first()) {
                     (true, _) => "packed".to_string(),
                     (false, Some((bit_offset, bits))) => field_type(*bit_offset, *bits),
-                    (false, None) => env
-                        .slot_type(root, &steps)
-                        .unwrap_or_else(|| "uint256".to_string()),
+                    (false, None) => whole_scalar(),
                 };
-                let flagged = packed || scalar == "bool";
+                let has_lsb_flag = fields_seen.iter().any(|&(off, bits)| off == 0 && bits == 1);
+                let flagged = packed || scalar == "bool" || has_lsb_flag;
                 if hashed.contains(&head) && flagged {
                     return StructMember {
                         offset: *offset,
@@ -2996,8 +3385,11 @@ fn struct_members(
                         fields: Vec::new(),
                     };
                 }
-                let fields: Vec<StorageField> = if packed {
-                    fields_seen
+                let byte_aligned = fields_seen.iter().all(|(bit_offset, bits)| {
+                    bit_offset.is_multiple_of(8) && bits.is_multiple_of(8)
+                });
+                let fields: Vec<StorageField> = if packed && byte_aligned {
+                    let built: Vec<StorageField> = fields_seen
                         .iter()
                         .map(|(bit_offset, bits)| StorageField {
                             offset: bit_offset / 8,
@@ -3005,14 +3397,26 @@ fn struct_members(
                             name: format!("{name}_{}", bit_offset / 8),
                             ty: field_type(*bit_offset, *bits),
                         })
-                        .collect()
+                        .collect();
+                    if valid_packed_fields(&built) {
+                        built
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     Vec::new()
+                };
+                let ty = if !fields.is_empty() {
+                    scalar
+                } else if packed || !byte_aligned {
+                    whole_scalar()
+                } else {
+                    scalar
                 };
                 StructMember {
                     offset: *offset,
                     name,
-                    ty: scalar,
+                    ty,
                     fields,
                 }
             })
@@ -3076,8 +3480,9 @@ fn failure_said(words: &[ExprId], len: ExprId) -> Option<Said> {
 }
 
 /* The type a slot is declared with, of those its uses suggest: a mapping before a list
-before an address or a flag before a number. `element` is what a list or a mapping there
-was seen to hold. */
+before an address or a flag before a number. Deeper container nesting (e.g.
+`mapping(K => T[])` over `mapping(K => uint256)`) wins within its category.
+`element` is what a depth-1 list or mapping there was seen to hold. */
 fn slot_type(suggested: BTreeSet<String>, element: Option<&String>) -> String {
     let listed = |t: String| match t == "fixed[]" {
         true => "uint256[]".to_string(),
@@ -3086,7 +3491,7 @@ fn slot_type(suggested: BTreeSet<String>, element: Option<&String>) -> String {
     let suggested: BTreeSet<String> = suggested.into_iter().map(listed).collect();
     let mut v: Vec<String> = suggested.into_iter().collect();
     v.sort_by_key(|t| {
-        if t.starts_with("mapping") {
+        let cat = if t.starts_with("mapping") {
             0
         } else if t.contains('[') {
             1
@@ -3094,23 +3499,25 @@ fn slot_type(suggested: BTreeSet<String>, element: Option<&String>) -> String {
             2
         } else {
             3
-        }
+        };
+        (cat, std::cmp::Reverse(element_depth(t)))
     });
     let picked = v
         .into_iter()
         .next()
         .unwrap_or_else(|| "uint256".to_string());
-    match element {
-        Some(t) if picked.ends_with("[]") => format!("{}[]", t),
-        Some(t) if picked.starts_with("mapping(") => {
-            let head = picked.rsplit_once("=> ").map(|(h, _)| h.to_string());
-            match head {
-                Some(h) => format!("{}=> {})", h, t),
-                None => picked,
+    if element_depth(&picked) == 1 {
+        match element {
+            Some(t) if picked.ends_with("[]") => return format!("{}[]", t),
+            Some(t) if picked.starts_with("mapping(") => {
+                if let Some((head, _)) = picked.rsplit_once("=> ") {
+                    return format!("{head}=> {t})");
+                }
             }
+            _ => {}
         }
-        _ => picked,
     }
+    picked
 }
 
 /* The values a slot packs, from the parts of it the code reads and writes. None where
@@ -3154,6 +3561,11 @@ fn packed_parts(
         if spans((off, bits)) || shift_only((off, bits)) || cut_down {
             continue;
         }
+        // Solidity packs storage on whole bytes. Sub-byte masks like the LSB flag on a
+        // string or bytes slot cannot be declared as packed fields.
+        if !bits.is_multiple_of(8) {
+            return Vec::new();
+        }
         let field = &acc[&(off, bits)];
         let signed = field.signed;
         let flag = |w: &Option<U256>| matches!(w, Some(c) if c.is_zero() || *c == U256::ONE);
@@ -3166,12 +3578,10 @@ fn packed_parts(
             format!("int{}", bits)
         } else if bits == 160 {
             "address".to_string()
-        } else if bits == 1 || boolish {
+        } else if boolish {
             "bool".to_string()
-        } else if bits % 8 == 0 {
-            format!("uint{}", bits)
         } else {
-            format!("uint{}", bits.div_ceil(8) * 8)
+            format!("uint{}", bits)
         };
         fs.push(StorageField {
             offset: off,
@@ -3179,6 +3589,9 @@ fn packed_parts(
             name: format!("{}_{}", name, off),
             ty,
         });
+    }
+    if !valid_packed_fields(&fs) {
+        return Vec::new();
     }
     fs
 }
@@ -3188,7 +3601,6 @@ fn inventories(
     layout: MappingLayout,
     string_slots: &HashSet<U256>,
 ) -> Inventories {
-    let vyper = layout == MappingLayout::Vyper;
     let mut slots: BTreeMap<U256, (usize, usize, BTreeSet<String>)> = BTreeMap::new();
     let mut events: BTreeSet<String> = BTreeSet::new();
     let mut errors: BTreeSet<String> = BTreeSet::new();
@@ -3211,7 +3623,7 @@ fn inventories(
                         transient: false,
                         ..
                     } => {
-                        note_slot(*key, &mut slots, false, Some(*val), vyper, &bases);
+                        note_slot(*key, &mut slots, false, Some(*val), layout, &bases);
                         match emit::packed_write(*key, *val) {
                             Some((k, off, bits, value)) => {
                                 let field = fields.entry(k).or_default().entry((off, bits));
@@ -3260,7 +3672,7 @@ fn inventories(
                 .flatten()
                 .collect();
             for root in lift::roots(nd) {
-                collect_sloads(root, &mut slots, vyper, &bases);
+                collect_sloads(root, &mut slots, layout, &bases);
                 if !init_words.contains(&root.expr) {
                     collect_strings(root.expr, &mut strings);
                 }
@@ -3274,7 +3686,7 @@ fn inventories(
                 expr: *value,
                 payload: false,
             };
-            collect_sloads(root, &mut slots, vyper, &bases);
+            collect_sloads(root, &mut slots, layout, &bases);
         }
     }
     let event_marks = declared_events(&logged, &mut events);
@@ -3402,10 +3814,10 @@ fn note_slot(
     slots: &mut BTreeMap<U256, (usize, usize, BTreeSet<String>)>,
     read: bool,
     val: Option<ExprId>,
-    vyper: bool,
+    layout: MappingLayout,
     bases: &BTreeSet<U256>,
 ) {
-    let (root, ty) = slot_root(key, vyper, bases);
+    let (root, ty) = slot_root(key, layout, bases);
     let Some(root) = root else { return };
     let e = slots.entry(root).or_insert((0, 0, BTreeSet::new()));
     if read {
@@ -3517,8 +3929,26 @@ fn nested_value(ty: &str, key: &str) -> String {
     }
 }
 
+fn nested_array(ty: &str) -> String {
+    if let Some((k, v)) = ty
+        .strip_prefix("mapping(")
+        .and_then(|r| r.strip_suffix(')'))
+        .and_then(|inner| inner.split_once(" => "))
+    {
+        return format!("mapping({k} => {})", nested_array(v));
+    }
+    match ty.strip_suffix("[]") {
+        Some(elem) => format!("{}[]", nested_array(elem)),
+        None => format!("{ty}[]"),
+    }
+}
+
 // A key that happens to be zero or one where it is used says nothing about the key type.
-fn slot_root(key: ExprId, vyper: bool, bases: &BTreeSet<U256>) -> (Option<U256>, Option<String>) {
+fn slot_root(
+    key: ExprId,
+    layout: MappingLayout,
+    bases: &BTreeSet<U256>,
+) -> (Option<U256>, Option<String>) {
     if let Some(c) = expr::as_const(key) {
         if let Some((s, _)) = emit::array_element(c) {
             return (Some(s), Some("uint256[]".into()));
@@ -3527,12 +3957,11 @@ fn slot_root(key: ExprId, vyper: bool, bases: &BTreeSet<U256>) -> (Option<U256>,
     }
     match expr::node(key) {
         Node::Keccak(words, 0) if words.len() == 2 => {
-            let (k, s) = if vyper {
-                (words[1], words[0])
-            } else {
-                (words[0], words[1])
+            let (k, s) = match layout {
+                MappingLayout::Vyper => (words[1], words[0]),
+                MappingLayout::Solidity => (words[0], words[1]),
             };
-            let (root, inner) = slot_root(s, vyper, bases);
+            let (root, inner) = slot_root(s, layout, bases);
             // A key is hashed as a whole word. One worked out by a shift is a number with
             // few bits left, which says nothing of the type the mapping is keyed by.
             let shifted = matches!(expr::node(k), Node::Op(op::SHR | op::DIV | op::BYTE, _));
@@ -3549,8 +3978,12 @@ fn slot_root(key: ExprId, vyper: bool, bases: &BTreeSet<U256>) -> (Option<U256>,
             (root, Some(ty))
         }
         Node::Keccak(words, 0) if words.len() == 1 => {
-            let (root, _) = slot_root(words[0], vyper, bases);
-            (root, Some("uint256[]".into()))
+            let (root, inner) = slot_root(words[0], layout, bases);
+            let ty = match inner {
+                Some(t) => nested_array(&t),
+                None => "uint256[]".into(),
+            };
+            (root, Some(ty))
         }
         Node::Op(op::ADD, v) => {
             for (a, _) in [(v[0], v[1]), (v[1], v[0])] {
@@ -3569,10 +4002,18 @@ fn slot_root(key: ExprId, vyper: bool, bases: &BTreeSet<U256>) -> (Option<U256>,
                     }
                 }
             }
-            let (root, inner) = slot_root(v[0], vyper, bases);
+            let (root, inner) = match (
+                slot_root(v[0], layout, bases),
+                slot_root(v[1], layout, bases),
+            ) {
+                ((Some(r), Some(t)), _) => (Some(r), Some(t)),
+                (_, (Some(r), Some(t))) => (Some(r), Some(t)),
+                _ => (None, None),
+            };
             match inner {
-                Some(t) if t.starts_with("mapping") => (root, Some(t)),
-                _ => (root, Some("uint256[]".into())),
+                Some(t) if t.starts_with("mapping") || t.ends_with("[]") => (root, Some(t)),
+                Some(_) => (root, Some("uint256[]".into())),
+                None => (None, None),
             }
         }
         _ => (None, None),
@@ -3617,11 +4058,21 @@ that is only handed on is a field as well, and without it the slot would be decl
 its other part alone. */
 type PartsRead = BTreeMap<Shape, BTreeSet<(u32, u32)>>;
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SignedPart {
+    shape: Shape,
+    bit_offset: u32,
+    bits: u32,
+}
+
+type SignedParts = BTreeSet<SignedPart>;
+
 // The whole word of a slot, as one of the parts a function reads of it.
 const WHOLE: (u32, u32) = (0, 256);
 
-fn parts_read(functions: &[Function], layout: MappingLayout) -> PartsRead {
+fn parts_read(functions: &[Function], layout: MappingLayout) -> (PartsRead, SignedParts) {
     let mut found = PartsRead::new();
+    let mut signed = SignedParts::new();
     let nodes = functions
         .iter()
         .filter_map(|f| f.lifted.as_ref())
@@ -3664,7 +4115,15 @@ fn parts_read(functions: &[Function], layout: MappingLayout) -> PartsRead {
             };
             let path = ssa::slot_path(field.key, layout).filter(|p| !p.steps.is_empty());
             if let Some(path) = path {
-                let parts = found.entry(path.shape(SlotSpace::Persistent)).or_default();
+                let shape = path.shape(SlotSpace::Persistent);
+                if field.signed {
+                    signed.insert(SignedPart {
+                        shape: shape.clone(),
+                        bit_offset: field.bit_offset,
+                        bits: field.bits,
+                    });
+                }
+                let parts = found.entry(shape).or_default();
                 parts.insert((field.bit_offset, field.bits));
             }
         }
@@ -3688,7 +4147,7 @@ fn parts_read(functions: &[Function], layout: MappingLayout) -> PartsRead {
             }
         }
     }
-    found
+    (found, signed)
 }
 
 // The value a node jumps on, which it reads as yes or no and not as a number.
@@ -3768,7 +4227,7 @@ fn low_part_kept(e: ExprId) -> Option<(U256, u32)> {
 fn collect_sloads(
     root: lift::Root,
     slots: &mut BTreeMap<U256, (usize, usize, BTreeSet<String>)>,
-    vyper: bool,
+    layout: MappingLayout,
     bases: &BTreeSet<U256>,
 ) {
     let mut seen = HashSet::new();
@@ -3783,13 +4242,13 @@ fn collect_sloads(
         let piece = x == root.expr && root.payload;
         let n = expr::node(x);
         match &n {
-            Node::SLoad(key, false, _) => note_slot(*key, slots, true, None, vyper, bases),
+            Node::SLoad(key, false, _) => note_slot(*key, slots, true, None, layout, bases),
             Node::Op(op::AND, v) if !piece && !cut.contains(&x) => {
                 if let (Node::SLoad(key, false, _), Some(m)) =
                     (expr::node(v[0]), expr::as_const(v[1]))
                 {
                     if m.is_low_mask() {
-                        let (root, inner) = slot_root(key, vyper, bases);
+                        let (root, inner) = slot_root(key, layout, bases);
                         if let Some(root) = root {
                             let bits = m.bits();
                             let t = if bits == 160 {
@@ -4054,4 +4513,491 @@ pub fn fmt_function_header(f: &Function) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_lifted() -> Lifted {
+        let prog = Program::new(vec![op::STOP]);
+        let unit = cfg::Unit::of_block(0);
+        let lifter = Lifter {
+            prog: &prog,
+            root: false,
+            summaries: HashMap::new(),
+            footprints: HashMap::new(),
+            pointer_keepers: HashSet::new(),
+            memory_readers: HashSet::new(),
+            free_pointer: true,
+            oracle: false,
+            copy_loops: Default::default(),
+        };
+        lifter.lift(&unit, None)
+    }
+
+    fn dummy_function(pc: usize, lifted: Lifted) -> Function {
+        Function {
+            kind: FnKind::External,
+            selector: None,
+            name: format!("func_{pc}"),
+            signature: None,
+            mutability: Mutability::NonPayable,
+            params: Vec::new(),
+            returns: Vec::new(),
+            pc,
+            code: String::new(),
+            framed: None,
+            numbered: None,
+            unheld: Vec::new(),
+            nodes: lifted.nodes.len(),
+            effects: function::Effects::default(),
+            lifted: Some(lifted),
+            calls: Vec::new(),
+            n_args: 0,
+            n_rets: 0,
+            inlined: false,
+            bool_vars: Vec::new(),
+            locals: Vec::new(),
+            part: 0,
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn slot_root_nests_arrays_inside_mappings_and_arrays() {
+        let bases = BTreeSet::new();
+        let caller = expr::intern(Node::Env(op::CALLER, 0));
+        let slot13 = expr::konst_u64(13);
+        let map_head = expr::intern(Node::Keccak(vec![caller, slot13], 0));
+        let arr_base = expr::intern(Node::Keccak(vec![map_head], 0));
+        let idx = expr::intern(Node::Arg(0));
+
+        assert_eq!(
+            slot_root(arr_base, MappingLayout::Solidity, &bases),
+            (
+                Some(U256::from_u64(13)),
+                Some("mapping(address => uint256[])".to_string())
+            )
+        );
+        let add_lr = expr::op2(op::ADD, arr_base, idx);
+        let add_rl = expr::op2(op::ADD, idx, arr_base);
+        assert_eq!(
+            slot_root(add_lr, MappingLayout::Solidity, &bases),
+            (
+                Some(U256::from_u64(13)),
+                Some("mapping(address => uint256[])".to_string())
+            )
+        );
+        assert_eq!(
+            slot_root(add_rl, MappingLayout::Solidity, &bases),
+            (
+                Some(U256::from_u64(13)),
+                Some("mapping(address => uint256[])".to_string())
+            )
+        );
+
+        let outer_arr = expr::intern(Node::Keccak(vec![expr::konst_u64(5)], 0));
+        let inner_arr = expr::intern(Node::Keccak(vec![outer_arr], 0));
+        assert_eq!(
+            slot_root(
+                expr::op2(op::ADD, inner_arr, idx),
+                MappingLayout::Solidity,
+                &bases
+            ),
+            (Some(U256::from_u64(5)), Some("uint256[][]".to_string()))
+        );
+
+        assert_eq!(
+            slot_root(
+                expr::op2(op::ADD, idx, expr::konst_u64(1)),
+                MappingLayout::Solidity,
+                &bases
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            slot_root(
+                expr::op2(op::ADD, expr::konst_u64(2), idx),
+                MappingLayout::Solidity,
+                &bases
+            ),
+            (None, None)
+        );
+
+        let suggested: BTreeSet<String> = [
+            "mapping(address => uint256)".to_string(),
+            "mapping(address => uint256[])".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            slot_type(suggested, Some(&"uint256".to_string())),
+            "mapping(address => uint256[])"
+        );
+    }
+
+    #[test]
+    fn slot_root_strictly_respects_mapping_layout() {
+        let bases = BTreeSet::new();
+        let small_key = expr::konst_u64(1);
+        let large_slot = U256::from_hex_str(
+            "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc",
+        )
+        .unwrap();
+        let hash = expr::intern(Node::Keccak(vec![small_key, expr::konst(large_slot)], 0));
+
+        assert_eq!(
+            slot_root(hash, MappingLayout::Solidity, &bases).0,
+            Some(large_slot)
+        );
+        assert_eq!(
+            slot_root(hash, MappingLayout::Vyper, &bases).0,
+            Some(U256::from_u64(1))
+        );
+    }
+
+    #[test]
+    fn packed_parts_and_struct_members_never_emit_sub_byte_fields() {
+        let mut acc: BTreeMap<(u32, u32), FieldUse> = BTreeMap::new();
+        acc.insert((0, 1), FieldUse::default());
+        acc.insert((1, 248), FieldUse::default());
+        assert!(
+            packed_parts(&acc, "stor_7", false).is_empty(),
+            "sub-byte 1-bit field must not produce invalid packed StorageFields"
+        );
+
+        assert!(!valid_packed_fields(&[StorageField {
+            offset: 0,
+            bits: 1,
+            name: "field3_0".to_string(),
+            ty: "uint8".to_string(),
+        }]));
+        assert!(valid_packed_fields(&[
+            StorageField {
+                offset: 0,
+                bits: 128,
+                name: "field1_0".to_string(),
+                ty: "uint128".to_string(),
+            },
+            StorageField {
+                offset: 16,
+                bits: 128,
+                name: "field1_16".to_string(),
+                ty: "uint128".to_string(),
+            },
+        ]));
+
+        let root = U256::from_u64(1);
+        let note_shape = Shape {
+            root,
+            steps: vec![ShapeStep::Key, ShapeStep::Offset(3)],
+            space: SlotSpace::Persistent,
+        };
+        let mut parts = PartsRead::new();
+        parts.insert(note_shape.clone(), [(0, 1), (8, 248)].into_iter().collect());
+        let env = types::solve(
+            &[],
+            MappingLayout::Solidity,
+            &[],
+            &HashSet::new(),
+            Decoder::Validating,
+        );
+
+        let mut storage_hashed = vec![StorageVar {
+            fixed_array: false,
+            slot: root.to_hex(),
+            name: "stor_1".to_string(),
+            ty: "mapping(address => uint256)".to_string(),
+            reads: 1,
+            writes: 1,
+            fields: Vec::new(),
+            members: Vec::new(),
+        }];
+        let hashed: BTreeSet<Shape> = [note_shape.clone()].into_iter().collect();
+        struct_members(
+            &mut storage_hashed,
+            &env,
+            &hashed,
+            &parts,
+            &SignedParts::new(),
+            &BTreeMap::new(),
+        );
+        let m_hashed = storage_hashed[0]
+            .members
+            .iter()
+            .find(|m| m.offset == 3)
+            .expect("offset 3 member");
+        assert_eq!(m_hashed.ty, "bytes");
+        assert!(m_hashed.fields.is_empty());
+
+        let mut storage_unhashed = vec![StorageVar {
+            fixed_array: false,
+            slot: root.to_hex(),
+            name: "stor_1".to_string(),
+            ty: "mapping(address => uint256)".to_string(),
+            reads: 1,
+            writes: 1,
+            fields: Vec::new(),
+            members: Vec::new(),
+        }];
+        struct_members(
+            &mut storage_unhashed,
+            &env,
+            &BTreeSet::new(),
+            &parts,
+            &SignedParts::new(),
+            &BTreeMap::new(),
+        );
+        let m_unhashed = storage_unhashed[0]
+            .members
+            .iter()
+            .find(|m| m.offset == 3)
+            .expect("offset 3 member");
+        assert_eq!(m_unhashed.ty, "uint256");
+        assert!(m_unhashed.fields.is_empty());
+    }
+
+    #[test]
+    fn refine_types_preserves_known_signature_params() {
+        let mut lifted = empty_lifted();
+        let cd0 = expr::intern(Node::CallDataLoad(expr::konst_u64(4)));
+        let masked = expr::op2(op::AND, cd0, expr::konst(expr::mask_bits(160)));
+        // Addition forces TypeEnv to infer uint160 instead of address.
+        let sum = expr::op2(op::ADD, masked, expr::konst_u64(1));
+        lifted.nodes[0].stmts.push(Stmt::SStore {
+            key: expr::konst_u64(0),
+            val: sum,
+            transient: false,
+            gen: 1,
+        });
+
+        let mut known = dummy_function(0x100, lifted.clone());
+        known.signature = Some("twice(address)".to_string());
+        known.params = vec![Param {
+            index: 0,
+            ty: "address".to_string(),
+            name: "arg0".to_string(),
+        }];
+
+        let mut unknown = dummy_function(0x200, lifted);
+        unknown.signature = None;
+        unknown.params = vec![Param {
+            index: 0,
+            ty: "address".to_string(),
+            name: "arg0".to_string(),
+        }];
+
+        let mut functions = vec![known, unknown];
+        let units: Vec<(usize, &Lifted)> = functions
+            .iter()
+            .filter_map(|f| f.lifted.as_ref().map(|l| (f.pc, l)))
+            .collect();
+        let env = types::solve(
+            &units,
+            MappingLayout::Solidity,
+            &[],
+            &HashSet::new(),
+            Decoder::Validating,
+        );
+        refine_types(&mut functions, &env);
+
+        assert_eq!(
+            functions[0].params[0].ty, "address",
+            "known signature parameter must not be overwritten to uint160"
+        );
+    }
+
+    #[test]
+    fn array_access_info_recovers_struct_strides_and_guards_shifted_arrays() {
+        let mut lifted = empty_lifted();
+        let idx = expr::intern(Node::Arg(0));
+        let base2 = expr::intern(Node::Keccak(vec![expr::konst_u64(2)], 0));
+        let k2_0 = expr::op2(op::ADD, base2, expr::op2(op::SHL, expr::konst_u64(1), idx));
+        let k2_1 = expr::op2(op::ADD, k2_0, expr::konst_u64(1));
+        let base5 = expr::intern(Node::Keccak(vec![expr::konst_u64(5)], 0));
+        let k5 = expr::op2(op::ADD, base5, expr::op2(op::SHR, expr::konst_u64(5), idx));
+        let base4 = expr::intern(Node::Keccak(vec![expr::konst_u64(4)], 0));
+        let k4_a = expr::op2(op::ADD, base4, idx);
+        let k4_b = expr::op2(
+            op::ADD,
+            expr::op2(op::ADD, base4, expr::op2(op::MUL, idx, expr::konst_u64(2))),
+            expr::konst_u64(1),
+        );
+
+        for (gen, key) in [(1, k2_0), (2, k2_1), (3, k5), (4, k4_a), (5, k4_b)] {
+            lifted.nodes[0].stmts.push(Stmt::SStore {
+                key,
+                val: expr::konst_u64(gen as u64),
+                transient: false,
+                gen,
+            });
+        }
+        let f = dummy_function(0x100, lifted);
+        let info = array_access_info(&[f]);
+
+        assert_eq!(info.strides.get(&U256::from_u64(2)), Some(&2));
+        assert!(!info.strides.contains_key(&U256::from_u64(5)));
+        assert!(!info.strides.contains_key(&U256::from_u64(4)));
+        assert!(info.shifted.contains(&U256::from_u64(5)));
+
+        let env = types::solve(
+            &[],
+            MappingLayout::Solidity,
+            &[],
+            &HashSet::new(),
+            Decoder::Validating,
+        );
+        let mut storage = vec![
+            StorageVar {
+                fixed_array: false,
+                slot: U256::from_u64(2).to_hex(),
+                name: "stor_2".to_string(),
+                ty: "uint256[]".to_string(),
+                reads: 1,
+                writes: 2,
+                fields: Vec::new(),
+                members: Vec::new(),
+            },
+            StorageVar {
+                fixed_array: false,
+                slot: U256::from_u64(5).to_hex(),
+                name: "stor_5".to_string(),
+                ty: "uint8[]".to_string(),
+                reads: 1,
+                writes: 1,
+                fields: Vec::new(),
+                members: Vec::new(),
+            },
+        ];
+        refine_storage_types(&mut storage, &env, &PartsRead::new(), &info.shifted);
+        assert_eq!(storage[1].ty, "uint256[]");
+        struct_members(
+            &mut storage,
+            &env,
+            &BTreeSet::new(),
+            &PartsRead::new(),
+            &SignedParts::new(),
+            &info.strides,
+        );
+        assert_eq!(storage[0].members.len(), 2);
+        assert_eq!(storage[0].members[0].name, "field0");
+        assert_eq!(storage[0].members[1].name, "field1");
+        assert_eq!(storage[0].declared_type(), "Struct_2[]");
+    }
+
+    #[test]
+    fn select_jump_candidates_respects_cap_and_completeness() {
+        let map: BTreeMap<usize, usize> = (0..600).map(|i| (i * 2, i)).collect();
+        assert_eq!(select_jump_candidates(&[], &map), None);
+
+        let exact_cap: Vec<usize> = (0..MAX_JUMP_CANDIDATES).map(|i| i * 2).collect();
+        assert_eq!(
+            select_jump_candidates(&exact_cap, &map).map(|v| v.len()),
+            Some(MAX_JUMP_CANDIDATES)
+        );
+
+        let over_cap: Vec<usize> = (0..=MAX_JUMP_CANDIDATES).map(|i| i * 2).collect();
+        assert_eq!(
+            select_jump_candidates(&over_cap, &map),
+            None,
+            "exceeding MAX_JUMP_CANDIDATES must leave the jump unresolved"
+        );
+
+        assert_eq!(select_jump_candidates(&[0, 9999], &map), None);
+    }
+
+    #[test]
+    fn hashed_slots_collects_edge_assigns_and_helper_arg_hashes() {
+        let caller = expr::intern(Node::Env(op::CALLER, 0));
+        let map_slot = expr::intern(Node::Keccak(vec![caller, expr::konst_u64(1)], 0));
+        let field3 = expr::op2(op::ADD, map_slot, expr::konst_u64(3));
+        let hashed_field3 = expr::intern(Node::Keccak(vec![field3], 0));
+
+        let mut l_edge = empty_lifted();
+        l_edge
+            .edge_assigns
+            .insert((0, 0), vec![(expr::var(1), hashed_field3)]);
+        let f_edge = dummy_function(0x100, l_edge);
+        let found = hashed_slots(&[f_edge], MappingLayout::Solidity);
+        assert!(found.contains(&Shape {
+            root: U256::from_u64(1),
+            steps: vec![ShapeStep::Key, ShapeStep::Offset(3)],
+            space: SlotSpace::Persistent,
+        }));
+
+        let map_slot2 = expr::intern(Node::Keccak(vec![caller, expr::konst_u64(2)], 0));
+        let field4 = expr::op2(op::ADD, map_slot2, expr::konst_u64(4));
+        let mut l_helper = empty_lifted();
+        l_helper.n_args = 1;
+        let arg_hash = expr::intern(Node::Keccak(vec![expr::intern(Node::Arg(0))], 0));
+        l_helper.nodes[0].stmts.push(Stmt::SStore {
+            key: arg_hash,
+            val: expr::konst_u64(0),
+            transient: false,
+            gen: 1,
+        });
+        let mut f_helper = dummy_function(0x300, l_helper);
+        f_helper.kind = FnKind::Internal;
+        f_helper.n_args = 1;
+
+        let mut l_caller = empty_lifted();
+        l_caller.nodes[0].stmts.push(Stmt::Internal {
+            callee: 0x300,
+            args: vec![field4],
+            results: Vec::new(),
+            seq: 1,
+            gen: Some(0),
+        });
+        let f_caller = dummy_function(0x200, l_caller);
+        let found = hashed_slots(&[f_caller, f_helper], MappingLayout::Solidity);
+        assert!(found.contains(&Shape {
+            root: U256::from_u64(2),
+            steps: vec![ShapeStep::Key, ShapeStep::Offset(4)],
+            space: SlotSpace::Persistent,
+        }));
+    }
+
+    #[test]
+    fn name_storage_from_getters_ignores_shallow_length_getter() {
+        let key_arg = expr::intern(Node::CallDataLoad(expr::konst_u64(4)));
+        let idx_arg = expr::intern(Node::CallDataLoad(expr::konst_u64(36)));
+        let map_head = expr::intern(Node::Keccak(vec![key_arg, expr::konst_u64(13)], 0));
+        let elem_slot = expr::op2(
+            op::ADD,
+            expr::intern(Node::Keccak(vec![map_head], 0)),
+            idx_arg,
+        );
+
+        let mut l_len = empty_lifted();
+        l_len.nodes[0].term = Term::Return {
+            data: Some(vec![expr::intern(Node::SLoad(map_head, false, 0))]),
+            off: expr::konst_u64(0),
+            len: expr::konst_u64(32),
+        };
+        let mut f_len = dummy_function(0x100, l_len);
+        f_len.signature = Some("userCount(address)".to_string());
+
+        let mut l_elem = empty_lifted();
+        l_elem.nodes[0].term = Term::Return {
+            data: Some(vec![expr::intern(Node::SLoad(elem_slot, false, 0))]),
+            off: expr::konst_u64(0),
+            len: expr::konst_u64(32),
+        };
+        let mut f_elem = dummy_function(0x200, l_elem);
+        f_elem.signature = Some("perUser(address,uint256)".to_string());
+
+        let mut storage = vec![StorageVar {
+            fixed_array: false,
+            slot: U256::from_u64(13).to_hex(),
+            name: "stor_13".to_string(),
+            ty: "mapping(address => uint256[])".to_string(),
+            reads: 2,
+            writes: 0,
+            fields: Vec::new(),
+            members: Vec::new(),
+        }];
+        name_storage_from_getters(&[f_len, f_elem], &mut storage, MappingLayout::Solidity);
+        assert_eq!(storage[0].name, "perUser");
+    }
 }

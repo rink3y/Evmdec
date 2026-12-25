@@ -19,7 +19,11 @@ const ORIGIN: u64 = 0x0419;
 const SHOWN_CALLDATA: usize = 1024;
 const NOTED: usize = 64;
 const FOLLOWED: usize = 4;
+const FOLLOWED_DEEP: usize = 2;
 const DEPTH: usize = 2;
+const DEEP_DEPTH: usize = 4;
+const MAX_QUEUED: usize = 32;
+const MAX_SAVED_STATES: usize = 16;
 // A compared value this close to an input is taken for the input with a constant added.
 const NEAR_BITS: u32 = 24;
 const MAX_HELD: usize = 256;
@@ -127,8 +131,15 @@ struct Input {
     unset: bool,
     well_formed: bool,
     seed: u64,
-    // The first word an outside call answers with, where a comparison asked for one.
-    answers: BTreeMap<usize, U256>,
+    // Words an outside call answers with, keyed by (call_index, word_index), where a
+    // comparison asked for one.
+    answers: BTreeMap<(usize, usize), U256>,
+}
+
+struct AnsweredWord {
+    call: usize,
+    word: usize,
+    value: U256,
 }
 
 /* One thing about a call to set so that a comparison the code made comes out equal.
@@ -137,11 +148,16 @@ Drawn values almost never land on the edge of a comparison, and the edge is wher
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Change {
     Caller(U256),
+    Origin(U256),
     Value(U256),
     Timestamp(U256),
     Argument(usize, U256),
     Stored(U256, U256),
-    Answer(usize, U256),
+    Answer {
+        call: usize,
+        word: usize,
+        value: U256,
+    },
 }
 
 impl Input {
@@ -149,6 +165,7 @@ impl Input {
         let mut next = self.clone();
         match change {
             Change::Caller(v) => next.caller = *v,
+            Change::Origin(v) => next.origin = *v,
             Change::Value(v) => next.value = *v,
             Change::Timestamp(v) => next.timestamp = *v,
             Change::Argument(i, v) => {
@@ -157,8 +174,8 @@ impl Input {
             Change::Stored(slot, v) => {
                 next.stored.insert(*slot, *v);
             }
-            Change::Answer(call, v) => {
-                next.answers.insert(*call, *v);
+            Change::Answer { call, word, value } => {
+                next.answers.insert((*call, *word), *value);
             }
         }
         next
@@ -169,34 +186,100 @@ impl Input {
         set.unwrap_or_else(|| host.storage(slot))
     }
 
+    fn already_has(&self, change: &Change) -> bool {
+        match change {
+            Change::Caller(v) => self.caller == *v,
+            Change::Origin(v) => self.origin == *v,
+            Change::Value(v) => self.value == *v,
+            Change::Timestamp(v) => self.timestamp == *v,
+            Change::Argument(i, v) => self
+                .calldata
+                .get(4 + 32 * i..36 + 32 * i)
+                .is_some_and(|chunk| U256::from_be_bytes(chunk) == *v),
+            Change::Stored(slot, v) => self.stored.get(slot) == Some(v),
+            Change::Answer { call, word, value } => {
+                self.answers.get(&(*call, *word)) == Some(value)
+            }
+        }
+    }
+
     fn changes(
         &self,
         loads: &[(U256, U256)],
-        answered: &[(usize, U256)],
+        answered: &[AnsweredWord],
         mine: U256,
         other: U256,
     ) -> Vec<Change> {
+        if mine == other {
+            return Vec::new();
+        }
         let mut found = Vec::new();
-        if mine == self.caller && other.bits() <= 160 {
-            found.push(Change::Caller(other));
-        }
-        if mine == self.value {
-            found.push(Change::Value(other));
-        }
-        if mine == self.timestamp {
-            found.push(Change::Timestamp(other));
+        let mask160 = expr::mask_bits(160);
+        let mask224 = expr::mask_bits(224);
+        // Zero-valued environment fields like `msg.value == 0` on non-payable functions are
+        // rarely the compared value, so only match them when `mine` is non-zero.
+        if !mine.is_zero() {
+            if mine == self.caller && other.bits() <= 160 {
+                found.push(Change::Caller(other));
+            }
+            if mine == self.origin && other.bits() <= 160 {
+                found.push(Change::Origin(other));
+            }
+            if mine == self.value {
+                found.push(Change::Value(other));
+            }
+            if mine == self.timestamp {
+                found.push(Change::Timestamp(other));
+            }
         }
         let (arguments, _) = self.calldata.get(4..).unwrap_or(&[]).as_chunks::<32>();
         for (i, chunk) in arguments.iter().enumerate() {
-            if U256::from_be_bytes(chunk) == mine {
+            let arg = U256::from_be_bytes(chunk);
+            if arg == mine {
                 found.push(Change::Argument(i, other));
             }
         }
-        let read = loads.iter().filter(|(_, value)| *value == mine);
-        found.extend(read.map(|(slot, _)| Change::Stored(*slot, other)));
-        let said = answered.iter().filter(|(_, value)| *value == mine);
-        found.extend(said.map(|(call, _)| Change::Answer(*call, other)));
-        if !found.is_empty() {
+        for &(slot, value) in loads {
+            if value == mine {
+                found.push(Change::Stored(slot, other));
+            } else if !mine.is_zero() && (value & mask160) == mine && other.bits() <= 160 {
+                let updated = (value & !mask160) | other;
+                found.push(Change::Stored(slot, updated));
+            }
+        }
+        for ans in answered {
+            if ans.value == mine {
+                found.push(Change::Answer {
+                    call: ans.call,
+                    word: ans.word,
+                    value: other,
+                });
+            } else if !mine.is_zero() {
+                if (ans.value >> 224) == mine && other.bits() <= 32 {
+                    let updated = (other << 224) | (ans.value & mask224);
+                    found.push(Change::Answer {
+                        call: ans.call,
+                        word: ans.word,
+                        value: updated,
+                    });
+                } else if (ans.value & !mask224) == mine && (other & mask224).is_zero() {
+                    let updated = other | (ans.value & mask224);
+                    found.push(Change::Answer {
+                        call: ans.call,
+                        word: ans.word,
+                        value: updated,
+                    });
+                } else if (ans.value & mask160) == mine && other.bits() <= 160 {
+                    let updated = (ans.value & !mask160) | other;
+                    found.push(Change::Answer {
+                        call: ans.call,
+                        word: ans.word,
+                        value: updated,
+                    });
+                }
+            }
+        }
+        if !found.is_empty() || mine.is_zero() {
             return found;
         }
         /* Code often holds an input against a number only after it has added to it or
@@ -217,6 +300,14 @@ impl Input {
             .iter()
             .filter_map(|(slot, value)| Some((*slot, moved(*value)?)));
         found.extend(read.map(|(slot, to)| Change::Stored(slot, to)));
+        let said = answered.iter().filter_map(|ans| {
+            Some(Change::Answer {
+                call: ans.call,
+                word: ans.word,
+                value: moved(ans.value)?,
+            })
+        });
+        found.extend(said);
         found
     }
 }
@@ -248,6 +339,7 @@ struct Ran {
     // A call was answered with less than the memory the code gave it to answer into.
     short: bool,
     wanted: Vec<Change>,
+    first_load: Option<U256>,
     steps: usize,
 }
 
@@ -274,7 +366,7 @@ fn word(v: U256) -> Vec<u8> {
 answers have the shapes real contracts give: nothing, a flag, a small number, a text.
 A call that fails says why as often as not, since code that hands a failure on, or
 reads its reason, is otherwise never compared on what it does with one. */
-fn answer(seed: u64, index: usize) -> (bool, Vec<u8>) {
+fn answer(seed: u64, index: usize, timestamp: U256) -> (bool, Vec<u8>) {
     let label = [
         &seed.to_be_bytes()[..],
         b"answer",
@@ -288,7 +380,7 @@ fn answer(seed: u64, index: usize) -> (bool, Vec<u8>) {
         let length = word(U256::from(said.len()));
         [word(U256::from_u64(32)), length, padded(said.to_vec())].concat()
     };
-    match r[0] % 12 {
+    match r[0] % 13 {
         0 => (true, Vec::new()),
         1 | 2 => (true, word(U256::ONE)),
         3 => (true, word(U256::ZERO)),
@@ -298,11 +390,18 @@ fn answer(seed: u64, index: usize) -> (bool, Vec<u8>) {
             true,
             [word(small(1)), word(small(3)), word(small(5))].concat(),
         ),
-        7 => (true, text()),
-        8 => (false, Vec::new()),
+        // Multi-word oracle-style answer with a non-zero value and a timestamp-adjacent
+        // `updatedAt` so freshness checks like `block.timestamp - updatedAt < 1 hours` pass.
+        7 => {
+            let val = small(1).max(U256::ONE);
+            let recent = timestamp.wrapping_sub(U256::from_u64(u64::from(r[3]) * 10));
+            (true, [word(val), word(recent), word(small(5))].concat())
+        }
+        8 => (true, text()),
+        9 => (false, Vec::new()),
         // `Error(string)`, a panic, and bytes that are neither.
-        9 => (false, [&[0x08, 0xc3, 0x79, 0xa0][..], &text()].concat()),
-        10 => (
+        10 => (false, [&[0x08, 0xc3, 0x79, 0xa0][..], &text()].concat()),
+        11 => (
             false,
             [&[0x4e, 0x48, 0x7b, 0x71][..], &word(small(1))].concat(),
         ),
@@ -331,6 +430,338 @@ fn settled(m: &Machine<'_>, input: &Input, ok: bool, data: Vec<u8>, calls: Vec<C
     }
 }
 
+fn sha256(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, bytes) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*bytes);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn ripemd160_evm(input: &[u8]) -> [u8; 32] {
+    const RL: [usize; 80] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 7, 4, 13, 1, 10, 6, 15, 3, 12, 0, 9,
+        5, 2, 14, 11, 8, 3, 10, 14, 4, 9, 15, 8, 1, 2, 7, 0, 6, 13, 11, 5, 12, 1, 9, 11, 10, 0, 8,
+        12, 4, 13, 3, 7, 15, 14, 5, 6, 2, 4, 0, 5, 9, 7, 12, 2, 10, 14, 1, 3, 8, 11, 6, 15, 13,
+    ];
+    const RR: [usize; 80] = [
+        5, 14, 7, 0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12, 6, 11, 3, 7, 0, 13, 5, 10, 14, 15, 8,
+        12, 4, 9, 1, 2, 15, 5, 1, 3, 7, 14, 6, 9, 11, 8, 12, 2, 10, 0, 4, 13, 8, 6, 4, 1, 3, 11,
+        15, 0, 5, 12, 2, 13, 9, 7, 10, 14, 12, 15, 10, 4, 1, 5, 8, 7, 6, 2, 13, 14, 0, 3, 9, 11,
+    ];
+    const SL: [u32; 80] = [
+        11, 14, 15, 12, 5, 8, 7, 9, 11, 13, 14, 15, 6, 7, 9, 8, 7, 6, 8, 13, 11, 9, 7, 15, 7, 12,
+        15, 9, 11, 7, 13, 12, 11, 13, 6, 7, 14, 9, 13, 15, 14, 8, 13, 6, 5, 12, 7, 5, 11, 12, 14,
+        15, 14, 15, 9, 8, 9, 14, 5, 6, 8, 6, 5, 12, 9, 15, 5, 11, 6, 8, 13, 12, 5, 12, 13, 14, 11,
+        8, 5, 6,
+    ];
+    const SR: [u32; 80] = [
+        8, 9, 9, 11, 13, 15, 15, 5, 7, 7, 8, 11, 14, 14, 12, 6, 9, 13, 15, 7, 12, 8, 9, 11, 7, 7,
+        12, 7, 6, 15, 13, 11, 9, 7, 15, 11, 8, 6, 6, 14, 12, 13, 5, 14, 13, 13, 7, 5, 15, 5, 8, 11,
+        14, 14, 6, 14, 6, 9, 12, 9, 12, 5, 15, 8, 8, 5, 12, 9, 12, 5, 14, 6, 8, 13, 6, 5, 15, 13,
+        11, 11,
+    ];
+    const KL: [u32; 5] = [0x00000000, 0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xa953fd4e];
+    const KR: [u32; 5] = [0x50a28be6, 0x5c4dd124, 0x6d703ef3, 0x7a6d76e9, 0x00000000];
+    let f = |round: usize, x: u32, y: u32, z: u32| -> u32 {
+        match round {
+            0 => x ^ y ^ z,
+            1 => (x & y) | ((!x) & z),
+            2 => (x | (!y)) ^ z,
+            3 => (x & z) | (y & (!z)),
+            _ => x ^ (y | (!z)),
+        }
+    };
+    let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut x = [0u32; 16];
+        for (i, bytes) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            x[i] = u32::from_le_bytes(*bytes);
+        }
+        let [mut al, mut bl, mut cl, mut dl, mut el] = h;
+        let [mut ar, mut br, mut cr, mut dr, mut er] = h;
+        for j in 0..80 {
+            let r = j / 16;
+            let tl = al
+                .wrapping_add(f(r, bl, cl, dl))
+                .wrapping_add(x[RL[j]])
+                .wrapping_add(KL[r])
+                .rotate_left(SL[j])
+                .wrapping_add(el);
+            al = el;
+            el = dl;
+            dl = cl.rotate_left(10);
+            cl = bl;
+            bl = tl;
+
+            let tr = ar
+                .wrapping_add(f(4 - r, br, cr, dr))
+                .wrapping_add(x[RR[j]])
+                .wrapping_add(KR[r])
+                .rotate_left(SR[j])
+                .wrapping_add(er);
+            ar = er;
+            er = dr;
+            dr = cr.rotate_left(10);
+            cr = br;
+            br = tr;
+        }
+        let t = h[1].wrapping_add(cl).wrapping_add(dr);
+        h[1] = h[2].wrapping_add(dl).wrapping_add(er);
+        h[2] = h[3].wrapping_add(el).wrapping_add(ar);
+        h[3] = h[4].wrapping_add(al).wrapping_add(br);
+        h[4] = h[0].wrapping_add(bl).wrapping_add(cr);
+        h[0] = t;
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[12 + 4 * i..16 + 4 * i].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+fn modexp(input: &[u8]) -> (bool, Vec<u8>) {
+    const MAX_MODEXP_LEN: usize = 1024;
+    let read_slice = |from: usize, len: usize| -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        if from < input.len() {
+            let avail = (input.len() - from).min(len);
+            buf[..avail].copy_from_slice(&input[from..from + avail]);
+        }
+        buf
+    };
+    let b_len = U256::from_be_bytes(&read_slice(0, 32));
+    let e_len = U256::from_be_bytes(&read_slice(32, 32));
+    let m_len = U256::from_be_bytes(&read_slice(64, 32));
+    if b_len.is_zero() && m_len.is_zero() {
+        return (true, Vec::new());
+    }
+    let (Some(bl), Some(el), Some(ml)) = (
+        b_len.as_usize().filter(|n| *n <= MAX_MODEXP_LEN),
+        e_len.as_usize().filter(|n| *n <= MAX_MODEXP_LEN),
+        m_len.as_usize().filter(|n| *n <= MAX_MODEXP_LEN),
+    ) else {
+        return (false, Vec::new());
+    };
+    if ml == 0 {
+        return (true, Vec::new());
+    }
+    let base_bytes = read_slice(96, bl);
+    let exp_bytes = read_slice(96 + bl, el);
+    let mod_bytes = read_slice(96 + bl + el, ml);
+    if mod_bytes.iter().all(|b| *b == 0) {
+        return (true, vec![0u8; ml]);
+    }
+
+    fn trim(v: &mut Vec<u32>) {
+        while v.last() == Some(&0) {
+            v.pop();
+        }
+    }
+    fn from_be(bytes: &[u8]) -> Vec<u32> {
+        let mut limbs = Vec::with_capacity(bytes.len().div_ceil(4));
+        let mut i = bytes.len();
+        while i > 0 {
+            let start = i.saturating_sub(4);
+            let mut w = 0u32;
+            for &b in &bytes[start..i] {
+                w = (w << 8) | u32::from(b);
+            }
+            limbs.push(w);
+            i = start;
+        }
+        trim(&mut limbs);
+        limbs
+    }
+    fn bit_len(a: &[u32]) -> usize {
+        match a.last() {
+            None => 0,
+            Some(&top) => (a.len() - 1) * 32 + (32 - top.leading_zeros() as usize),
+        }
+    }
+    fn shl(a: &[u32], bits: usize) -> Vec<u32> {
+        if a.is_empty() {
+            return Vec::new();
+        }
+        let word_shift = bits / 32;
+        let bit_shift = (bits % 32) as u32;
+        let mut out = vec![0u32; word_shift + a.len() + usize::from(bit_shift != 0)];
+        let mut carry = 0u64;
+        for (i, &limb) in a.iter().enumerate() {
+            let v = (u64::from(limb) << bit_shift) | carry;
+            out[word_shift + i] = v as u32;
+            carry = v >> 32;
+        }
+        if carry != 0 {
+            out[word_shift + a.len()] = carry as u32;
+        }
+        trim(&mut out);
+        out
+    }
+    fn ge(a: &[u32], b: &[u32]) -> bool {
+        if a.len() != b.len() {
+            return a.len() > b.len();
+        }
+        for (&x, &y) in a.iter().rev().zip(b.iter().rev()) {
+            if x != y {
+                return x > y;
+            }
+        }
+        true
+    }
+    fn sub_in_place(a: &mut Vec<u32>, b: &[u32]) {
+        let mut borrow = 0i64;
+        for (i, limb) in a.iter_mut().enumerate() {
+            let bi = i64::from(*b.get(i).unwrap_or(&0));
+            let diff = i64::from(*limb) - bi - borrow;
+            if diff < 0 {
+                *limb = (diff + (1i64 << 32)) as u32;
+                borrow = 1;
+            } else {
+                *limb = diff as u32;
+                borrow = 0;
+            }
+        }
+        trim(a);
+    }
+    fn rem(a: &[u32], m: &[u32]) -> Vec<u32> {
+        let mut r = a.to_vec();
+        trim(&mut r);
+        let mb = bit_len(m);
+        while bit_len(&r) >= mb && ge(&r, m) {
+            let mut shift = bit_len(&r) - mb;
+            let mut shifted = shl(m, shift);
+            if !ge(&r, &shifted) {
+                shift -= 1;
+                shifted = shl(m, shift);
+            }
+            sub_in_place(&mut r, &shifted);
+        }
+        r
+    }
+    fn mul_mod(a: &[u32], b: &[u32], m: &[u32]) -> Vec<u32> {
+        if a.is_empty() || b.is_empty() {
+            return Vec::new();
+        }
+        let mut prod = vec![0u32; a.len() + b.len()];
+        for (i, &ai) in a.iter().enumerate() {
+            let mut carry = 0u64;
+            for (j, &bj) in b.iter().enumerate() {
+                let acc = u64::from(prod[i + j]) + u64::from(ai) * u64::from(bj) + carry;
+                prod[i + j] = acc as u32;
+                carry = acc >> 32;
+            }
+            prod[i + b.len()] = prod[i + b.len()].wrapping_add(carry as u32);
+        }
+        trim(&mut prod);
+        rem(&prod, m)
+    }
+
+    let m = from_be(&mod_bytes);
+    let base = rem(&from_be(&base_bytes), &m);
+    let mut res = rem(&[1u32], &m);
+    for &byte in &exp_bytes {
+        for bit in (0..8).rev() {
+            res = mul_mod(&res, &res, &m);
+            if (byte >> bit) & 1 != 0 {
+                res = mul_mod(&res, &base, &m);
+            }
+        }
+    }
+    let mut out = vec![0u8; ml];
+    for (i, &limb) in res.iter().enumerate() {
+        let bytes = limb.to_be_bytes();
+        for (k, &b) in bytes.iter().rev().enumerate() {
+            let pos = 4 * i + k;
+            if pos < ml {
+                out[ml - 1 - pos] = b;
+            }
+        }
+    }
+    (true, out)
+}
+
+fn precompile(to: U256, input: &[u8]) -> Option<(bool, Vec<u8>)> {
+    if !to.fits_u64() {
+        return None;
+    }
+    match to.low_u64() {
+        2 => Some((true, sha256(input).to_vec())),
+        3 => Some((true, ripemd160_evm(input).to_vec())),
+        crate::interp::IDENTITY => Some((true, input.to_vec())),
+        5 => Some(modexp(input)),
+        _ => None,
+    }
+}
+
 fn run(
     code: &[u8],
     input: &Input,
@@ -352,7 +783,7 @@ fn run(
     m.storage = input.stored.iter().map(|(k, v)| (*k, *v)).collect();
     let mut calls: Vec<Called> = Vec::new();
     let mut loads: Vec<(U256, U256)> = Vec::new();
-    let mut answered: Vec<(usize, U256)> = Vec::new();
+    let mut answered: Vec<AnsweredWord> = Vec::new();
     let mut wanted: Vec<Change> = Vec::new();
     let mut short = false;
     let mut gas_read = 0u64;
@@ -369,14 +800,59 @@ fn run(
             }
             let top = m.stack.iter().rev().copied();
             match (code[m.pc], top.collect::<Vec<_>>().as_slice()) {
-                (op::SLOAD, [slot, ..]) if loads.len() < NOTED => {
+                (op::SLOAD, [slot, ..])
+                    if loads.len() < NOTED && !loads.iter().any(|(s, _)| s == slot) =>
+                {
                     loads.push((*slot, m.sload(*slot)));
                 }
-                (op::LT | op::GT | op::SLT | op::SGT | op::EQ, [a, b, ..]) if a != b => {
-                    for (mine, other) in [(*a, *b), (*b, *a)] {
-                        if mine.is_zero() {
-                            continue;
+                (o @ (op::LT | op::GT | op::SLT | op::SGT | op::EQ), [a, b, ..]) => {
+                    let mut pairs: Vec<(U256, U256)> = Vec::new();
+                    if a != b {
+                        pairs.push((*a, *b));
+                        pairs.push((*b, *a));
+                    }
+                    // For strict inequalities that evaluated to false, also suggest crossing
+                    // the boundary by 1 so `x > limit` / `x < limit` can be satisfied.
+                    match o {
+                        op::LT if a >= b => {
+                            if !b.is_zero() {
+                                pairs.push((*a, b.wrapping_sub(U256::ONE)));
+                            }
+                            if *a != U256::MAX {
+                                pairs.push((*b, a.wrapping_add(U256::ONE)));
+                            }
                         }
+                        op::GT if a <= b => {
+                            if *b != U256::MAX {
+                                pairs.push((*a, b.wrapping_add(U256::ONE)));
+                            }
+                            if !a.is_zero() {
+                                pairs.push((*b, a.wrapping_sub(U256::ONE)));
+                            }
+                        }
+                        op::SLT if a.scmp(b) != std::cmp::Ordering::Less => {
+                            let smin = U256::ONE << 255;
+                            let smax = smin.wrapping_sub(U256::ONE);
+                            if *b != smin {
+                                pairs.push((*a, b.wrapping_sub(U256::ONE)));
+                            }
+                            if *a != smax {
+                                pairs.push((*b, a.wrapping_add(U256::ONE)));
+                            }
+                        }
+                        op::SGT if a.scmp(b) != std::cmp::Ordering::Greater => {
+                            let smin = U256::ONE << 255;
+                            let smax = smin.wrapping_sub(U256::ONE);
+                            if *b != smax {
+                                pairs.push((*a, b.wrapping_add(U256::ONE)));
+                            }
+                            if *a != smin {
+                                pairs.push((*b, a.wrapping_sub(U256::ONE)));
+                            }
+                        }
+                        _ => {}
+                    }
+                    for (mine, other) in pairs {
                         for change in input.changes(&loads, &answered, mine, other) {
                             wanted.retain(|w| *w != change);
                             wanted.push(change);
@@ -434,26 +910,60 @@ fn run(
                 Outcome::Call(i) => {
                     let call = m.calls[i].clone();
                     // Old compilers copy memory by calling the identity contract and new ones
-                    // use one instruction. The copy is not something another account sees.
+                    // use one instruction. Pure deterministic precompiles (SHA2-256,
+                    // RIPEMD-160, IDENTITY, MODEXP) with zero value are pure arithmetic and
+                    // keep no state, whatever call opcode invokes them.
                     // A call goes to the low twenty bytes of the word it is given, whatever
                     // the code left above them.
                     let to = call.addr & expr::mask_bits(160);
-                    let (success, data) = if to == U256::from_u64(crate::interp::IDENTITY) {
-                        (true, call.input)
+                    let (success, data) = if let Some(said) = precompile(to, &call.input) {
+                        if to != U256::from_u64(crate::interp::IDENTITY) {
+                            let room = call.out_len.as_usize();
+                            short |= said.0 && room.is_none_or(|n| said.1.len() < n);
+                            if !call.value.is_zero() {
+                                calls.push(Called {
+                                    kind: call.kind,
+                                    to,
+                                    value: call.value,
+                                    input: call.input,
+                                });
+                            }
+                        }
+                        said
                     } else {
                         // An account that holds no code answers nothing and never fails.
                         // The first few addresses hold none and answer all the same.
                         let built_in = crate::interp::built_in(to);
-                        let asked = input.answers.get(&calls.len());
-                        let said = match (host.extcodesize(to).is_zero() && !built_in, asked) {
-                            (true, _) => (true, Vec::new()),
-                            (false, Some(first)) => (true, word(*first)),
-                            (false, None) => answer(input.seed, calls.len()),
+                        let call_idx = calls.len();
+                        let overrides: Vec<(usize, U256)> = input
+                            .answers
+                            .range((call_idx, 0)..=(call_idx, usize::MAX))
+                            .map(|(&(_, w), &v)| (w, v))
+                            .collect();
+                        let said = if host.extcodesize(to).is_zero() && !built_in {
+                            (true, Vec::new())
+                        } else if overrides.is_empty() {
+                            answer(input.seed, call_idx, input.timestamp)
+                        } else {
+                            let (_, mut buf) = answer(input.seed, call_idx, input.timestamp);
+                            let max_w = overrides.iter().map(|(w, _)| *w).max().unwrap_or(0);
+                            let need = (max_w + 1) * 32;
+                            if buf.len() < need {
+                                buf.resize(need, 0);
+                            }
+                            for (w, v) in overrides {
+                                buf[32 * w..32 * (w + 1)].copy_from_slice(&v.to_be_bytes());
+                            }
+                            (true, buf)
                         };
-                        if let (Some(first), true) =
-                            (said.1.first_chunk::<32>(), answered.len() < NOTED)
-                        {
-                            answered.push((calls.len(), U256::from_be_bytes(first)));
+                        for (w, chunk) in said.1.as_chunks::<32>().0.iter().take(4).enumerate() {
+                            if answered.len() < NOTED {
+                                answered.push(AnsweredWord {
+                                    call: call_idx,
+                                    word: w,
+                                    value: U256::from_be_bytes(chunk),
+                                });
+                            }
                         }
                         let room = call.out_len.as_usize();
                         short |= said.0 && room.is_none_or(|n| said.1.len() < n);
@@ -493,10 +1003,24 @@ fn run(
         }
         None
     };
+    // Comparisons recorded inside a timed-out loop reflect mid-loop counters rather than exit
+    // conditions. Replace them with small-length mutations for the earliest huge loaded slot
+    // so array or string length slots are shrunk before any loop element slots.
+    if effect.is_none() {
+        wanted.clear();
+        if let Some((slot, _)) = loads.iter().find(|(_, val)| val.bits() > 10) {
+            for small in [U256::ZERO, U256::from_u64(4)] {
+                let change = Change::Stored(*slot, small);
+                wanted.retain(|w| *w != change);
+                wanted.push(change);
+            }
+        }
+    }
     Ran {
         effect,
         short,
         wanted,
+        first_load: loads.first().map(|(slot, _)| *slot),
         steps: taken,
     }
 }
@@ -776,9 +1300,10 @@ fn draw(entry: &Entry, from: &mut Source<'_>) -> Input {
         value,
         timestamp: U256::from_u64(1_700_000_000 + seed % (1 << 24)),
         stored: BTreeMap::new(),
-        // A contract nobody has used yet. Flags are down and every balance is nothing,
-        // which drawn storage almost never gives.
-        unset: below(rng, 4) == 0,
+        // Half the calls start on unset storage (empty arrays/strings and zero flags),
+        // avoiding runaway loops over huge random 256-bit storage lengths while the other
+        // half still exercises arbitrary pre-existing storage.
+        unset: below(rng, 2) == 0,
         well_formed,
         seed,
         answers: BTreeMap::new(),
@@ -841,8 +1366,20 @@ fn described(input: &Input, said: &str) -> String {
     )
 }
 
-fn built_in(failure: &[u8]) -> bool {
-    failure.is_empty() || (failure.len() == 36 && failure[..4] == [0x4e, 0x48, 0x7b, 0x71])
+fn panic_code(failure: &[u8]) -> Option<U256> {
+    (failure.len() == 36 && failure[..4] == [0x4e, 0x48, 0x7b, 0x71])
+        .then(|| U256::from_be_bytes(&failure[4..36]))
+}
+
+fn same_built_in(a: &[u8], b: &[u8]) -> bool {
+    match (a.is_empty(), b.is_empty(), panic_code(a), panic_code(b)) {
+        (true, true, _, _) => true,
+        // Pre-0.8 compilers give no data on built-in failures where 0.8+ gives Panic(code).
+        (true, _, _, Some(_)) | (_, true, Some(_), _) => true,
+        // When both report Solidity Panic(uint256), the exact panic code must match.
+        (_, _, Some(ca), Some(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 /* The text a failure gives as its reason. Old code copies the text a word at a time and
@@ -861,7 +1398,32 @@ fn reason(failure: &[u8]) -> Option<&[u8]> {
 fn same(a: &Effect, b: &Effect, loose: bool) -> bool {
     let fails = loose && !a.ok && !b.ok;
     let worded = reason(&a.data).is_some() && reason(&a.data) == reason(&b.data);
-    a == b || (fails && (worded || (built_in(&a.data) && built_in(&b.data))))
+    a == b || (fails && (worded || same_built_in(&a.data, &b.data)))
+}
+
+fn flatten_static<'a>(ty: &'a str, out: &mut Vec<&'a str>) -> bool {
+    let ty = ty.trim();
+    if let Some(inner) = ty.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        return crate::abi::split_top(inner)
+            .into_iter()
+            .all(|part| flatten_static(part, out));
+    }
+    if let Some(open) = ty.rfind('[').filter(|_| ty.ends_with(']')) {
+        let Ok(n) = ty[open + 1..ty.len() - 1].parse::<usize>() else {
+            return false;
+        };
+        if n > MAX_FIXED {
+            return false;
+        }
+        let inner = &ty[..open];
+        return (0..n).all(|_| flatten_static(inner, out));
+    }
+    if fits(ty, U256::ZERO).is_some() {
+        out.push(ty);
+        true
+    } else {
+        false
+    }
 }
 
 // An argument set to the far side of a comparison can stop fitting its type.
@@ -869,37 +1431,74 @@ fn still_well_formed(entry: &Entry, change: &Change) -> bool {
     let Change::Argument(i, v) = change else {
         return true;
     };
-    let types = types_of(&entry.signature);
-    let plain = types.iter().all(|t| fits(t, U256::ZERO).is_some());
-    plain && types.get(*i).and_then(|t| fits(t, *v)) == Some(true)
+    let mut flat = Vec::new();
+    let plain = types_of(&entry.signature)
+        .into_iter()
+        .all(|t| flatten_static(t, &mut flat));
+    plain && flat.get(*i).and_then(|t| fits(t, *v)) == Some(true)
+}
+
+struct SavedState {
+    caller: U256,
+    timestamp: U256,
+    storage: BTreeMap<U256, U256>,
 }
 
 /* One call in four comes after others. The original is first called as its users would
 have called it, on storage nobody has written, and the call finds what those calls
 left. Storage drawn by chance is almost never what the code's own writes add up to. */
-fn drawn_call(original: &[u8], entries: &[Entry], entry: &Entry, from: &mut Source<'_>) -> Input {
+fn drawn_call(
+    original: &[u8],
+    entries: &[Entry],
+    entry: &Entry,
+    from: &mut Source<'_>,
+    states: &[SavedState],
+) -> Input {
     let mut input = draw(entry, from);
     if below(&mut from.rng, 4) != 0 {
         return input;
     }
     input.unset = true;
-    for _ in 0..=below(&mut from.rng, 2) {
+    let same_actor = below(&mut from.rng, 2) == 0;
+    let mut clock = input.timestamp;
+    if !states.is_empty() && below(&mut from.rng, 2) == 0 {
+        let idx = below(&mut from.rng, states.len() as u64) as usize;
+        let saved = &states[idx];
+        input
+            .stored
+            .extend(saved.storage.iter().map(|(k, v)| (*k, *v)));
+        if same_actor {
+            input.caller = saved.caller;
+            input.origin = saved.caller;
+        }
+        clock = saved.timestamp;
+    }
+    let prefix_len = 1 + below(&mut from.rng, 3) as usize;
+    for _ in 0..prefix_len {
         let earlier = &entries[below(&mut from.rng, entries.len() as u64) as usize];
         let mut before = draw(earlier, from);
         before.unset = true;
+        if same_actor {
+            before.caller = input.caller;
+            before.origin = input.caller;
+        }
+        before.timestamp = clock;
         before.stored = input.stored.clone();
         let left = run(original, &before, STEPS, None, None).effect;
         let left = left.filter(|effect| effect.ok);
         input
             .stored
             .extend(left.into_iter().flat_map(|effect| effect.storage));
+        clock = clock.wrapping_add(U256::from_u64(1 + below(&mut from.rng, 3600)));
     }
+    input.timestamp = clock;
     input
 }
 
 pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize) -> Report {
     let mut reached = HashSet::new();
     let mut functions = Vec::new();
+    let mut states: Vec<SavedState> = Vec::new();
     let held = held_numbers(original);
     for entry in entries {
         let mut from = Source::of(entry, &held);
@@ -914,21 +1513,50 @@ pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize
         };
         let mut queue: Vec<(Input, usize)> = Vec::new();
         let mut drawn = 0;
+        let mut queued_for_root = 0usize;
         while drawn < runs || !queue.is_empty() {
             let (input, depth) = queue.pop().unwrap_or_else(|| {
                 drawn += 1;
-                (drawn_call(original, entries, entry, &mut from), 0)
+                queued_for_root = 0;
+                (drawn_call(original, entries, entry, &mut from, &states), 0)
             });
             if entry.loose && !input.well_formed {
                 continue;
             }
+            let branches_before = reached.len();
+            let queue_before = queue.len();
+            let queued_before = queued_for_root;
             let a = run(original, &input, STEPS, Some(&mut reached), None);
+            let first_load = a.first_load;
+            let new_branch = reached.len() > branches_before;
+            let did_not_return = a.effect.as_ref().is_none_or(|e| !e.ok);
             // The last comparisons of a run are the ones that decided how it ended.
-            if depth < DEPTH {
-                for change in a.wanted.iter().rev().take(FOLLOWED) {
+            // Follow deeper when a function has not returned yet or when a mutation
+            // reached a new branch, bounded per drawn root so runtime stays predictable.
+            let follow_limit = if depth < DEPTH {
+                FOLLOWED
+            } else if depth < DEEP_DEPTH
+                && (new_branch || (did_not_return && checked.returned == 0))
+            {
+                FOLLOWED_DEEP
+            } else {
+                0
+            };
+            if follow_limit > 0 && queued_for_root < MAX_QUEUED {
+                for change in a
+                    .wanted
+                    .iter()
+                    .rev()
+                    .filter(|c| !input.already_has(c))
+                    .take(follow_limit)
+                {
+                    if queued_for_root >= MAX_QUEUED {
+                        break;
+                    }
                     let mut next = input.with(change);
                     next.well_formed &= still_well_formed(entry, change);
                     queue.push((next, depth + 1));
+                    queued_for_root += 1;
                 }
             }
             checked.runs += 1;
@@ -943,6 +1571,19 @@ pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize
                 checked.unsettled += 1;
                 continue;
             };
+            // Only record states built from clean unset storage so random huge words never
+            // poison stateful prefixes with runaway array or string lengths.
+            if input.unset && a.ok && !a.storage.is_empty() && states.len() < MAX_SAVED_STATES {
+                let mut combined = input.stored.clone();
+                combined.extend(a.storage.iter().map(|(k, v)| (*k, *v)));
+                if !states.iter().any(|s| s.storage == combined) {
+                    states.push(SavedState {
+                        caller: input.caller,
+                        timestamp: input.timestamp,
+                        storage: combined,
+                    });
+                }
+            }
             let mut asked = input.clone();
             if let (Some(under), Some(called)) = (entry.under, asked.calldata.get_mut(..4)) {
                 called.copy_from_slice(&under.to_be_bytes());
@@ -961,8 +1602,24 @@ pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize
             };
             // Storage no compiler would have written, such as a string whose length and
             // flag disagree, is refused by a newer build and read as it lies by an old one.
-            if entry.loose && !b.ok && b.data.len() == 36 && b.data[35] == 0x22 && built_in(&b.data)
-            {
+            if entry.loose && !b.ok && panic_code(&b.data) == Some(U256::from_u64(0x22)) {
+                // Do not fan out mutations from a corrupt storage bytes encoding. On a root
+                // draw, replace them with valid short and long storage bytes encodings.
+                queue.truncate(queue_before);
+                queued_for_root = queued_before;
+                if depth == 0 {
+                    if let Some(slot) = first_load {
+                        let short_abc = (U256::from_u64(0x616263) << 232) | U256::from_u64(6);
+                        let long_33 = U256::from_u64(67);
+                        for encoded in [short_abc, long_33] {
+                            let change = Change::Stored(slot, encoded);
+                            if !input.already_has(&change) && queued_for_root < MAX_QUEUED {
+                                queue.push((input.with(&change), depth + 1));
+                                queued_for_root += 1;
+                            }
+                        }
+                    }
+                }
                 checked.unsettled += 1;
                 continue;
             }
@@ -994,7 +1651,7 @@ pub(crate) fn watched(
     for entry in entries {
         let mut from = Source::of(entry, &held);
         for _ in 0..runs {
-            let input = drawn_call(code, entries, entry, &mut from);
+            let input = drawn_call(code, entries, entry, &mut from, &[]);
             seen(None);
             run(code, &input, STEPS, None, Some(&mut |m| seen(Some(m))));
         }
@@ -1290,5 +1947,295 @@ mod tests {
         assert_eq!(bytes.len() % 32, 0);
         assert_eq!(U256::from_be_bytes(&bytes[..32]), U256::from_u64(64));
         assert_eq!(encode("uint256[3]", &mut from, &mut well).0.len(), 96);
+    }
+
+    #[test]
+    fn loose_mode_requires_matching_solidity_panic_codes() {
+        let panic = |code_val: u64| {
+            let mut data = vec![0x4e, 0x48, 0x7b, 0x71];
+            data.extend(word(U256::from_u64(code_val)));
+            Effect {
+                ok: false,
+                data,
+                ..Effect::default()
+            }
+        };
+        let empty = Effect {
+            ok: false,
+            data: Vec::new(),
+            ..Effect::default()
+        };
+        let overflow = panic(0x11);
+        let div_zero = panic(0x12);
+        let oob = panic(0x32);
+
+        assert!(same(&overflow, &overflow, true));
+        assert!(same(&overflow, &overflow, false));
+        assert!(!same(&overflow, &div_zero, true));
+        assert!(!same(&overflow, &oob, true));
+        assert!(!same(&div_zero, &oob, true));
+        assert!(same(&empty, &overflow, true));
+        assert!(!same(&empty, &overflow, false));
+    }
+
+    #[test]
+    fn deterministic_precompiles_match_evm_vectors() {
+        assert_eq!(
+            crate::hex::encode(&sha256(b"")),
+            "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            crate::hex::encode(&sha256(b"abc")),
+            "0xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            crate::hex::encode(&ripemd160_evm(b"")),
+            "0x0000000000000000000000009c1185a5c5e9fc54612808977ee8f548b2258d31"
+        );
+        assert_eq!(
+            crate::hex::encode(&ripemd160_evm(b"abc")),
+            "0x0000000000000000000000008eb208f7e05d987a9b044a8e98c6b087f15a0bfc"
+        );
+
+        let mut inp = Vec::new();
+        inp.extend(word(U256::from_u64(1)));
+        inp.extend(word(U256::from_u64(1)));
+        inp.extend(word(U256::from_u64(1)));
+        inp.extend([3u8, 5u8, 13u8]);
+        assert_eq!(modexp(&inp), (true, vec![9u8]));
+
+        let p =
+            crate::hex::decode("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f")
+                .unwrap();
+        let mut big = Vec::new();
+        big.extend(word(U256::from_u64(1)));
+        big.extend(word(U256::from_u64(2)));
+        big.extend(word(U256::from_u64(32)));
+        big.push(2u8);
+        big.extend([0x01u8, 0x00u8]);
+        big.extend(&p);
+        let (ok, out) = modexp(&big);
+        assert!(ok);
+        assert_eq!(U256::from_be_bytes(&out), U256::from_u64(0x1_0000_03d1));
+
+        let mut zero_mod = Vec::new();
+        zero_mod.extend(word(U256::from_u64(1)));
+        zero_mod.extend(word(U256::from_u64(1)));
+        zero_mod.extend(word(U256::from_u64(4)));
+        zero_mod.extend([3u8, 5u8, 0, 0, 0, 0]);
+        assert_eq!(modexp(&zero_mod), (true, vec![0u8; 4]));
+
+        let mut mod_one = Vec::new();
+        mod_one.extend(word(U256::from_u64(1)));
+        mod_one.extend(word(U256::from_u64(0)));
+        mod_one.extend(word(U256::from_u64(1)));
+        mod_one.extend([3u8, 1u8]);
+        assert_eq!(modexp(&mod_one), (true, vec![0u8]));
+    }
+
+    #[test]
+    fn sha256_precompile_call_returns_real_digest_regardless_of_call_opcode() {
+        let make = |opcode: &str, value_push: &str| {
+            let hex = format!(
+                "6261626360e81b6000526020602060036000{value_push}60025a{opcode}5060206020f3"
+            );
+            code(&hex)
+        };
+        let via_static = make("fa", "");
+        let via_call = make("f1", "6000");
+        let report = compare(&via_call, &via_static, &raw(), 8);
+        assert!(report.equal(), "{:?}", report.functions[0].differs);
+
+        let input = Input {
+            calldata: Vec::new(),
+            caller: U256::from_u64(ACTORS[0]),
+            origin: U256::from_u64(ACTORS[0]),
+            value: U256::ZERO,
+            timestamp: U256::from_u64(1_700_000_000),
+            stored: BTreeMap::new(),
+            unset: false,
+            well_formed: true,
+            seed: 1,
+            answers: BTreeMap::new(),
+        };
+        let eff = run(&via_static, &input, STEPS, None, None).effect.unwrap();
+        assert!(eff.ok);
+        assert_eq!(
+            crate::hex::encode(&eff.data),
+            "0xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn adaptive_deepening_reaches_four_chained_guards() {
+        let mut bc = Vec::new();
+        let magics: [(u8, u16); 4] = [
+            (0x04, 0x1111),
+            (0x24, 0x2222),
+            (0x44, 0x3333),
+            (0x64, 0x4444),
+        ];
+        for (off, magic) in magics {
+            let next_pc = (bc.len() + 14) as u8;
+            bc.extend([
+                0x60,
+                off,
+                0x35,
+                0x61,
+                (magic >> 8) as u8,
+                magic as u8,
+                0x14,
+                0x60,
+                next_pc,
+                0x57,
+                0x60,
+                0x00,
+                0x60,
+                0x00,
+                0xfd,
+                0x5b,
+            ]);
+            let jd = (bc.len() - 1) as u8;
+            let len = bc.len();
+            bc[len - 8] = jd;
+        }
+        bc.push(0x00);
+
+        let entry = Entry {
+            selector: Some(0x1234_5678),
+            signature: "guarded(uint256,uint256,uint256,uint256)".to_string(),
+            loose: false,
+            under: None,
+        };
+        let report = compare(&bc, &bc, &[entry], 16);
+        assert!(report.equal());
+        assert!(
+            report.functions[0].returned > 0,
+            "4 chained guards should be reached via adaptive deepening"
+        );
+        assert_eq!(report.functions[0].unproven, None);
+    }
+
+    #[test]
+    fn origin_and_masked_storage_owner_guards_are_reached() {
+        let bc = code("60005473ffffffffffffffffffffffffffffffffffffffff16321460235760006000fd5b00");
+        let entry = Entry {
+            selector: Some(0x8456_cb59),
+            signature: "pause()".to_string(),
+            loose: false,
+            under: None,
+        };
+        let report = compare(&bc, &bc, &[entry], 16);
+        assert!(report.equal());
+        assert!(report.functions[0].returned > 0);
+        assert_eq!(report.functions[0].unproven, None);
+    }
+
+    #[test]
+    fn shifted_bytes4_and_multiword_call_answers_are_mutated_without_truncation() {
+        let bc = code(
+            "6040600060006000600061beef5af150\
+             3d604011603357\
+             60005160e01c63150b7a021415603357\
+             6020516142421415603357\
+             00\
+             5b60006000fd",
+        );
+        let entry = Entry {
+            selector: Some(0xaaaa_1111),
+            signature: "hook()".to_string(),
+            loose: false,
+            under: None,
+        };
+        let report = compare(&bc, &bc, &[entry], 24);
+        assert!(report.equal());
+        assert!(report.functions[0].returned > 0);
+        assert_eq!(report.functions[0].unproven, None);
+    }
+
+    #[test]
+    fn still_well_formed_supports_static_tuples_and_fixed_arrays() {
+        let entry = Entry {
+            selector: Some(0x1111_2222),
+            signature: "submit((address,uint256,uint64,bool))".to_string(),
+            loose: true,
+            under: None,
+        };
+        assert!(still_well_formed(
+            &entry,
+            &Change::Argument(0, U256::from_u64(0xbeef))
+        ));
+        assert!(!still_well_formed(&entry, &Change::Argument(0, U256::MAX)));
+        assert!(still_well_formed(
+            &entry,
+            &Change::Argument(2, U256::from_u64(1_700_000_100))
+        ));
+        assert!(!still_well_formed(
+            &entry,
+            &Change::Argument(2, U256::ONE << 64)
+        ));
+        assert!(still_well_formed(&entry, &Change::Argument(3, U256::ONE)));
+        assert!(!still_well_formed(
+            &entry,
+            &Change::Argument(3, U256::from_u64(2))
+        ));
+    }
+
+    #[test]
+    fn runaway_storage_length_loop_is_shrunk_and_proven() {
+        let bc = code("60005b8060005411156012576001016002565b00");
+        let entry = Entry {
+            selector: Some(0x2222_3333),
+            signature: "sum()".to_string(),
+            loose: false,
+            under: None,
+        };
+        let report = compare(&bc, &bc, &[entry], 8);
+        assert!(report.equal());
+        assert_eq!(report.functions[0].unproven, None);
+        assert!(report.functions[0].returned > 0);
+    }
+
+    #[test]
+    fn timeout_shrinking_prioritizes_length_slot_over_loop_element_slots() {
+        let bc = code("60005b806005541115601957806110000154506001016002565b00");
+        let entry = Entry {
+            selector: Some(0x7f71_3b76),
+            signature: "smallSum()".to_string(),
+            loose: false,
+            under: None,
+        };
+        let report = compare(&bc, &bc, &[entry], 8);
+        assert!(report.equal());
+        assert_eq!(report.functions[0].unproven, None);
+        assert!(report.functions[0].returned > 0);
+        assert!(
+            report.functions[0].unsettled * 3 < report.functions[0].runs,
+            "unsettled={} runs={}",
+            report.functions[0].unsettled,
+            report.functions[0].runs
+        );
+    }
+
+    #[test]
+    fn loose_panic_0x22_does_not_fan_out_and_seeds_valid_storage_bytes() {
+        let original = code("600254600116600a57005b00");
+        let candidate = code(
+            "60025480600116601457\
+             60ff16603e10601f5700\
+             5b60011c602011601f5700\
+             5b7f4e487b7100000000000000000000000000000000000000000000000000000000600052\
+             602260045260246000fd",
+        );
+        let entry = Entry {
+            selector: Some(0xfde0_e7a8),
+            signature: "blob()".to_string(),
+            loose: true,
+            under: None,
+        };
+        let report = compare(&original, &candidate, &[entry], 16);
+        assert!(report.equal(), "{:?}", report.functions[0].differs);
+        assert_eq!(report.functions[0].unproven, None);
+        assert!(report.functions[0].returned > 0);
     }
 }

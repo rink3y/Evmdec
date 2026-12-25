@@ -578,6 +578,9 @@ struct Mem {
     // The places the node being lifted reaches through an old start of free memory.
     loose: Rc<RefCell<Vec<Reached>>>,
     pointer_named: bool,
+    // Lower bound below which allocated blocks never lie under active free-pointer discipline
+    // (0x80 for Solc >= 0.4.22, 0x60 for older Solc, 0 when free-pointer discipline does not hold).
+    first_block: u64,
     // Writes made before this version may be missing from the list.
     wiped: u32,
     sized: Vec<(u32, u64)>,
@@ -631,6 +634,49 @@ fn wild_base(b: ExprId) -> bool {
 }
 
 const FIRST_BLOCK: u64 = 0x80;
+const OLD_SOLC_FIRST_BLOCK: u64 = 0x60;
+
+fn prologue_first_block(prog: &Program) -> u64 {
+    let head = &prog.insns[..prog.insns.len().min(6)];
+    let Some(ms) = head.iter().position(|x| x.opcode == op::MSTORE) else {
+        return 0;
+    };
+    if !(2..=4).contains(&ms) {
+        return 0;
+    }
+    let mut stack: Vec<u64> = Vec::new();
+    for ins in &head[..ms] {
+        if op::is_push(ins.opcode) {
+            let Some(v) = ins.imm.filter(|c| c.fits_u64()).map(|c| c.low_u64()) else {
+                return 0;
+            };
+            stack.push(v);
+        } else if op::is_dup(ins.opcode) {
+            let n = (ins.opcode - 0x7f) as usize;
+            if stack.len() < n {
+                return 0;
+            }
+            stack.push(stack[stack.len() - n]);
+        } else if op::is_swap(ins.opcode) {
+            let n = (ins.opcode - 0x8f) as usize;
+            let l = stack.len();
+            if l <= n {
+                return 0;
+            }
+            stack.swap(l - 1, l - 1 - n);
+        } else {
+            return 0;
+        }
+    }
+    let (Some(off), Some(val)) = (stack.pop(), stack.pop()) else {
+        return 0;
+    };
+    if off == FREE_POINTER && (OLD_SOLC_FIRST_BLOCK..=0x10000).contains(&val) {
+        val.min(FIRST_BLOCK)
+    } else {
+        0
+    }
+}
 
 // A place in memory as a step from what it is worked out from, which is nothing for a
 // fixed place.
@@ -638,9 +684,12 @@ type Reached = (Option<ExprId>, u64);
 
 /* An address that cannot reach the first allocated block is no pointer into one. It picks
 one of the words at fixed places below, so it is held to the range it can take. */
-fn scratch_index(base: ExprId) -> Option<u64> {
+fn scratch_index(base: ExprId, first_block: u64) -> Option<u64> {
+    if first_block == 0 {
+        return None;
+    }
     let most = expr::may_bits(base);
-    (most.fits_u64() && most.low_u64() < FIRST_BLOCK).then(|| most.low_u64())
+    (most.fits_u64() && most.low_u64() < first_block).then(|| most.low_u64())
 }
 
 fn rounded_down(sum: ExprId, low: ExprId) -> Option<Vec<ExprId>> {
@@ -669,10 +718,14 @@ fn rounded_down(sum: ExprId, low: ExprId) -> Option<Vec<ExprId>> {
 }
 
 /* Sound only because an unknown pointer is unsigned and memory never wraps.
-So p + k lies at or above k. It also never points into the scratch area below 0x80,
-unless it is worked out from the call alone, which may point anywhere.
-Code that keeps no free pointer has no blocks of its own to point into. There a computed
-address is an index into the words at fixed places, so it counts as unknown. */
+So p + k lies at or above k. When standard free-pointer discipline holds (`first_block > 0`),
+allocated pointers never point into the reserved area below `first_block` (0x80 for modern Solc,
+0x60 for older Solc), unless worked out from the call alone, which may point anywhere.
+Code that keeps no standard free pointer has no lower bound on unknown pointers. */
+#[allow(
+    clippy::too_many_arguments,
+    reason = "write and read places plus free-pointer discipline parameters"
+)]
 fn may_alias(
     wb: Option<ExprId>,
     woff: u64,
@@ -681,6 +734,7 @@ fn may_alias(
     roff: u64,
     rlen: u64,
     allocates: bool,
+    first_block: u64,
 ) -> bool {
     let unknown = |b: ExprId| !allocates || wild_base(b);
     let w_wild = wb.is_some_and(unknown);
@@ -729,24 +783,26 @@ fn may_alias(
     };
     if w_wild {
         let Some(rbase) = rb else {
-            let anywhere = !allocates || wb.is_some_and(expr::holds_no_pointer);
-            return (anywhere || roff >= 0x80) && roff + rlen > woff;
+            let anywhere = !allocates || first_block == 0 || wb.is_some_and(expr::holds_no_pointer);
+            let rend = roff.saturating_add(rlen);
+            return (anywhere || rend > first_block) && rend > woff;
         };
         if let (false, Some(wbase)) = (r_wild, wb) {
             if let Some(k) = above(wbase, rbase) {
-                return roff + rlen > woff + k;
+                return roff.saturating_add(rlen) > woff.saturating_add(k);
             }
         }
         return true;
     }
     if r_wild {
         let Some(wbase) = wb else {
-            let anywhere = !allocates || rb.is_some_and(expr::holds_no_pointer);
-            return (anywhere || woff >= 0x80) && wlen.is_none_or(|l| woff + l > roff);
+            let anywhere = !allocates || first_block == 0 || rb.is_some_and(expr::holds_no_pointer);
+            return (anywhere || wlen.is_none_or(|l| woff.saturating_add(l) > first_block))
+                && wlen.is_none_or(|l| woff.saturating_add(l) > roff);
         };
         if let Some(rbase) = rb {
             if let Some(k) = above(rbase, wbase) {
-                return wlen.is_none_or(|l| woff + l > roff + k);
+                return wlen.is_none_or(|l| woff.saturating_add(l) > roff.saturating_add(k));
             }
         }
         return true;
@@ -755,9 +811,10 @@ fn may_alias(
 }
 
 impl Mem {
-    fn new(fresh: bool, pointer_named: bool) -> Mem {
+    fn new(fresh: bool, pointer_named: bool, first_block: u64) -> Mem {
         Mem {
             pointer_named,
+            first_block: if pointer_named { first_block } else { 0 },
             wiped: 0,
             sized: Vec::new(),
             capped: Vec::new(),
@@ -795,8 +852,13 @@ impl Mem {
     }
 
     fn note_loose(&self, base: Option<ExprId>, at: u64) {
+        let floor = if self.first_block > 0 {
+            self.first_block
+        } else {
+            FIRST_BLOCK
+        };
         let was_a_start = match base.map(expr::node) {
-            None => at >= FIRST_BLOCK,
+            None => at >= floor,
             Some(Node::MLoad(read, _)) => read == konst_u64(FREE_POINTER),
             Some(_) => false,
         };
@@ -839,8 +901,8 @@ impl Mem {
                 continue;
             }
             let hit = match w.len {
-                Some(wl) => w.off < d + n && d < w.off + wl,
-                None => d + n > w.off,
+                Some(wl) => w.off < d.saturating_add(n) && d < w.off.saturating_add(wl),
+                None => d.saturating_add(n) > w.off,
             };
             if hit {
                 v = v.max(w.gen);
@@ -855,9 +917,12 @@ impl Mem {
     through that same address counts there. */
     fn written_since(&self, off: ExprId, n: u64, version: u32) -> bool {
         let (base, d) = norm_offset(off);
-        let index = |b: Option<ExprId>| b.and_then(scratch_index).is_some();
+        let index =
+            |b: Option<ExprId>| b.and_then(|x| scratch_index(x, self.first_block)).is_some();
         let over = |w: &MemWrite| match w.base == base {
-            true => d.saturating_add(n) > w.off && w.len.is_none_or(|l| d < w.off + l),
+            true => {
+                d.saturating_add(n) > w.off && w.len.is_none_or(|l| d < w.off.saturating_add(l))
+            }
             false => {
                 let fixed = !self.pointer_named && base.is_none();
                 (fixed || index(w.base) || index(base)) && self.reaches(w, base, d, n)
@@ -953,7 +1018,10 @@ impl Mem {
                 return false;
             }
         }
-        let (w_index, r_index) = (w.base.and_then(scratch_index), base.and_then(scratch_index));
+        let (w_index, r_index) = (
+            w.base.and_then(|b| scratch_index(b, self.first_block)),
+            base.and_then(|b| scratch_index(b, self.first_block)),
+        );
         if w_index.is_some() || r_index.is_some() {
             let unknown = |b: ExprId| !self.pointer_named || wild_base(b);
             let span = |b: Option<ExprId>, index: Option<u64>, off: u64, len: Option<u64>| {
@@ -970,15 +1038,24 @@ impl Mem {
                     we.is_none_or(|end| rs < end) && re.is_none_or(|end| ws < end)
                 }
                 (Some((_, end)), None) => {
-                    base.is_some_and(unknown) || end.is_none_or(|end| end > FIRST_BLOCK)
+                    base.is_some_and(unknown) || end.is_none_or(|end| end > self.first_block)
                 }
                 (None, Some((_, end))) => {
-                    w.base.is_some_and(unknown) || end.is_none_or(|end| end > FIRST_BLOCK)
+                    w.base.is_some_and(unknown) || end.is_none_or(|end| end > self.first_block)
                 }
                 (None, None) => true,
             };
         }
-        if !may_alias(w.base, w.off, w.len, base, d, n, self.pointer_named) {
+        if !may_alias(
+            w.base,
+            w.off,
+            w.len,
+            base,
+            d,
+            n,
+            self.pointer_named,
+            self.first_block,
+        ) {
             return false;
         }
         let write_end = match w.base {
@@ -993,6 +1070,34 @@ impl Mem {
             Some(b) => self.most(b).map(|m| d.saturating_add(m).saturating_add(n)),
         };
         !(write_end.is_some_and(|end| end <= d) || read_end.is_some_and(|end| end <= w.off))
+    }
+
+    fn may_overlap(&self, dest: ExprId, src: ExprId, len: Option<u64>) -> bool {
+        if dest == src || len == Some(0) {
+            return false;
+        }
+        let (db, doff) = norm_offset(dest);
+        let (sb, soff) = norm_offset(src);
+        if db == sb {
+            if doff == soff {
+                return false;
+            }
+            return match len {
+                Some(l) => doff < soff.saturating_add(l) && soff < doff.saturating_add(l),
+                None => true,
+            };
+        }
+        let probe = MemWrite {
+            base: db,
+            off: doff,
+            len,
+            val: MVal::Unknown,
+            origin: None,
+            gen: self.gen,
+            span: None,
+            most: db.and_then(|b| self.most(b)),
+        };
+        self.reaches(&probe, sb, soff, len.unwrap_or(u64::MAX / 4))
     }
 
     fn at_most_answer(&self, value: ExprId, stamp: u32) -> bool {
@@ -1246,13 +1351,81 @@ impl Mem {
         val: MVal,
         origin: Option<(usize, usize)>,
     ) {
+        if len == Some(0) {
+            return;
+        }
         let (base, d) = norm_offset(off);
         self.note_loose(base, d);
         if let (None, FREE_POINTER, MVal::Word(end)) = (base, d, &val) {
             self.take_block(*end);
         }
-        // A write that may land on the word free memory is kept in may have moved it.
-        if base.is_some() && may_alias(base, d, len, None, FREE_POINTER, 32, self.pointer_named) {
+        if self.first_block > 0 {
+            if base.is_none() {
+                if d == FREE_POINTER && len == Some(32) {
+                    match &val {
+                        MVal::Word(end) => {
+                            if let Some(c) = expr::as_const(*end) {
+                                if !c.fits_u64() || c.low_u64() < self.first_block {
+                                    self.first_block =
+                                        if c.fits_u64() && c.low_u64() >= OLD_SOLC_FIRST_BLOCK {
+                                            c.low_u64()
+                                        } else {
+                                            0
+                                        };
+                                }
+                            } else if expr::holds_no_pointer(*end) {
+                                let off = match expr::node(*end) {
+                                    Node::Op(op::AND, v) => match expr::as_const(v[1]) {
+                                        Some(m) if (!m).fits_u64() && (!m).low_u64() < 32 => {
+                                            norm_offset(v[0]).1 & m.low_u64()
+                                        }
+                                        _ => norm_offset(*end).1,
+                                    },
+                                    _ => norm_offset(*end).1,
+                                };
+                                if off < self.first_block {
+                                    self.first_block = 0;
+                                }
+                            }
+                        }
+                        _ => self.first_block = 0,
+                    }
+                } else if d < FREE_POINTER + 32
+                    && len.is_none_or(|l| d.saturating_add(l) > FREE_POINTER)
+                {
+                    self.first_block = 0;
+                } else if d < self.first_block
+                    && len.is_none_or(|l| d.saturating_add(l) > OLD_SOLC_FIRST_BLOCK)
+                    && !matches!(val, MVal::Zero)
+                    && !matches!(val, MVal::Word(v) if expr::as_const(v) == Some(U256::ZERO))
+                {
+                    self.first_block = self.first_block.min(OLD_SOLC_FIRST_BLOCK);
+                }
+            } else if may_alias(
+                base,
+                d,
+                len,
+                None,
+                FREE_POINTER,
+                32,
+                self.pointer_named,
+                self.first_block,
+            ) {
+                self.starts.clear();
+                self.first_block = 0;
+            }
+        } else if base.is_some()
+            && may_alias(
+                base,
+                d,
+                len,
+                None,
+                FREE_POINTER,
+                32,
+                self.pointer_named,
+                self.first_block,
+            )
+        {
             self.starts.clear();
         }
         match (base, len) {
@@ -1266,13 +1439,24 @@ impl Mem {
             _ => self.touched.borrow_mut().anywhere = true,
         }
         if let Some(l) = len {
-            self.writes.retain(|w| {
-                !(w.base == base && w.len.is_some_and(|wl| w.off >= d && w.off + wl <= d + l))
-            });
+            if let Some(end) = d.checked_add(l) {
+                self.writes.retain(|w| {
+                    !(w.base == base
+                        && w.len
+                            .and_then(|wl| w.off.checked_add(wl))
+                            .is_some_and(|wend| w.off >= d && wend <= end))
+                });
+            }
         }
-        if self.writes.len() > MAX_TRACKED_WRITES {
+        if self.writes.len() >= MAX_TRACKED_WRITES {
             self.remember_start();
-            self.writes.drain(..64);
+            let drain = 64.min(self.writes.len());
+            let evicted_same_gen = self.writes[..drain].iter().any(|w| w.gen > self.gen);
+            if evicted_same_gen {
+                self.writes.clear();
+            } else {
+                self.writes.drain(..drain);
+            }
             self.fresh = false;
             self.clobber_gen = self.gen + 1;
             self.wiped = self.clobber_gen;
@@ -1684,6 +1868,7 @@ impl Mem {
         self.starts.retain(|name| theirs.contains(name));
         let fresh_before = self.fresh;
         let gen_before = self.gen;
+        let first_block_before = self.first_block;
         let same = |a: &MemWrite, b: &MemWrite| {
             a.base == b.base
                 && a.off == b.off
@@ -1694,6 +1879,7 @@ impl Mem {
         };
         let identical = self.gen == other.gen
             && self.wiped == other.wiped
+            && self.first_block == other.first_block
             && self.sized == other.sized
             && self.capped == other.capped
             && self.below == other.below
@@ -1710,6 +1896,7 @@ impl Mem {
         if identical {
             return false;
         }
+        self.first_block = self.first_block.min(other.first_block);
         let pointer = self.free_pointer_now();
         let pointer = (pointer == other.free_pointer_now()).then_some(pointer);
         type Place = (Option<ExprId>, u64, Option<u64>);
@@ -1846,6 +2033,7 @@ impl Mem {
             || fresh_before != self.fresh
             || gen_before != self.gen
             || wiped_before != self.wiped
+            || first_block_before != self.first_block
             || sized_before != self.sized.len()
             || bounds_before != self.below.len()
             || taken_before != self.taken.len()
@@ -2264,7 +2452,11 @@ fn simple(e: &ExprId) -> bool {
     let local = |x: &Node| {
         matches!(
             x,
-            Node::Var(_) | Node::IntRet(..) | Node::CallResult(_) | Node::Unknown(_)
+            Node::Var(_)
+                | Node::IntRet(..)
+                | Node::CallResult(_)
+                | Node::Unknown(_)
+                | Node::Env(op::MSIZE, _)
         )
     };
     expr::size(*e) <= 64 && !expr::contains(*e, &local)
@@ -2308,10 +2500,15 @@ struct Entry {
 impl<'a> Lifter<'a> {
     fn started(&self, initial: Option<(Vec<ExprId>, bool)>) -> State {
         let (init_stack, fresh) = initial.unwrap_or((Vec::new(), self.root));
+        let first_block = if self.free_pointer {
+            prologue_first_block(self.prog)
+        } else {
+            0
+        };
         State {
             stack: init_stack,
             args_used: 0,
-            mem: Mem::new(fresh, self.free_pointer),
+            mem: Mem::new(fresh, self.free_pointer, first_block),
             storage: Vec::new(),
             version: 0,
             sgen: 0,
@@ -2974,7 +3171,10 @@ impl<'a> Lifter<'a> {
                 }
                 op::JUMPDEST => {}
                 op::PC => st.stack.push(konst_u64(ins.pc as u64)),
-                op::MSIZE => st.stack.push(expr::env_seq(o)),
+                op::MSIZE => {
+                    let seq = site_seq(ins.pc, hidden.copies[nid]).saturating_add(1);
+                    st.stack.push(expr::intern(Node::Env(o, seq)));
+                }
                 op::GAS => {
                     let left = expr::env_seq(o);
                     /* The gas left is read here and may be used much later. The mark
@@ -4233,6 +4433,15 @@ fn without_still_read(
     if hidden.is_empty() {
         return hidden;
     }
+    let uses_msize = lnodes.iter().flatten().any(|ln| {
+        node_exprs(ln)
+            .into_iter()
+            .chain(ln.exit_stack.iter().copied())
+            .any(|e| expr::contains(e, &|n| matches!(n, Node::Env(op::MSIZE, _))))
+    });
+    if uses_msize {
+        return HashSet::new();
+    }
     let reads_any = |ln: &LNode| !raw_reads(&ln.stmts, &ln.term, readers).is_empty();
     if !lnodes.iter().flatten().any(reads_any) {
         return hidden;
@@ -4580,8 +4789,14 @@ fn apply_mcopy(
     let l = expr::as_const(len)
         .and_then(|v| v.as_usize())
         .map(|v| v as u64);
-    if let Some(l) = l {
+    if l == Some(0) || dest == src {
+        st.mem.tick();
+        st.version = st.mem.gen;
+        return;
+    }
+    if let Some(l) = l.filter(|l| *l <= 1024) {
         if let Some((words, tail)) = st.mem.read_region(src, l, st.version) {
+            let overlap = st.mem.may_overlap(dest, src, Some(l));
             let mut i = 0u64;
             for (k, w) in words.iter().enumerate() {
                 let is_tail = tail > 0 && k == words.len() - 1;
@@ -4595,16 +4810,37 @@ fn apply_mcopy(
                 }
             }
             if tail > 0 {
-                st.mem.store(
-                    expr::add_const(dest, U256::from(i)),
-                    Some(tail as u64),
-                    MVal::Copy(op::MCOPY, expr::add_const(src, U256::from(i)), None),
-                );
+                if overlap {
+                    let tail_word = *words.last().expect("tail word");
+                    for k in 0..u64::from(tail) {
+                        let shift = 8 * (u64::from(tail) - 1 - k);
+                        let shifted = if shift > 0 {
+                            op2(op::SHR, konst_u64(shift), tail_word)
+                        } else {
+                            tail_word
+                        };
+                        let byte = op2(op::AND, shifted, konst_u64(0xff));
+                        st.mem.store(
+                            expr::add_const(dest, U256::from(i + k)),
+                            Some(1),
+                            MVal::Byte(byte),
+                        );
+                    }
+                } else {
+                    st.mem.store(
+                        expr::add_const(dest, U256::from(i)),
+                        Some(tail as u64),
+                        MVal::Copy(op::MCOPY, expr::add_const(src, U256::from(i)), None),
+                    );
+                }
             }
-        } else {
-            st.mem
-                .store_copy(dest, len, MVal::Copy(op::MCOPY, src, None), origin);
+            st.mem.tick();
+            st.version = st.mem.gen;
+            return;
         }
+    }
+    if st.mem.may_overlap(dest, src, l) {
+        st.mem.store_from(dest, l, MVal::Unknown, origin);
     } else {
         st.mem
             .store_copy(dest, len, MVal::Copy(op::MCOPY, src, None), origin);
@@ -5265,5 +5501,192 @@ mod tests {
             .collect();
         assert_eq!(sites.len(), 2);
         assert_ne!(sites[0], sites[1]);
+    }
+
+    #[test]
+    fn may_alias_respects_free_pointer_discipline_and_boundaries() {
+        let ptr = expr::arg(0);
+        assert!(!may_alias(
+            Some(ptr),
+            0,
+            Some(32),
+            None,
+            0x60,
+            32,
+            true,
+            0x80
+        ));
+        assert!(may_alias(
+            Some(ptr),
+            0,
+            Some(32),
+            None,
+            0x70,
+            32,
+            true,
+            0x80
+        ));
+        assert!(may_alias(
+            Some(ptr),
+            0,
+            Some(32),
+            None,
+            0x80,
+            32,
+            true,
+            0x80
+        ));
+
+        assert!(!may_alias(
+            Some(ptr),
+            0,
+            Some(32),
+            None,
+            0x40,
+            32,
+            true,
+            0x60
+        ));
+        assert!(may_alias(
+            Some(ptr),
+            0,
+            Some(32),
+            None,
+            0x60,
+            32,
+            true,
+            0x60
+        ));
+
+        assert!(may_alias(Some(ptr), 0, Some(32), None, 0x00, 32, true, 0));
+        assert!(may_alias(Some(ptr), 0, Some(32), None, 0x40, 32, true, 0));
+
+        let mut mem = Mem::new(true, true, FIRST_BLOCK);
+        assert_eq!(mem.first_block, 0x80);
+        // Solc ABI decoders fold mload(0x40) to 0x80, so add(0x80, ...) keeps discipline.
+        let bumped = op2(op::ADD, konst_u64(0x80), expr::calldataload(konst_u64(4)));
+        mem.store(konst_u64(FREE_POINTER), Some(32), MVal::Word(bumped));
+        assert_eq!(mem.first_block, 0x80);
+        mem.store(konst_u64(0x60), Some(32), MVal::Word(konst_u64(1)));
+        assert_eq!(mem.first_block, 0x60);
+        mem.store(
+            konst_u64(FREE_POINTER),
+            Some(32),
+            MVal::Word(expr::env_seq(op::MSIZE)),
+        );
+        assert_eq!(mem.first_block, 0);
+    }
+
+    #[test]
+    fn overlapping_mcopy_does_not_produce_stale_copied_word() {
+        let mut st = State {
+            stack: Vec::new(),
+            args_used: 0,
+            mem: Mem::new(true, true, FIRST_BLOCK),
+            storage: Vec::new(),
+            version: 0,
+            sgen: 0,
+            called: false,
+            returned: 0,
+        };
+        let w0 = U256::from_u64(0x1122_3344_5566_7788);
+        let w1 = U256::from_u64(0x99aa_bbcc_ddee_ff00) << 192;
+        st.mem
+            .store(konst_u64(0x80), Some(32), MVal::Word(konst(w0)));
+        st.mem
+            .store(konst_u64(0xa0), Some(32), MVal::Word(konst(w1)));
+        st.mem.tick();
+        st.version = st.mem.gen;
+
+        apply_mcopy(
+            &mut st,
+            konst_u64(0x90),
+            konst_u64(0x80),
+            konst_u64(40),
+            None,
+        );
+        assert_eq!(st.mem.load_word(konst_u64(0x90), st.version), konst(w0));
+        let tail = st.mem.load_bytes(konst_u64(0xb0), 8, st.version);
+        assert_eq!(tail, Some(konst(U256::from_u64(0x99aa_bbcc_ddee_ff00))));
+
+        let mut st2 = State {
+            stack: Vec::new(),
+            args_used: 0,
+            mem: Mem::new(false, true, FIRST_BLOCK),
+            storage: Vec::new(),
+            version: 0,
+            sgen: 0,
+            called: true,
+            returned: 0,
+        };
+        apply_mcopy(
+            &mut st2,
+            konst_u64(0x90),
+            konst_u64(0x80),
+            konst_u64(0x40),
+            None,
+        );
+        let read = st2.mem.load_word(konst_u64(0xa0), st2.version);
+        assert!(
+            matches!(expr::node(read), Node::MLoad(at, _) if at == konst_u64(0xa0)),
+            "overlapping MCOPY must fall back to MLoad, got {:?}",
+            expr::node(read)
+        );
+
+        apply_mcopy(
+            &mut st2,
+            konst_u64(0xc0),
+            konst_u64(0x80),
+            konst_u64(0x40),
+            None,
+        );
+        let disjoint = st2.mem.load_word(konst_u64(0xc0), st2.version);
+        assert!(
+            matches!(expr::node(disjoint), Node::CopiedWord(op::MCOPY, at, _) if at == konst_u64(0x80))
+        );
+    }
+
+    #[test]
+    fn eviction_invalidates_freshness_and_stale_mload_values() {
+        let mut mem = Mem::new(true, true, FIRST_BLOCK);
+        mem.store(konst_u64(0x80), Some(32), MVal::Word(konst_u64(0xdead)));
+        mem.tick();
+        for i in 1..70u64 {
+            mem.store(
+                konst_u64(0x200 + i * 32),
+                Some(32),
+                MVal::Word(konst_u64(i)),
+            );
+            mem.tick();
+        }
+        // Kept past the 64-entry drain window so current() must reject it via wiped.
+        let stale_read = expr::intern(Node::MLoad(konst_u64(0x80), 1));
+        mem.store(konst_u64(0x100), Some(32), MVal::Word(stale_read));
+        mem.tick();
+        for i in 70..(MAX_TRACKED_WRITES as u64 + 10) {
+            mem.store(
+                konst_u64(0x200 + i * 32),
+                Some(32),
+                MVal::Word(konst_u64(i)),
+            );
+            mem.tick();
+        }
+        assert!(!mem.fresh);
+        let r80 = mem.load_word(konst_u64(0x80), mem.gen);
+        assert!(matches!(expr::node(r80), Node::MLoad(at, _) if at == konst_u64(0x80)));
+        let r100 = mem.load_word(konst_u64(0x100), mem.gen);
+        assert!(matches!(expr::node(r100), Node::MLoad(at, _) if at == konst_u64(0x100)));
+    }
+
+    #[test]
+    fn msize_preserves_preceding_mstores_from_being_hidden() {
+        let stmts = statements("6001610200526020610200a05960005500");
+        let has_mstore = stmts.iter().any(|s| {
+            matches!(
+                s,
+                Stmt::MStore { off, .. } if expr::as_const(*off) == Some(U256::from_u64(0x0200))
+            )
+        });
+        assert!(has_mstore, "MStore before MSIZE must not be hidden");
     }
 }

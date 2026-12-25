@@ -368,12 +368,30 @@ impl Checked {
                 told.extend(self.ops.get(&e).into_iter().flatten());
                 told.extend(self.product_limit(e).into_iter().flatten());
             }
-            if quotient {
+            if matches!(o, op::DIV | op::MOD | op::SMOD)
+                || (o == op::SDIV && (self.ops.contains_key(&e) || sdiv_no_min_overflow(&v)))
+            {
                 told.extend(self.divisors.get(&v[1]).into_iter().flatten());
             }
         }
         told
     }
+}
+
+fn is_power_of_two_shift(x: ExprId) -> bool {
+    match expr::node(x) {
+        Node::Const(c) => c.is_power_of_two(),
+        Node::Op(op::EXP, v) => expr::as_const(v[0]).is_some_and(|c| c.is_power_of_two()),
+        _ => false,
+    }
+}
+
+// Solidity 0.8 signed division also panics on INT_MIN / -1 where EVM wraps.
+fn sdiv_no_min_overflow(v: &[ExprId]) -> bool {
+    let min_i256 = U256::ONE << 255;
+    expr::as_const(v[1]).is_some_and(|c| !c.is_zero() && c != U256::MAX)
+        || is_power_of_two_shift(v[1])
+        || expr::as_const(v[0]).is_some_and(|c| c != min_i256)
 }
 
 fn tested(set: &mut HashMap<ExprId, Vec<Site>>, e: ExprId, site: Option<Site>) {
@@ -546,6 +564,9 @@ fn older_limit_tested(found: &mut Checked, sides: &Sides) {
         };
         let extended = || sign_extended_to(x, bits) && sign_extended_to(z, bits);
         for sum in [expr::op2(o, x, z), expr::op2(o, z, x)] {
+            if o == op::ADD && !matches!(expr::node(sum), Node::Op(op::ADD, _)) {
+                continue;
+            }
             if signed && (bits == 256 || extended()) {
                 tested(&mut found.ops, sum, site);
                 found.signed.entry(sum).or_insert(bits);
@@ -577,7 +598,7 @@ fn number_tested(found: &mut Checked, sides: &Sides, c: U256, code: u64) {
             found.narrow.entry(stepped).or_insert(c.bits());
         }
     }
-    if (!c).is_low_mask() {
+    if !fails_above && (!c).is_low_mask() {
         tested(
             &mut found.ops,
             expr::op2(op::SUB, x, expr::konst_u64(1)),
@@ -608,6 +629,9 @@ fn number_tested(found: &mut Checked, sides: &Sides, c: U256, code: u64) {
                 continue;
             }
             let sum = expr::op2(op::ADD, x, expr::konst(top.wrapping_sub(c)));
+            if !matches!(expr::node(sum), Node::Op(op::ADD, _)) {
+                continue;
+            }
             tested(&mut found.ops, sum, site);
             if bytes < 32 {
                 found.narrow.entry(sum).or_insert(8 * bytes);
@@ -673,7 +697,7 @@ pub fn checked_ops(l: &Lifted) -> Checked {
                         let difference = expr::op2(op::SUB, x, y);
                         let taken =
                             matches!(expr::node(difference), Node::Op(op::SUB, d) if d[0] == x);
-                        if taken && !signed {
+                        if taken && !signed && !fails_above {
                             tested(&mut found.ops, difference, site);
                         }
                         older_limit_tested(&mut found, &sides);
@@ -1048,24 +1072,28 @@ impl Names {
                 self.layout == MappingLayout::Vyper && divisor.is_some_and(|d| !expr::is_const(d));
             return bare.then_some(Arithmetic::Untested);
         };
-        // Multiplying or dividing by a power of two moves bits. It is how a field is packed.
-        let shift = |x: ExprId| match expr::node(x) {
-            Node::Const(c) => c.is_power_of_two(),
-            Node::Op(op::EXP, v) => expr::as_const(v[0]).is_some_and(|c| c.is_power_of_two()),
-            _ => false,
-        };
         let (tested, safe) = match expr::node(e) {
             Node::Op(op::ADD | op::SUB, _) => (checked.ops.contains_key(&e), false),
             // The bits moved have to stay in the word, or the product is cut where a
             // tested one would fail.
             Node::Op(op::MUL, v) => (
                 checked.ops.contains_key(&e) || checked.product_limit(e).is_some(),
-                v.iter().any(|x| shift(*x)) && expr::value_bits(e) < 256,
+                v.iter().any(|x| is_power_of_two_shift(*x)) && expr::value_bits(e) < 256,
             ),
-            Node::Op(op::DIV | op::SDIV | op::MOD | op::SMOD, v) => (
+            Node::Op(op::DIV | op::MOD | op::SMOD, v) => (
                 checked.ops.contains_key(&e) || checked.divisors.contains_key(&v[1]),
-                expr::as_const(v[1]).is_some_and(|c| !c.is_zero()) || shift(v[1]),
+                expr::as_const(v[1]).is_some_and(|c| !c.is_zero()) || is_power_of_two_shift(v[1]),
             ),
+            Node::Op(op::SDIV, v) => {
+                let no_min_overflow = sdiv_no_min_overflow(&v);
+                (
+                    checked.ops.contains_key(&e)
+                        || (no_min_overflow && checked.divisors.contains_key(&v[1])),
+                    no_min_overflow
+                        && (expr::as_const(v[1]).is_some_and(|c| !c.is_zero())
+                            || is_power_of_two_shift(v[1])),
+                )
+            }
             /* A compiler tests a power of a number it knows by holding the exponent to a
             limit, and any other power in a loop of products. The bare instruction with
             no limit on its exponent is a power nobody tested. */
@@ -1095,17 +1123,22 @@ impl Names {
             Node::Env(op::MSIZE, _) => true,
             _ => false,
         };
-        known || block_ref(e, self).is_some()
+        known || (expr::as_const(e).is_none_or(|c| c.bits() <= 32) && block_ref(e, self).is_some())
     }
 
     fn stays_in_a_word(&self, e: ExprId) -> bool {
         let small = |x: &ExprId| expr::value_bits(*x) <= 128;
+        let small_step = |x: &ExprId| expr::as_const(*x).is_some_and(|c| c.bits() <= 64);
         let held = self.offsets.slots.contains(&e);
         match expr::node(e) {
             Node::Op(op::ADD, v) => {
-                held || v.iter().any(|x| self.in_memory(*x)) || v.iter().all(small)
+                (held && v.iter().any(small_step))
+                    || v.iter().any(|x| self.in_memory(*x))
+                    || v.iter().all(small)
             }
-            Node::Op(op::SUB, v) => held || v.iter().any(|x| self.in_memory(*x)),
+            Node::Op(op::SUB, v) => {
+                (held && small_step(&v[1])) || v.iter().any(|x| self.in_memory(*x))
+            }
             _ => false,
         }
     }
@@ -1179,8 +1212,10 @@ impl Names {
         };
         let mut sites = checked.ops.get(&e).cloned().unwrap_or_default();
         sites.extend(checked.product_limit(e).into_iter().flatten());
-        if let Node::Op(op::DIV | op::SDIV | op::MOD | op::SMOD, v) = expr::node(e) {
-            sites.extend(checked.divisors.get(&v[1]).into_iter().flatten());
+        if let Node::Op(o @ (op::DIV | op::SDIV | op::MOD | op::SMOD), v) = expr::node(e) {
+            if o != op::SDIV || checked.ops.contains_key(&e) || sdiv_no_min_overflow(&v) {
+                sites.extend(checked.divisors.get(&v[1]).into_iter().flatten());
+            }
         }
         sites
     }
@@ -1826,15 +1861,24 @@ fn written_range(s: &Stmt) -> Option<(u64, u64)> {
     }
 }
 
+fn has_msize(s: &Stmt) -> bool {
+    let is_msize = |n: &Node| matches!(n, Node::Env(op::MSIZE, _));
+    crate::lift::stmt_exprs(s)
+        .iter()
+        .any(|e| expr::contains(*e, &is_msize))
+}
+
 fn reads_memory(s: &Stmt) -> bool {
     match s {
         Stmt::MStore { .. } | Stmt::SStore { .. } | Stmt::Assign { .. } | Stmt::Drop(_) => {
             // A word copied from call data or code is fixed by its source.
             // Only one copied from memory depends on what memory held.
             let from_memory = |n: &Node| matches!(n, Node::CopiedWord(op::MCOPY, ..));
+            let is_msize = |n: &Node| matches!(n, Node::Env(op::MSIZE, _));
             crate::lift::stmt_exprs(s).iter().any(|e| {
                 expr::holds(*e, kind::MLOAD | kind::KECCAK_MEM)
                     || (expr::holds(*e, kind::COPIED_WORD) && expr::contains(*e, &from_memory))
+                    || expr::contains(*e, &is_msize)
             })
         }
         Stmt::Copy { kind, .. } => *kind == op::MCOPY,
@@ -1906,6 +1950,9 @@ pub fn on_node(places: &HashSet<(usize, usize)>, node: usize) -> HashSet<usize> 
 }
 
 pub fn dead_memory_stores(stmts: &[Stmt], put_back: &HashSet<usize>) -> HashSet<usize> {
+    if stmts.iter().any(has_msize) {
+        return HashSet::new();
+    }
     let mut dead = HashSet::new();
     let reads: Vec<bool> = stmts.iter().map(reads_memory).collect();
     let ranges: Vec<Option<(u64, u64)>> = stmts.iter().map(written_range).collect();
@@ -2207,7 +2254,23 @@ fn shown_as(e: ExprId, n: &Names) -> TextType {
         return TextType::Short;
     }
     match expr::node(e) {
-        Node::Op(op::SDIV | op::SMOD | op::SAR, _) => TextType::Signed(256),
+        Node::Op(op::SDIV | op::SMOD, v) => {
+            let signed_bits = |x: ExprId| {
+                if expr::is_const(x) {
+                    return 0;
+                }
+                match shown_as(x, n) {
+                    TextType::Signed(bits) => bits,
+                    _ => 256,
+                }
+            };
+            let bits = signed_bits(v[0]).max(signed_bits(v[1]));
+            TextType::Signed(if bits == 0 { 256 } else { bits })
+        }
+        Node::Op(op::SAR, v) => match shown_as(v[1], n) {
+            TextType::Signed(bits) => TextType::Signed(bits),
+            _ => TextType::Signed(256),
+        },
         Node::Op(op::SIGNEXTEND, v) => match expr::as_const(v[0]) {
             Some(k) if k < U256::from_u64(31) => TextType::Signed(8 * (k.low_u64() as u32 + 1)),
             _ => TextType::Word,
@@ -2233,22 +2296,123 @@ fn sharing(key: ExprId, n: &Names) -> Vec<(u32, u32, &String, &str)> {
     all
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MemberSubfield<'a> {
+    byte_offset: u32,
+    bits: u32,
+    name: &'a str,
+}
+
+struct PackedMember<'a> {
+    prefix: String,
+    fields: Vec<MemberSubfield<'a>>,
+}
+
+// A packed struct slot declares sub-fields instead of the whole-slot member name.
+fn sharing_member(key: ExprId, n: &Names) -> Option<PackedMember<'_>> {
+    if n.member_fields.is_empty() || n.memory == Memory::Framed {
+        return None;
+    }
+    let (root, offset, member) = struct_member(key, n)?;
+    let mut fields: Vec<MemberSubfield<'_>> = n
+        .member_fields
+        .iter()
+        .filter(|((r, o, _, _), name)| *r == root && *o == offset && *name != member)
+        .map(|((_, _, byte_offset, bits), name)| MemberSubfield {
+            byte_offset: *byte_offset,
+            bits: *bits,
+            name: name.as_str(),
+        })
+        .collect();
+    if fields.is_empty() {
+        return None;
+    }
+    fields.sort_unstable();
+    let whole = fmt_slot(key, n, SlotSpace::Persistent);
+    let prefix = whole.strip_suffix(member.as_str())?.to_string();
+    Some(PackedMember { prefix, fields })
+}
+
+fn member_field_ty(bits: u32) -> String {
+    match bits {
+        1 => "bool".to_string(),
+        160 => "address".to_string(),
+        b if b.is_multiple_of(8) => format!("uint{b}"),
+        b => format!("uint{}", b.div_ceil(8) * 8),
+    }
+}
+
+fn single_member_ty(key: ExprId, n: &Names) -> Option<String> {
+    if n.member_fields.is_empty() || n.memory == Memory::Framed {
+        return None;
+    }
+    let (root, offset, member) = struct_member(key, n)?;
+    let mut narrow_bits: Option<u32> = None;
+    for ((r, o, byte_off, bits), name) in &n.member_fields {
+        if *r == root && *o == offset {
+            if name != member {
+                return None;
+            }
+            if *byte_off == 0 {
+                if *bits == 1 {
+                    return Some("bool".to_string());
+                }
+                narrow_bits = Some(narrow_bits.map_or(*bits, |b| b.min(*bits)));
+            }
+        }
+    }
+    narrow_bits.map(member_field_ty)
+}
+
 /* A slot several variables share has no name of its own in a file. Read whole it is the
 variables side by side, and a write of the whole word is a write to each of them. */
 fn whole_packed(key: ExprId, n: &Names) -> Option<String> {
-    let word = |(offset, _, name, ty): &(u32, u32, &String, &str)| {
-        let number = match *ty {
-            "bool" => format!("({name} ? 1 : 0)"),
-            "address" => format!("uint256(uint160({name}))"),
-            _ => format!("uint256({name})"),
+    let shared = sharing(key, n);
+    if !shared.is_empty() {
+        let word = |(offset, bits, name, ty): &(u32, u32, &String, &str)| {
+            let number = match *ty {
+                "bool" => format!("uint256({name} ? 1 : 0)"),
+                "address" => format!("uint256(uint160({name}))"),
+                ty if ty.starts_with("int") && *bits < 256 => {
+                    format!("uint256(uint{bits}({name}))")
+                }
+                ty if ty.starts_with("bytes") && *bits < 256 => {
+                    format!("uint256(uint{bits}({name}))")
+                }
+                _ => format!("uint256({name})"),
+            };
+            match offset {
+                0 => number,
+                _ => format!("{number} << {}", 8 * offset),
+            }
         };
-        match offset {
+        let parts: Vec<String> = shared.iter().map(word).collect();
+        return Some(format!("({})", parts.join(" | ")));
+    }
+    let packed = sharing_member(key, n)?;
+    let word = |field: &MemberSubfield<'_>| {
+        let full = format!("{}{}", packed.prefix, field.name);
+        let number = match field.bits {
+            1 => format!("uint256({full} ? 1 : 0)"),
+            160 => format!("uint256(uint160({full}))"),
+            _ => format!("uint256({full})"),
+        };
+        match field.byte_offset {
             0 => number,
-            _ => format!("{number} << {}", 8 * offset),
+            offset => format!("{number} << {}", 8 * offset),
         }
     };
-    let parts: Vec<String> = sharing(key, n).iter().map(word).collect();
-    (!parts.is_empty()).then(|| format!("({})", parts.join(" | ")))
+    let parts: Vec<String> = packed.fields.iter().map(word).collect();
+    Some(format!("({})", parts.join(" | ")))
+}
+
+pub fn fmt_slot_read(key: ExprId, n: &Names, space: SlotSpace) -> String {
+    if space == SlotSpace::Persistent && n.memory != Memory::Framed {
+        if let Some(packed) = whole_packed(key, n) {
+            return packed;
+        }
+    }
+    fmt_slot(key, n, space)
 }
 
 fn packed_store(key: ExprId, val: ExprId, n: &Names) -> Option<String> {
@@ -2257,7 +2421,8 @@ fn packed_store(key: ExprId, val: ExprId, n: &Names) -> Option<String> {
     /* The word is worked out once, before any of the variables is given its part. Worked
     out again for each, it would read the variables the line has already written. */
     let held = format!("word_{first}");
-    let plain = expr::is_const(val) || n.temp_of.borrow().contains_key(&val);
+    let plain =
+        expr::as_const(val).is_some_and(|c| c.is_zero()) || n.temp_of.borrow().contains_key(&val);
     let whole = match plain {
         true => fmt_prec(val, P_SHIFT + 1, n),
         false => held.clone(),
@@ -2272,11 +2437,45 @@ fn packed_store(key: ExprId, val: ExprId, n: &Names) -> Option<String> {
             "bool" => format!("uint8({part}) != 0"),
             "address" => format!("address(uint160({part}))"),
             "" => format!("uint{bits}({part})"),
+            ty if ty.starts_with("int") && *bits < 256 => format!("{ty}(uint{bits}({part}))"),
+            ty if ty.starts_with("bytes") && *bits < 256 => format!("{ty}(uint{bits}({part}))"),
             ty => format!("{ty}({part})"),
         };
         format!("{name} = {value};")
     };
     let writes: Vec<String> = shared.iter().map(given).collect();
+    let writes = writes.join(" ");
+    Some(match plain {
+        true => writes,
+        false => format!("{{ uint256 {held} = {}; {writes} }}", fmt_number(val, 0, n)),
+    })
+}
+
+fn packed_member_store(key: ExprId, val: ExprId, n: &Names) -> Option<String> {
+    let packed = sharing_member(key, n)?;
+    let first = packed.fields.first()?.name;
+    let held = format!("word_{first}");
+    let plain =
+        expr::as_const(val).is_some_and(|c| c.is_zero()) || n.temp_of.borrow().contains_key(&val);
+    let whole = match plain {
+        true => fmt_prec(val, P_SHIFT + 1, n),
+        false => held.clone(),
+    };
+    let given = |field: &MemberSubfield<'_>| {
+        let part = match (field.byte_offset, plain) {
+            (0, true) => fmt_expr(val, n),
+            (0, false) => whole.clone(),
+            (offset, _) => format!("{whole} >> {}", 8 * offset),
+        };
+        let value = match field.bits {
+            1 => format!("uint8({part}) != 0"),
+            160 => format!("address(uint160({part}))"),
+            b if b.is_multiple_of(8) => format!("uint{b}({part})"),
+            b => format!("uint{}({part})", b.div_ceil(8) * 8),
+        };
+        format!("{}{} = {value};", packed.prefix, field.name)
+    };
+    let writes: Vec<String> = packed.fields.iter().map(given).collect();
     let writes = writes.join(" ");
     Some(match plain {
         true => writes,
@@ -2435,13 +2634,42 @@ fn as_type(ty: &str, e: ExprId, n: &Names) -> String {
         _ if declared_type(e, n) == Some(ty) && !held_as_word(e, n) => fmt_expr(e, n),
         _ => made().unwrap_or_else(|| match ty {
             _ if ty.starts_with("int") && matches!(shown_as(e, n), TextType::Signed(_)) => {
-                format!("{ty}({})", fmt_expr(e, n))
+                let text = fmt_expr(e, n);
+                if held_as_word(e, n) {
+                    match ty {
+                        "int256" | "int" => format!("int256({text})"),
+                        _ => format!("{ty}(int256({text}))"),
+                    }
+                } else {
+                    format!("{ty}({text})")
+                }
             }
-            "int256" | "int" => format!("int256({})", fmt_number(e, 0, n)),
-            _ if sized("int") => format!("{ty}(int256({}))", fmt_number(e, 0, n)),
-            "bytes32" => format!("bytes32({})", fmt_number(e, 0, n)),
-            _ if sized("bytes") => format!("{ty}(bytes32({}))", fmt_number(e, 0, n)),
-            _ => format!("{ty}({})", fmt_unsigned(e, n)),
+            "int256" | "int" => match expr::as_const(e) {
+                Some(c) if c.bits() >= 256 => format!("int256(uint256({}))", fmt_number(e, 0, n)),
+                _ => format!("int256({})", fmt_number(e, 0, n)),
+            },
+            _ if sized("int") => match expr::as_const(e) {
+                Some(c) if c.bits() >= 256 => {
+                    format!("{ty}(int256(uint256({})))", fmt_number(e, 0, n))
+                }
+                _ => format!("{ty}(int256({}))", fmt_number(e, 0, n)),
+            },
+            "bytes32" => match expr::as_const(e) {
+                Some(c) if c.is_zero() => "bytes32(0)".to_string(),
+                Some(c) => format!("bytes32({})", c.to_hex_padded(32)),
+                None => format!("bytes32({})", fmt_number(e, 0, n)),
+            },
+            _ if sized("bytes") => match expr::as_const(e) {
+                Some(c) if c.is_zero() => format!("{ty}(0)"),
+                Some(c) => format!("{ty}(bytes32({}))", c.to_hex_padded(32)),
+                None => format!("{ty}(bytes32({}))", fmt_number(e, 0, n)),
+            },
+            _ => match (expr::as_const(e), width_of(ty)) {
+                (Some(c), Some(bits)) if c.bits() > bits => {
+                    format!("{ty}(uint256({}))", fmt_unsigned(e, n))
+                }
+                _ => format!("{ty}({})", fmt_unsigned(e, n)),
+            },
         }),
     }
 }
@@ -2998,7 +3226,13 @@ fn fmt_signed(e: ExprId, n: &Names) -> String {
         return fmt_int_const(c);
     }
     match shown_as(e, n) {
-        TextType::Signed(_) => fmt_prec(e, P_UNARY, n),
+        TextType::Signed(_) => {
+            let text = fmt_prec(e, P_UNARY, n);
+            match held_as_word(e, n) {
+                true => format!("int256({text})"),
+                false => text,
+            }
+        }
         _ => format!("int256({})", fmt_number(e, 0, n)),
     }
 }
@@ -3249,7 +3483,108 @@ fn slot_name(s: U256, n: &Names, space: SlotSpace) -> String {
 fn base_name(e: ExprId, n: &Names, space: SlotSpace) -> String {
     match expr::as_const(e) {
         Some(c) if array_element(c).is_none() => slot_name(c, n, space),
-        _ => fmt_slot(e, n, space),
+        _ => fmt_slot_no_len(e, n, space),
+    }
+}
+
+fn strip_mapping_layers(mut ty: &str, mut depth: usize) -> Option<&str> {
+    while depth > 0 {
+        let rest = ty.strip_prefix("mapping(")?.strip_suffix(')')?;
+        let (_, val) = rest.split_once(" => ")?;
+        ty = val.trim();
+        depth -= 1;
+    }
+    Some(ty)
+}
+
+fn is_mapping_dyn_array_head(e: ExprId, n: &Names) -> bool {
+    if expr::is_const(e) {
+        return false;
+    }
+    let Some(path) = crate::ssa::slot_path(e, n.layout) else {
+        return false;
+    };
+    if path.steps.is_empty()
+        || !path
+            .steps
+            .iter()
+            .all(|s| matches!(s, crate::ssa::Step::Key(_)))
+    {
+        return false;
+    }
+    let Some(ty) = n.storage_types.get(&path.root) else {
+        return false;
+    };
+    strip_mapping_layers(ty, path.steps.len()).is_some_and(|inner| inner.ends_with("[]"))
+}
+
+fn struct_array_stride(slot: U256, n: &Names) -> Option<u64> {
+    if n.struct_depth.get(&slot) != Some(&1)
+        || (!n.dyn_arrays.contains(&slot) && !n.array_bases.contains(&slot))
+    {
+        return None;
+    }
+    let max_off = n
+        .members
+        .keys()
+        .filter(|(r, _)| *r == slot)
+        .map(|(_, o)| *o)
+        .max()?;
+    (max_off > 0).then_some(max_off + 1)
+}
+
+fn div_stride(idx: ExprId, extra: i64, stride: u64) -> Option<(ExprId, u64)> {
+    fn terms(e: ExprId, out: &mut Vec<ExprId>) {
+        match expr::node(e) {
+            Node::Op(op::ADD, v) => v.iter().for_each(|t| terms(*t, out)),
+            _ => out.push(e),
+        }
+    }
+    let mut all = Vec::new();
+    terms(idx, &mut all);
+    let mut c_sum = if extra >= 0 {
+        U256::from_u64(extra as u64)
+    } else {
+        U256::ZERO.wrapping_sub(U256::from_u64(extra.unsigned_abs()))
+    };
+    let mut rest = Vec::new();
+    for t in all {
+        if let Some(c) = expr::as_const(t) {
+            c_sum = c_sum.wrapping_add(c);
+        } else {
+            rest.push(t);
+        }
+    }
+    if !c_sum.fits_u64() {
+        return None;
+    }
+    let c_u64 = c_sum.low_u64();
+    let q = c_u64 / stride;
+    let off = c_u64 % stride;
+    match rest.as_slice() {
+        [] => Some((expr::konst(U256::from_u64(q)), off)),
+        [only] => {
+            let stride_u256 = U256::from_u64(stride);
+            let base = match expr::node(*only) {
+                Node::Op(op::MUL, v) if expr::as_const(v[0]) == Some(stride_u256) => Some(v[1]),
+                Node::Op(op::MUL, v) if expr::as_const(v[1]) == Some(stride_u256) => Some(v[0]),
+                Node::Op(op::SHL, v)
+                    if stride.is_power_of_two()
+                        && expr::as_const(v[0])
+                            == Some(U256::from_u64(stride.trailing_zeros() as u64)) =>
+                {
+                    Some(v[1])
+                }
+                _ => None,
+            }?;
+            let index = if q == 0 {
+                base
+            } else {
+                expr::op2(op::ADD, base, expr::konst(U256::from_u64(q)))
+            };
+            Some((index, off))
+        }
+        _ => None,
     }
 }
 
@@ -3299,6 +3634,13 @@ fn struct_member(e: ExprId, n: &Names) -> Option<(U256, u64, &String)> {
     };
     let offset = match path.steps.split_last() {
         Some((crate::ssa::Step::Offset(o), element)) if selects(element) => *o,
+        Some((crate::ssa::Step::Index(idx), [])) if depth == 1 => {
+            if let Some(stride) = struct_array_stride(path.root, n) {
+                div_stride(*idx, 0, stride)?.1
+            } else {
+                0
+            }
+        }
         _ if selects(&path.steps) => 0,
         _ => return None,
     };
@@ -3311,6 +3653,9 @@ fn member_field_read(e: ExprId, n: &Names) -> Option<String> {
         return None;
     }
     let field = crate::ssa::field_read(e)?;
+    if field.signed {
+        return None;
+    }
     member_field(field.key, field.bit_offset, field.bits, n)
 }
 
@@ -3319,6 +3664,42 @@ fn member_field(key: ExprId, bit_offset: u32, bits: u32, n: &Names) -> Option<St
     let name = n.member_fields.get(&(root, offset, bit_offset / 8, bits))?;
     let whole = fmt_slot(key, n, SlotSpace::Persistent);
     Some(format!("{}{}", whole.strip_suffix(member.as_str())?, name))
+}
+
+fn member_field_with_ty(
+    key: ExprId,
+    bit_offset: u32,
+    bits: u32,
+    n: &Names,
+) -> Option<(String, String)> {
+    let (root, offset, member) = struct_member(key, n)?;
+    let byte_off = bit_offset / 8;
+    let name = n.member_fields.get(&(root, offset, byte_off, bits))?;
+    let whole = fmt_slot(key, n, SlotSpace::Persistent);
+    let full = format!("{}{}", whole.strip_suffix(member.as_str())?, name);
+    let is_bool = name == member
+        && byte_off == 0
+        && n.member_fields
+            .get(&(root, offset, 0, 1))
+            .is_some_and(|b| b == member);
+    let ty = if is_bool {
+        "bool".to_string()
+    } else {
+        member_field_ty(bits)
+    };
+    Some((full, ty))
+}
+
+fn fmt_slot_no_len(e: ExprId, n: &Names, space: SlotSpace) -> String {
+    let text = fmt_slot_path(e, n, space);
+    match struct_member(e, n) {
+        Some((_, 0, name))
+            if space == SlotSpace::Persistent && !text.ends_with(&format!(".{name}")) =>
+        {
+            format!("{text}.{name}")
+        }
+        _ => text,
+    }
 }
 
 pub fn fmt_slot(e: ExprId, n: &Names, space: SlotSpace) -> String {
@@ -3337,11 +3718,11 @@ pub fn fmt_slot(e: ExprId, n: &Names, space: SlotSpace) -> String {
         };
         return format!("{prefix}[{}]", fmt_expr(e, n));
     }
-    let text = fmt_slot_path(e, n, space);
-    match struct_member(e, n) {
-        Some((_, 0, name)) if space == SlotSpace::Persistent => format!("{text}.{name}"),
-        _ => text,
+    let text = fmt_slot_no_len(e, n, space);
+    if space == SlotSpace::Persistent && is_mapping_dyn_array_head(e, n) {
+        return format!("{text}.length");
     }
+    text
 }
 
 fn fmt_slot_path(e: ExprId, n: &Names, space: SlotSpace) -> String {
@@ -3357,6 +3738,15 @@ fn fmt_slot_path(e: ExprId, n: &Names, space: SlotSpace) -> String {
             return name.clone();
         }
         if let Some((s, k)) = array_element(c) {
+            if space == SlotSpace::Persistent {
+                if let Some(stride) = struct_array_stride(s, n) {
+                    let idx = k / stride;
+                    let off = k % stride;
+                    if let Some(member) = n.members.get(&(s, off)) {
+                        return format!("{}[{idx}].{member}", slot_name(s, n, space));
+                    }
+                }
+            }
             return format!("{}[{}]", slot_name(s, n, space), k);
         }
         return if c.bits() <= 32 {
@@ -3367,17 +3757,22 @@ fn fmt_slot_path(e: ExprId, n: &Names, space: SlotSpace) -> String {
     }
     match expr::node(e) {
         Node::Keccak(words, 0) if words.len() == 2 => {
-            let (key, slot) = if n.layout == MappingLayout::Vyper
-                || (expr::as_const(words[0]).is_some_and(|c| c.bits() <= 16)
-                    && !expr::as_const(words[1]).is_some_and(|c| c.bits() <= 16))
-            {
-                (words[1], words[0])
-            } else {
-                (words[0], words[1])
+            let (key, slot) = match n.layout {
+                MappingLayout::Vyper => (words[1], words[0]),
+                MappingLayout::Solidity => (words[0], words[1]),
             };
             format!("{}[{}]", base_name(slot, n, space), fmt_expr(key, n))
         }
         Node::Keccak(words, 0) if words.len() == 1 => {
+            if space == SlotSpace::Persistent {
+                if let Some(s) = expr::as_const(words[0]) {
+                    if struct_array_stride(s, n).is_some() {
+                        if let Some(member) = n.members.get(&(s, 0)) {
+                            return format!("{}[0].{member}", base_name(words[0], n, space));
+                        }
+                    }
+                }
+            }
             format!("{}[0]", base_name(words[0], n, space))
         }
         Node::Op(op::ADD, v) => {
@@ -3390,6 +3785,19 @@ fn fmt_slot_path(e: ExprId, n: &Names, space: SlotSpace) -> String {
             }
             for (a, b) in [(v[0], v[1]), (v[1], v[0])] {
                 if let Some((s, k)) = expr::as_const(a).and_then(hashed_slot) {
+                    if space == SlotSpace::Persistent {
+                        if let Some(stride) = struct_array_stride(s, n) {
+                            if let Some((idx_expr, off)) = div_stride(b, k, stride) {
+                                if let Some(member) = n.members.get(&(s, off)) {
+                                    return format!(
+                                        "{}[{}].{member}",
+                                        slot_name(s, n, space),
+                                        fmt_expr(idx_expr, n)
+                                    );
+                                }
+                            }
+                        }
+                    }
                     return format!(
                         "{}[{}]",
                         slot_name(s, n, space),
@@ -3411,6 +3819,21 @@ fn fmt_slot_path(e: ExprId, n: &Names, space: SlotSpace) -> String {
             }
             match expr::node(base) {
                 Node::Keccak(words, 0) if words.len() == 1 => {
+                    if space == SlotSpace::Persistent {
+                        if let Some(s) = expr::as_const(words[0]) {
+                            if let Some(stride) = struct_array_stride(s, n) {
+                                if let Some((idx_expr, off)) = div_stride(idx, 0, stride) {
+                                    if let Some(member) = n.members.get(&(s, off)) {
+                                        return format!(
+                                            "{}[{}].{member}",
+                                            base_name(words[0], n, space),
+                                            fmt_expr(idx_expr, n)
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     format!("{}[{}]", base_name(words[0], n, space), fmt_expr(idx, n))
                 }
                 Node::Keccak(words, 0) if words.len() == 2 => {
@@ -4111,7 +4534,13 @@ fn fmt_op(o: u8, v: &[ExprId], n: &Names) -> (String, u8) {
                     // A word is made signed at its own width before it is cut.
                     let bits = 8 * (k.low_u64() + 1);
                     let cut = match shown_as(v[1], n) {
-                        TextType::Signed(_) => format!("int{bits}({})", fmt_expr(v[1], n)),
+                        TextType::Signed(_) => {
+                            let text = fmt_expr(v[1], n);
+                            match held_as_word(v[1], n) {
+                                true => format!("int{bits}(int256({text}))"),
+                                false => format!("int{bits}({text})"),
+                            }
+                        }
                         _ => format!("int{bits}(int256({}))", fmt_number(v[1], 0, n)),
                     };
                     return (cut, P_PRIMARY);
@@ -5001,7 +5430,12 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
                     let ty = n.storage_types.get(&k);
                     if let Some(ty) = ty.filter(|t| width_of(t) == Some(bits)) {
                         let name = fmt_slot(*key, n, SlotSpace::Persistent);
-                        return format!("{name} = {};", as_type(ty, value, n));
+                        if k.fits_u64()
+                            && !name.starts_with("stor_0x")
+                            && !name.starts_with("stor[")
+                        {
+                            return format!("{name} = {};", as_type(ty, value, n));
+                        }
                     }
                 }
             }
@@ -5010,23 +5444,48 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
             }
             if !*transient && !n.member_fields.is_empty() {
                 if let Some(w) = crate::ssa::field_write(*key, *val) {
-                    if let Some(field) = member_field(*key, w.bit_offset, w.bits, n) {
-                        return format!("{} = {};", field, fmt_expr(w.value, n));
+                    if let Some((field, ty)) = member_field_with_ty(*key, w.bit_offset, w.bits, n) {
+                        return format!("{field} = {};", as_type(&ty, w.value, n));
                     }
+                }
+                if let Some(writes) = packed_member_store(*key, *val, n) {
+                    return writes;
+                }
+                if let Some(ty) = single_member_ty(*key, n) {
+                    return format!(
+                        "{} = {};",
+                        fmt_slot(*key, n, SlotSpace::Persistent),
+                        as_type(&ty, *val, n)
+                    );
                 }
             }
             if !*transient {
                 if let Some((root, value)) = element_write(*key, *val, n) {
-                    let shown = match (
-                        expr::as_const(value),
-                        n.elem_types.get(&root).map(String::as_str),
-                    ) {
-                        (Some(c), Some("bool")) if c.is_zero() => "false".to_string(),
-                        (Some(c), Some("bool")) if c == U256::ONE => "true".to_string(),
-                        (_, Some(ty)) if !dynamic_type(ty) => as_type(ty, value, n),
-                        _ => fmt_expr(value, n),
-                    };
-                    return format!("{} = {};", fmt_slot(*key, n, SlotSpace::Persistent), shown);
+                    let name = fmt_slot(*key, n, SlotSpace::Persistent);
+                    if !name.starts_with("stor_0x") && !name.starts_with("stor[") {
+                        let shown = match (
+                            expr::as_const(value),
+                            n.elem_types.get(&root).map(String::as_str),
+                        ) {
+                            (Some(c), Some("bool")) if c.is_zero() => "false".to_string(),
+                            (Some(c), Some("bool")) if c == U256::ONE => "true".to_string(),
+                            (_, Some(ty)) if !dynamic_type(ty) => as_type(ty, value, n),
+                            _ => fmt_expr(value, n),
+                        };
+                        return format!("{name} = {shown};");
+                    }
+                }
+                if n.memory != Memory::Framed {
+                    if let Some(c) = expr::as_const(*key) {
+                        if let Some(ty) = n.storage_types.get(&c).filter(|ty| ty.starts_with("int"))
+                        {
+                            return format!(
+                                "{} = {};",
+                                fmt_slot(*key, n, SlotSpace::Persistent),
+                                as_type(ty, *val, n)
+                            );
+                        }
+                    }
                 }
             }
             format!(
@@ -5052,6 +5511,31 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
             let first = topics.first().and_then(|t| expr::as_const(*t));
             let event = named_event(topics, n);
             let unnamed = first.is_some() && event.is_none();
+            if event.is_none() && first.is_none() && topics.len() <= 4 {
+                let mut topic_args: Vec<String> =
+                    topics.iter().map(|t| fmt_number(*t, 0, n)).collect();
+                return match data {
+                    Some(words) if !words.is_empty() => {
+                        let mut body = String::from("{ uint256 _log_at = _free();");
+                        for (i, w) in words.iter().enumerate() {
+                            let at = match i {
+                                0 => "_log_at".to_string(),
+                                _ => format!("_log_at + {}", 32 * i),
+                            };
+                            body.push_str(&format!(" _store({at}, {});", stored_word(*w, n)));
+                        }
+                        let mut given = vec!["_log_at".to_string(), fmt_number(*len, 0, n)];
+                        given.append(&mut topic_args);
+                        body.push_str(&format!(" _log{}({}); }}", topics.len(), given.join(", ")));
+                        body
+                    }
+                    _ => {
+                        let mut given = vec!["0".to_string(), "0".to_string()];
+                        given.append(&mut topic_args);
+                        format!("_log{}({});", topics.len(), given.join(", "))
+                    }
+                };
+            }
             let types = event.map_or_else(Vec::new, |e| e.data_types());
             let declared = |i: usize| types.get(i);
             let data_args: Vec<String> = match data {
@@ -5755,7 +6239,7 @@ pub fn name_labels(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{failure, strip_outer_parens};
+    use super::*;
 
     #[test]
     fn a_failure_is_written_as_the_statement_that_makes_it() {
@@ -5773,5 +6257,390 @@ mod tests {
         assert_eq!(strip_outer_parens("uint8(x)"), "uint8(x)");
         assert_eq!(strip_outer_parens("(a) + (b)"), "(a) + (b)");
         assert_eq!(strip_outer_parens(""), "");
+    }
+
+    #[test]
+    fn whole_packed_and_packed_store_cast_signed_fields_via_uint() {
+        let mut n = Names::default();
+        let slot12 = U256::from_u64(12);
+        n.fields.insert((slot12, 0, 8), "phase".into());
+        n.field_types.insert((slot12, 0, 8), "uint8".into());
+        n.fields.insert((slot12, 1, 8), "flagA".into());
+        n.field_types.insert((slot12, 1, 8), "bool".into());
+        n.fields.insert((slot12, 4, 16), "sshort".into());
+        n.field_types.insert((slot12, 4, 16), "int16".into());
+
+        let key = expr::konst(slot12);
+        let read = whole_packed(key, &n).expect("packed read");
+        assert!(read.contains("uint256(flagA ? 1 : 0) << 8"), "{read}");
+        assert!(read.contains("uint256(uint16(sshort)) << 32"), "{read}");
+        assert!(!read.contains("uint256(sshort)"), "{read}");
+
+        let val = expr::intern(Node::Arg(0));
+        let write = packed_store(key, val, &n).expect("packed write");
+        assert!(
+            write.contains("sshort = int16(uint16(word_phase >> 32));"),
+            "{write}"
+        );
+        assert!(!write.contains("= int16(word_phase >> 32)"), "{write}");
+    }
+
+    #[test]
+    fn as_type_formats_bytes32_and_int256_constants_validly() {
+        let n = Names::default();
+        let min_i256 = expr::konst(U256::ONE << 255);
+        let hex_min = "0x8000000000000000000000000000000000000000000000000000000000000000";
+        assert_eq!(
+            as_type("bytes32", min_i256, &n),
+            format!("bytes32({hex_min})")
+        );
+        assert_eq!(
+            as_type("bytes1", min_i256, &n),
+            format!("bytes1(bytes32({hex_min}))")
+        );
+        assert_eq!(
+            as_type("bytes32", expr::konst(U256::ZERO), &n),
+            "bytes32(0)"
+        );
+        assert_eq!(as_type("int256", min_i256, &n), "int256(uint256(2**255))");
+    }
+
+    #[test]
+    fn packed_struct_subslot_rmw_and_narrowing_cast() {
+        let mut n = Names::default();
+        let root = U256::from_u64(1);
+        n.storage.insert(root, "wides".into());
+        n.struct_depth.insert(root, 1);
+        n.members.insert((root, 0), "field0".into());
+        n.members.insert((root, 1), "field1".into());
+        n.members.insert((root, 2), "field2".into());
+        n.member_fields.insert((root, 1, 0, 128), "field1_0".into());
+        n.member_fields
+            .insert((root, 1, 16, 128), "field1_16".into());
+        n.member_fields.insert((root, 2, 0, 160), "field2".into());
+
+        let caller = expr::intern(Node::Env(op::CALLER, 0));
+        let base = expr::intern(Node::Keccak(vec![caller, expr::konst(root)], 0));
+        let slot1 = expr::op2(op::ADD, base, expr::konst(U256::ONE));
+        let slot2 = expr::op2(op::ADD, base, expr::konst(U256::from_u64(2)));
+
+        let sload1 = expr::intern(Node::SLoad(slot1, false, 0));
+        let read_s = fmt_expr(sload1, &n);
+        assert_eq!(
+            read_s,
+            "(uint256(wides[msg.sender].field1_0) | uint256(wides[msg.sender].field1_16) << 128)"
+        );
+        assert!(!read_s.contains(".field1 "), "{read_s}");
+
+        let arg0 = expr::intern(Node::Arg(0));
+        let rmw = Stmt::SStore {
+            key: slot1,
+            val: arg0,
+            transient: false,
+            gen: 1,
+        };
+        let rmw_s = fmt_stmt(&rmw, &n);
+        assert!(
+            rmw_s.contains("wides[msg.sender].field1_0 = uint128(word_field1_0);"),
+            "{rmw_s}"
+        );
+        assert!(
+            rmw_s.contains("wides[msg.sender].field1_16 = uint128(word_field1_0 >> 128);"),
+            "{rmw_s}"
+        );
+        assert!(!rmw_s.contains(".field1 ="), "{rmw_s}");
+
+        let keep_low = expr::op2(op::AND, sload1, expr::konst(expr::mask_bits(128)));
+        let shifted = expr::op2(op::SHL, expr::konst(U256::from_u64(128)), arg0);
+        let single = Stmt::SStore {
+            key: slot1,
+            val: expr::op2(op::OR, keep_low, shifted),
+            transient: false,
+            gen: 2,
+        };
+        let single_s = fmt_stmt(&single, &n);
+        assert_eq!(single_s, "wides[msg.sender].field1_16 = uint128(arg0);");
+
+        let zero_addr = Stmt::SStore {
+            key: slot2,
+            val: expr::konst(U256::ZERO),
+            transient: false,
+            gen: 3,
+        };
+        assert_eq!(
+            fmt_stmt(&zero_addr, &n),
+            "wides[msg.sender].field2 = address(0);"
+        );
+    }
+
+    #[test]
+    fn fmt_slot_path_respects_mapping_layout_strictly() {
+        let mut n = Names {
+            layout: MappingLayout::Solidity,
+            ..Names::default()
+        };
+        let caller = expr::intern(Node::Env(op::CALLER, 0));
+        let outer = expr::intern(Node::Keccak(
+            vec![caller, expr::konst(U256::from_u64(2))],
+            0,
+        ));
+        let inner = expr::intern(Node::Keccak(vec![expr::konst(U256::ONE), outer], 0));
+        assert_eq!(
+            fmt_slot(inner, &n, SlotSpace::Persistent),
+            "stor_2[msg.sender][1]"
+        );
+
+        n.layout = MappingLayout::Vyper;
+        let vyper_slot = expr::intern(Node::Keccak(
+            vec![expr::konst(U256::from_u64(2)), caller],
+            0,
+        ));
+        assert_eq!(
+            fmt_slot(vyper_slot, &n, SlotSpace::Persistent),
+            "stor_2[msg.sender]"
+        );
+    }
+
+    #[test]
+    fn dead_memory_stores_skips_elimination_when_msize_present() {
+        let off = expr::konst(U256::from_u64(0x80));
+        let s0 = Stmt::MStore {
+            off,
+            val: expr::konst(U256::ONE),
+            width: 32,
+            gen: 1,
+        };
+        let s1 = Stmt::MStore {
+            off,
+            val: expr::konst(U256::from_u64(2)),
+            width: 32,
+            gen: 2,
+        };
+        let empty = HashSet::new();
+        assert!(dead_memory_stores(&[s0.clone(), s1.clone()], &empty).contains(&0));
+
+        let msize = expr::intern(Node::Env(op::MSIZE, 0));
+        let s2 = Stmt::Assign {
+            var: expr::intern(Node::Var(1)),
+            value: msize,
+        };
+        assert!(dead_memory_stores(&[s0, s1, s2], &empty).is_empty());
+    }
+
+    #[test]
+    fn narrow_sdiv_whole_slot_int256_store_and_anonymous_log() {
+        let mut n = Names::default();
+        n.arg_types.insert(0, "int64".into());
+        n.arg_types.insert(1, "int64".into());
+        let a0 = expr::intern(Node::Arg(0));
+        let a1 = expr::intern(Node::Arg(1));
+        let div = expr::op2(op::SDIV, a0, a1);
+        assert_eq!(shown_as(div, &n), TextType::Signed(64));
+        assert_eq!(fmt_number(div, 0, &n), "uint256(int256(arg0 / arg1))");
+
+        let slot2 = U256::from_u64(2);
+        n.storage_types.insert(slot2, "int256".into());
+        let v = expr::intern(Node::Var(1));
+        let store = Stmt::SStore {
+            key: expr::konst(slot2),
+            val: v,
+            transient: false,
+            gen: 1,
+        };
+        assert_eq!(fmt_stmt(&store, &n), "stor_2 = int256(v1);");
+
+        let log = Stmt::Log {
+            off: expr::konst(U256::from_u64(0x80)),
+            len: expr::konst(U256::from_u64(32)),
+            topics: vec![v],
+            data: Some(vec![expr::intern(Node::Var(2))]),
+        };
+        let log_s = fmt_stmt(&log, &n);
+        assert!(log_s.contains("_free()"), "{log_s}");
+        assert!(log_s.contains("_store(_log_at, v2)"), "{log_s}");
+        assert!(log_s.contains("_log1(_log_at, 32, v1)"), "{log_s}");
+    }
+
+    #[test]
+    fn mapping_dyn_array_length_and_struct_array_stride() {
+        let mut n = Names::default();
+        let slot13 = U256::from_u64(13);
+        n.storage.insert(slot13, "perUser".into());
+        n.storage_types
+            .insert(slot13, "mapping(address => uint256[])".into());
+        let caller = expr::intern(Node::Env(op::CALLER, 0));
+        let head = expr::intern(Node::Keccak(vec![caller, expr::konst(slot13)], 0));
+        assert_eq!(
+            fmt_slot(head, &n, SlotSpace::Persistent),
+            "perUser[msg.sender].length"
+        );
+        let elem0 = expr::intern(Node::Keccak(vec![head], 0));
+        assert_eq!(
+            fmt_slot(elem0, &n, SlotSpace::Persistent),
+            "perUser[msg.sender][0]"
+        );
+
+        let slot2 = U256::from_u64(2);
+        n.storage.insert(slot2, "items".into());
+        n.dyn_arrays.insert(slot2);
+        n.struct_depth.insert(slot2, 1);
+        n.members.insert((slot2, 0), "field0".into());
+        n.members.insert((slot2, 1), "field1".into());
+        let i = expr::intern(Node::Arg(0));
+        let scaled = expr::op2(op::SHL, expr::konst(U256::ONE), i);
+        let off1 = expr::op2(op::ADD, scaled, expr::konst(U256::ONE));
+        let base = expr::intern(Node::Keccak(vec![expr::konst(slot2)], 0));
+        let item_price = expr::op2(op::ADD, base, off1);
+        assert_eq!(
+            fmt_slot(item_price, &n, SlotSpace::Persistent),
+            "items[arg0].field1"
+        );
+    }
+
+    #[test]
+    fn stays_in_a_word_does_not_exempt_wide_hash_plus_dynamic_index() {
+        let mut n = Names::default();
+        let mut blocks = Blocks::new();
+        blocks.insert(None, vec![(U256::from_u64(0x80), 1)]);
+        n.blocks = Some(blocks);
+        let arg0 = expr::intern(Node::Arg(0));
+        let hash_base = expr::konst(U256([
+            0xb64bfe7fe36bd19b,
+            0x28e8600b4aa8c65c,
+            0x39ae7d344fd709f2,
+            0x8a35acfbc15ff81a,
+        ]));
+        let dyn_slot = expr::op2(op::ADD, arg0, hash_base);
+        let small_step_slot = expr::op2(op::ADD, arg0, expr::konst(U256::from_u64(2)));
+        n.offsets.slots.insert(dyn_slot);
+        n.offsets.slots.insert(small_step_slot);
+        assert!(n.in_memory(expr::konst(U256::from_u64(160))));
+        assert!(!n.in_memory(hash_base));
+        assert!(!n.stays_in_a_word(dyn_slot));
+        assert!(n.stays_in_a_word(small_step_slot));
+    }
+
+    #[test]
+    fn packed_write_keeps_upper_bit_mask_on_undeclared_hashed_slot() {
+        let mut n = Names::default();
+        let hashed = U256([
+            0xb64bfe7fe36bd19b,
+            0x28e8600b4aa8c65c,
+            0x39ae7d344fd709f2,
+            0x8a35acfbc15ff81a,
+        ]);
+        let small = U256::from_u64(5);
+        n.storage_types.insert(hashed, "uint64".into());
+        n.storage_types.insert(small, "uint64".into());
+        let mask64 = expr::mask_bits(64);
+        let arg0 = expr::intern(Node::Arg(0));
+
+        let hashed_key = expr::konst(hashed);
+        let hashed_load = expr::intern(Node::SLoad(hashed_key, false, 0));
+        let hashed_val = expr::op2(
+            op::OR,
+            expr::op2(op::AND, hashed_load, expr::konst(!mask64)),
+            expr::op2(op::AND, arg0, expr::konst(mask64)),
+        );
+        let hashed_store = Stmt::SStore {
+            key: hashed_key,
+            val: hashed_val,
+            transient: false,
+            gen: 1,
+        };
+        let hashed_s = fmt_stmt(&hashed_store, &n);
+        let temps = n
+            .take_temps()
+            .into_iter()
+            .map(|(k, v)| format!("{k} = {v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let combined = format!("{temps}\n{hashed_s}");
+        assert!(
+            combined.contains("0xffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000"),
+            "{combined}"
+        );
+
+        let small_key = expr::konst(small);
+        let small_load = expr::intern(Node::SLoad(small_key, false, 0));
+        let small_val = expr::op2(
+            op::OR,
+            expr::op2(op::AND, small_load, expr::konst(!mask64)),
+            expr::op2(op::AND, arg0, expr::konst(mask64)),
+        );
+        let small_store = Stmt::SStore {
+            key: small_key,
+            val: small_val,
+            transient: false,
+            gen: 2,
+        };
+        assert_eq!(fmt_stmt(&small_store, &n), "stor_5 = uint64(arg0);");
+    }
+
+    #[test]
+    fn sdiv_with_int_min_or_neg_one_requires_checked_op() {
+        let mut checked = Checked::default();
+        let s1 = expr::intern(Node::Var(1));
+        let div_site = (0, 1);
+        checked.divisors.insert(s1, vec![div_site]);
+        let min_div = expr::op2(op::SDIV, expr::konst(U256::ONE << 255), s1);
+        let neg_one_div = expr::op2(op::SDIV, s1, expr::konst(U256::MAX));
+        let safe_dividend = expr::op2(op::SDIV, expr::konst(U256::from_u64(10)), s1);
+        let safe_divisor = expr::op2(op::SDIV, s1, expr::konst(U256::from_u64(2)));
+
+        assert!(!checked.told_by(vec![min_div]).contains(&div_site));
+        assert!(checked.told_by(vec![safe_dividend]).contains(&div_site));
+
+        let n = Names {
+            checked: Some(checked),
+            ..Names::default()
+        };
+
+        assert_eq!(n.arithmetic(min_div), Some(Arithmetic::Untested));
+        assert!(n.test_sites(min_div).is_empty());
+        assert!(fmt_expr(min_div, &n).starts_with("_sdiv("));
+
+        assert_eq!(n.arithmetic(neg_one_div), Some(Arithmetic::Untested));
+
+        assert_eq!(n.arithmetic(safe_dividend), Some(Arithmetic::Tested));
+        assert_eq!(n.test_sites(safe_dividend), vec![div_site]);
+
+        assert_eq!(n.arithmetic(safe_divisor), Some(Arithmetic::Exempt));
+    }
+
+    #[test]
+    fn overflow_guard_does_not_mark_folded_sub_checked() {
+        let s4 = expr::intern(Node::Var(4));
+        let sub1 = expr::op2(op::SUB, s4, expr::konst_u64(1));
+        let sub2 = expr::op2(op::SUB, s4, expr::konst_u64(2));
+
+        let mut above_zero = Checked::default();
+        let sides = Sides {
+            x: s4,
+            y: expr::konst(U256::ZERO),
+            site: None,
+            signed: false,
+            ordered: true,
+            fails_above: true,
+        };
+        number_tested(&mut above_zero, &sides, U256::ZERO, PANIC_OVERFLOW);
+        assert!(!above_zero.ops.contains_key(&sub1));
+
+        let mut eq_zero = Checked::default();
+        let sides_eq = Sides {
+            fails_above: false,
+            ordered: false,
+            ..sides
+        };
+        number_tested(&mut eq_zero, &sides_eq, U256::ZERO, PANIC_OVERFLOW);
+        assert!(eq_zero.ops.contains_key(&sub1));
+
+        let mut above_one = Checked::default();
+        let sides_one = Sides {
+            y: expr::konst(U256::ONE),
+            ..sides
+        };
+        number_tested(&mut above_one, &sides_one, U256::ONE, PANIC_OVERFLOW);
+        assert!(!above_one.ops.contains_key(&sub2));
     }
 }

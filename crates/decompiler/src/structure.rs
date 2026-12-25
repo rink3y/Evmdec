@@ -1755,7 +1755,10 @@ fn stores_dead_until_exit(l: &Lifted) -> HashSet<(usize, usize)> {
         expr::contains(e, &|n| {
             matches!(
                 n,
-                Node::MLoad(..) | Node::KeccakMem(..) | Node::CopiedWord(..)
+                Node::MLoad(..)
+                    | Node::KeccakMem(..)
+                    | Node::CopiedWord(..)
+                    | Node::Env(op::MSIZE, _)
             )
         })
     };
@@ -2894,17 +2897,31 @@ impl<'a> Printer<'a> {
         emit::label(self.l, n)
     }
 
-    fn is_small_terminal(&self, mut n: usize) -> bool {
+    fn is_small_terminal(&self, n: usize) -> bool {
+        self.is_small_tail(n, None)
+    }
+
+    fn is_small_tail(&self, mut n: usize, stop: Option<usize>) -> bool {
         let mut count = 0;
         let mut seen = HashSet::new();
         loop {
-            if !seen.insert(n) || count > DUP_LIMIT {
+            if !seen.insert(n) || self.active.contains(&n) || count > DUP_LIMIT {
                 return false;
             }
             let nd = &self.l.nodes[n];
             count += nd.stmts.len() + 1;
             match &nd.term {
-                Term::Jump(t) => n = *t,
+                Term::Jump(t) if Some(*t) == stop => return count <= DUP_LIMIT,
+                Term::Jump(t) => {
+                    if self
+                        .loop_stack
+                        .iter()
+                        .any(|(h, e, _)| *h == *t || *e == Some(*t))
+                    {
+                        return false;
+                    }
+                    n = *t;
+                }
                 Term::Branch { .. } | Term::Switch { .. } => return false,
                 _ => return count <= DUP_LIMIT,
             }
@@ -3196,7 +3213,7 @@ impl<'a> Printer<'a> {
             let stored_on = self.names.forwarded.borrow().contains_key(read);
             let current = match (emit::field_name(*read, self.names), expr::node(*read)) {
                 (None, Node::SLoad(key, transient, _)) => {
-                    emit::fmt_slot(key, self.names, emit::SlotSpace::from_transient(transient))
+                    emit::fmt_slot_read(key, self.names, emit::SlotSpace::from_transient(transient))
                 }
                 // Stored on to another word, the read would print as that word.
                 (None, Node::MLoad(at, _)) if stored_on => emit::fmt_mem_read(at, self.names),
@@ -3381,7 +3398,7 @@ impl<'a> Printer<'a> {
                         (Some(field), _) => field,
                         (None, Overwritten::Slot(key, transient)) => {
                             let space = emit::SlotSpace::from_transient(transient);
-                            emit::fmt_slot(key, self.names, space)
+                            emit::fmt_slot_read(key, self.names, space)
                         }
                         (None, Overwritten::Balance) => "address(this).balance".to_string(),
                         (None, Overwritten::Memory(addr)) => emit::fmt_mem_read(addr, self.names),
@@ -3742,8 +3759,8 @@ impl<'a> Printer<'a> {
             }
         }
         if self.emitted.contains(&n) || self.active.contains(&n) {
-            if self.is_small_terminal(n) && !self.active.contains(&n) {
-                self.emit_dup(n, depth);
+            if self.is_small_tail(n, stop) && !self.active.contains(&n) {
+                self.emit_dup(n, stop, depth);
                 return None;
             }
             self.labels.insert(n);
@@ -3753,7 +3770,7 @@ impl<'a> Printer<'a> {
         Some(n)
     }
 
-    fn emit_dup(&mut self, mut n: usize, depth: usize) {
+    fn emit_dup(&mut self, mut n: usize, stop: Option<usize>, depth: usize) {
         loop {
             self.stmts(n, depth);
             let nd = &self.l.nodes[n];
@@ -3761,6 +3778,9 @@ impl<'a> Printer<'a> {
                 Term::Jump(t) => {
                     let t = *t;
                     self.edge_assigns(n, t, depth);
+                    if Some(t) == stop {
+                        return;
+                    }
                     n = t;
                 }
                 other => {
@@ -3893,7 +3913,7 @@ impl<'a> Printer<'a> {
             {
                 {
                     let test =
-                        |e: ExprId| self.names.without_temps(|| emit::fmt_expr(e, self.names));
+                        |e: ExprId| self.names.without_temps(|| emit::fmt_cond(e, self.names));
                     let ends = |e: &usize| self.revert_reason(cond_node, *e).is_none();
                     if body.contains(t) && !body.contains(f) && ends(f) {
                         while_cond = test(*cond).map(|text| (text, *t));
@@ -4050,10 +4070,20 @@ impl<'a> Printer<'a> {
                 return;
             }
         }
-        let join = match join {
-            Some(j) if j != n => Some(j),
+        let post_dom_of_stop = |j: usize| {
+            stop.is_some_and(|s| {
+                s != j
+                    && std::iter::successors(self.g.ipdom[s], |x| self.g.ipdom[*x])
+                        .take(self.l.nodes.len())
+                        .any(|x| x == j)
+                    && (self.reaches_without(t, s, j) || self.reaches_without(f, s, j))
+            })
+        };
+        let orig_join = match join {
+            Some(j) if j != n && !post_dom_of_stop(j) => Some(j),
             _ => stop,
         };
+        let join = self.shared_tail(n, t, f, orig_join, stop).or(orig_join);
         let t_terminal = self.region_is_terminal(t, join);
         let f_terminal = self.region_is_terminal(f, join);
         let (first_cond, first, second, first_terminal) = if t_terminal && !f_terminal {
@@ -4063,7 +4093,9 @@ impl<'a> Printer<'a> {
         } else {
             if Some(f) == join {
                 (cond, t, f, false)
-            } else if Some(t) == join {
+            } else if Some(t) == join
+                && (join == orig_join || !self.l.edge_assigns.contains_key(&(n, t)))
+            {
                 (expr::op1(op::ISZERO, cond), f, t, false)
             } else {
                 (cond, t, f, false)
@@ -4378,6 +4410,230 @@ impl<'a> Printer<'a> {
         }
         true
     }
+
+    fn is_halting_term(term: &Term) -> bool {
+        matches!(
+            term,
+            Term::Return { .. }
+                | Term::Revert { .. }
+                | Term::Stop
+                | Term::ReturnDyn { .. }
+                | Term::Invalid
+                | Term::SelfDestruct(_)
+                | Term::InternalReturn(_)
+                | Term::Infeasible
+        )
+    }
+
+    fn reaches_without(&self, start: usize, target: usize, barrier: usize) -> bool {
+        let mut seen = HashSet::new();
+        let mut stack = vec![start];
+        while let Some(x) = stack.pop() {
+            if x == target {
+                return true;
+            }
+            if x == barrier || !seen.insert(x) {
+                continue;
+            }
+            if self.emitted.contains(&x)
+                || self.active.contains(&x)
+                || self
+                    .loop_stack
+                    .iter()
+                    .any(|(h, e, _)| *h == x || *e == Some(x))
+            {
+                continue;
+            }
+            for &s in &self.g.succs[x] {
+                stack.push(s);
+            }
+        }
+        false
+    }
+
+    fn shared_tail(
+        &self,
+        n: usize,
+        t: usize,
+        f: usize,
+        orig_join: Option<usize>,
+        stop: Option<usize>,
+    ) -> Option<usize> {
+        let small_exit =
+            orig_join.filter(|oj| self.is_small_terminal(*oj) && !self.active.contains(oj));
+        if orig_join.is_some() && small_exit.is_none() {
+            return None;
+        }
+        let reachable_region = |start: usize| -> Option<HashSet<usize>> {
+            let mut seen = HashSet::new();
+            let mut stack = vec![start];
+            while let Some(x) = stack.pop() {
+                if Some(x) == small_exit {
+                    continue;
+                }
+                if self
+                    .loop_stack
+                    .iter()
+                    .any(|(h, e, _)| *h == x || *e == Some(x))
+                {
+                    continue;
+                }
+                if !seen.insert(x) {
+                    continue;
+                }
+                if seen.len() > 256 {
+                    return None;
+                }
+                for &s in &self.g.succs[x] {
+                    stack.push(s);
+                }
+            }
+            Some(seen)
+        };
+        let rt = reachable_region(t)?;
+        let rf = reachable_region(f)?;
+        let mut cands: Vec<usize> = rt
+            .intersection(&rf)
+            .copied()
+            .filter(|&c| {
+                c != n
+                    && Some(c) != orig_join
+                    && Some(c) != stop
+                    && !self.emitted.contains(&c)
+                    && !self.active.contains(&c)
+                    && !self.is_small_tail(c, orig_join)
+                    && self.g.dominates(n, c)
+                    && !self
+                        .loop_stack
+                        .iter()
+                        .any(|(h, e, _)| *h == c || *e == Some(c))
+            })
+            .collect();
+        cands.sort_by_key(|&c| self.g.rpo_index[c]);
+        let valid_side = |start: usize, cand: usize| -> Option<HashSet<usize>> {
+            let mut seen = HashSet::new();
+            let mut hit_cand = false;
+            let mut stack = vec![start];
+            while let Some(x) = stack.pop() {
+                if x == cand {
+                    hit_cand = true;
+                    continue;
+                }
+                if Some(x) == small_exit {
+                    continue;
+                }
+                if Some(x) == stop {
+                    return None;
+                }
+                if self
+                    .loop_stack
+                    .iter()
+                    .any(|(h, e, _)| *h == x || *e == Some(x))
+                {
+                    continue;
+                }
+                if self.emitted.contains(&x) || self.active.contains(&x) {
+                    return None;
+                }
+                if !seen.insert(x) {
+                    continue;
+                }
+                if seen.len() > 128 {
+                    return None;
+                }
+                let succs = &self.g.succs[x];
+                if succs.is_empty() {
+                    if !Self::is_halting_term(&self.l.nodes[x].term) {
+                        return None;
+                    }
+                } else {
+                    for &s in succs {
+                        stack.push(s);
+                    }
+                }
+            }
+            hit_cand.then_some(seen)
+        };
+        for cand in cands {
+            let Some(bt) = valid_side(t, cand) else {
+                continue;
+            };
+            let Some(bf) = valid_side(f, cand) else {
+                continue;
+            };
+            let mut tail_seen = HashSet::new();
+            let mut stack = vec![cand];
+            let mut cycles_back = false;
+            while let Some(x) = stack.pop() {
+                if Some(x) == small_exit
+                    || Some(x) == stop
+                    || self.is_small_tail(x, orig_join)
+                    || self
+                        .loop_stack
+                        .iter()
+                        .any(|(h, e, _)| *h == x || *e == Some(x))
+                {
+                    continue;
+                }
+                if !tail_seen.insert(x) {
+                    continue;
+                }
+                if x != cand && (bt.contains(&x) || bf.contains(&x)) {
+                    cycles_back = true;
+                    break;
+                }
+                for &s in &self.g.succs[x] {
+                    stack.push(s);
+                }
+            }
+            if !cycles_back {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    fn emit_all(&mut self, base_depth: usize) {
+        self.names.stale.borrow_mut().clear();
+        self.go(self.l.entry, None, base_depth);
+        let mut pending: Vec<usize> = self
+            .labels
+            .iter()
+            .copied()
+            .filter(|n| !self.emitted.contains(n))
+            .collect();
+        let mut rounds = 0;
+        let max_rounds = 64 + self.l.nodes.len() / MAX_NESTING;
+        while !pending.is_empty() && rounds < max_rounds {
+            rounds += 1;
+            pending.sort_by_key(|n| self.g.rpo_index[*n]);
+            for n in pending {
+                if !self.emitted.contains(&n) {
+                    self.emit_node(n, None, base_depth);
+                }
+            }
+            pending = self
+                .labels
+                .iter()
+                .copied()
+                .filter(|n| !self.emitted.contains(n))
+                .collect();
+        }
+    }
+
+    fn reset_for_labels(&mut self) {
+        self.out.clear();
+        self.emitted.clear();
+        self.nesting = 0;
+        self.loop_stack.clear();
+        self.active.clear();
+        self.facts.clear();
+        self.left.clear();
+        self.given.clear();
+        self.stored.clear();
+        self.skipped = Default::default();
+        self.printed_last = None;
+    }
 }
 
 fn while_cond_exit_from_header(term: &Term, exit: usize) -> bool {
@@ -4396,7 +4652,6 @@ fn guard(cond: ExprId, reason: &Option<String>, names: &Names) -> String {
         Some(INVALID) if names.hide_checked => {
             format!("if ({}) {{ assembly {{ invalid() }} }}", failed())
         }
-        Some(INVALID) if names.hide_checked => format!("assert({text}); // INVALID"),
         Some(INVALID) => format!("assert({text});"),
         Some("Panic(assert failed)") => format!("assert({text});"),
         Some(r) if !r.starts_with('"') => {
@@ -4454,88 +4709,12 @@ pub fn structure(l: &Lifted, names: &Names, base_depth: usize) -> String {
         skipped: Default::default(),
         printed_last: None,
     };
-    names.stale.borrow_mut().clear();
-    p.go(l.entry, None, base_depth);
-    let mut pending: Vec<usize> = p
-        .labels
-        .iter()
-        .copied()
-        .filter(|n| !p.emitted.contains(n))
-        .collect();
-    let mut rounds = 0;
-    while !pending.is_empty() && rounds < 64 + l.nodes.len() / MAX_NESTING {
-        rounds += 1;
-        pending.sort_by_key(|n| p.g.rpo_index[*n]);
-        for n in pending {
-            if !p.emitted.contains(&n) {
-                p.emit_node(n, None, base_depth);
-            }
-        }
-        pending = p
-            .labels
-            .iter()
-            .copied()
-            .filter(|n| !p.emitted.contains(n))
-            .collect();
+    p.emit_all(base_depth);
+    if p.labels.iter().any(|n| p.emitted.contains(n)) {
+        p.reset_for_labels();
+        p.emit_all(base_depth);
     }
-    let text = if p.labels.iter().any(|n| p.emitted.contains(n)) {
-        let g2 = Graph::new(l);
-        let loops2 = find_loops(&g2);
-        let mut p2 = Printer {
-            l,
-            g: g2,
-            loops: loops2,
-            names,
-            out: String::new(),
-            next_tmp: p.next_tmp,
-            used: p.used.clone(),
-            emitted: HashSet::new(),
-            labels: p.labels.clone(),
-            nesting: 0,
-            loop_stack: Vec::new(),
-            active: HashSet::new(),
-            facts: Vec::new(),
-            stale_plan: std::mem::take(&mut p.stale_plan),
-            early_reads: std::mem::take(&mut p.early_reads),
-            scope: std::mem::take(&mut p.scope),
-            left: HashMap::new(),
-            given: HashMap::new(),
-            stored: Vec::new(),
-            dead_stores: std::mem::take(&mut p.dead_stores),
-            put_back: std::mem::take(&mut p.put_back),
-            memory_reads: std::mem::take(&mut p.memory_reads),
-            skipped: Default::default(),
-            printed_last: None,
-        };
-        names.stale.borrow_mut().clear();
-        p2.go(l.entry, None, base_depth);
-        let mut pending: Vec<usize> = p2
-            .labels
-            .iter()
-            .copied()
-            .filter(|n| !p2.emitted.contains(n))
-            .collect();
-        let mut rounds = 0;
-        while !pending.is_empty() && rounds < 64 + l.nodes.len() / MAX_NESTING {
-            rounds += 1;
-            pending.sort_by_key(|n| p2.g.rpo_index[*n]);
-            for n in pending {
-                if !p2.emitted.contains(&n) {
-                    p2.emit_node(n, None, base_depth);
-                }
-            }
-            pending = p2
-                .labels
-                .iter()
-                .copied()
-                .filter(|n| !p2.emitted.contains(n))
-                .collect();
-        }
-        p2.out
-    } else {
-        p.out
-    };
-    emit::name_labels(&drop_empty_else(&drop_unused_previous(&text)))
+    emit::name_labels(&drop_empty_else(&drop_unused_previous(&p.out)))
 }
 
 fn drop_unused_previous(text: &str) -> String {
@@ -4674,10 +4853,298 @@ fn payload_from_stores(stores: &[(ExprId, ExprId)], ptr: ExprId) -> Option<(Vec<
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::lift::{LNode, MemoryReads, MemoryWrites};
+
+    struct NodeSpec {
+        pc: usize,
+        stmts: Vec<Stmt>,
+        term: Term,
+    }
+
+    fn node(pc: usize, stmts: Vec<Stmt>, term: Term) -> NodeSpec {
+        NodeSpec { pc, stmts, term }
+    }
+
+    fn make_lifted(
+        specs: Vec<NodeSpec>,
+        edge_assigns: HashMap<(usize, usize), Vec<(ExprId, ExprId)>>,
+    ) -> Lifted {
+        let mut nodes: Vec<LNode> = specs
+            .into_iter()
+            .enumerate()
+            .map(|(id, spec)| {
+                let succs = match &spec.term {
+                    Term::Jump(t) => vec![*t],
+                    Term::Branch { t: Some(t), f, .. } => {
+                        if t == f {
+                            vec![*f]
+                        } else {
+                            vec![*t, *f]
+                        }
+                    }
+                    Term::Branch { t: None, f, .. } => vec![*f],
+                    Term::Switch { cases, .. } => cases.clone(),
+                    _ => vec![],
+                };
+                LNode {
+                    id,
+                    block: id,
+                    pc: spec.pc,
+                    stmts: spec.stmts,
+                    term: spec.term,
+                    preds: Vec::new(),
+                    succs,
+                    entry_stack: Vec::new(),
+                    exit_stack: Vec::new(),
+                    sgen: 0,
+                    mgen: 0,
+                }
+            })
+            .collect();
+        for id in 0..nodes.len() {
+            let succs = nodes[id].succs.clone();
+            for s in succs {
+                nodes[s].preds.push(id);
+            }
+        }
+        let n = nodes.len();
+        Lifted {
+            nodes,
+            entry: 0,
+            edge_assigns,
+            n_args: 0,
+            reprocess_count: 0,
+            ret_slot: None,
+            entry_states: vec![None; n],
+            node_map: HashMap::new(),
+            entry_loads: MemoryReads::default(),
+            mem_writes: MemoryWrites::default(),
+            loose: HashMap::new(),
+            frame: None,
+        }
+    }
+
+    fn sstore(slot: u64, val: u64, gen: u32) -> Stmt {
+        Stmt::SStore {
+            key: expr::konst(U256::from_u64(slot)),
+            val: expr::konst(U256::from_u64(val)),
+            transient: false,
+            gen,
+        }
+    }
+
     #[test]
     fn empty_branches_are_dropped() {
         let t = "            } else {\n                if (32 > returndatasize()) {\n                }\n                log1(x);\n            }\n";
         let out = super::drop_empty_else(t);
         assert!(!out.contains("if (32"), "{}", out);
+    }
+
+    #[test]
+    fn nested_catch_shared_tail_structures_without_labels() {
+        let a = expr::intern(Node::Arg(0));
+        let b = expr::intern(Node::Arg(1));
+        let c = expr::intern(Node::Arg(2));
+        let d = expr::intern(Node::Arg(3));
+        let e = expr::intern(Node::Arg(4));
+        let l = make_lifted(
+            vec![
+                node(
+                    0x10,
+                    vec![],
+                    Term::Branch {
+                        cond: a,
+                        t: Some(1),
+                        f: 4,
+                    },
+                ),
+                node(
+                    0x20,
+                    vec![],
+                    Term::Branch {
+                        cond: b,
+                        t: Some(5),
+                        f: 2,
+                    },
+                ),
+                node(
+                    0x30,
+                    vec![],
+                    Term::Branch {
+                        cond: c,
+                        t: Some(3),
+                        f: 5,
+                    },
+                ),
+                node(0x40, vec![sstore(7, 1, 1)], Term::Stop),
+                node(
+                    0x50,
+                    vec![],
+                    Term::Branch {
+                        cond: d,
+                        t: Some(6),
+                        f: 5,
+                    },
+                ),
+                node(
+                    0x906,
+                    vec![],
+                    Term::Branch {
+                        cond: e,
+                        t: Some(7),
+                        f: 8,
+                    },
+                ),
+                node(0x60, vec![sstore(5, 2, 2)], Term::Stop),
+                node(0x70, vec![sstore(6, 3, 3)], Term::Stop),
+                node(0x80, vec![sstore(6, 4, 4)], Term::Stop),
+            ],
+            HashMap::new(),
+        );
+        let names = Names::default();
+        let out = structure(&l, &names, 0);
+        assert!(!out.contains("goto "), "unexpected goto:\n{out}");
+        assert!(!out.contains("L906:"), "unexpected label:\n{out}");
+        assert_eq!(out.matches("stor_6 = 3;").count(), 1, "{out}");
+        assert_eq!(out.matches("stor_6 = 4;").count(), 1, "{out}");
+        assert!(out.contains("stor_7 = 1;"), "{out}");
+        assert!(out.contains("stor_5 = 2;"), "{out}");
+    }
+
+    #[test]
+    fn nested_catch_shared_tail_with_shared_return_structures_without_labels() {
+        let a = expr::intern(Node::Arg(0));
+        let b = expr::intern(Node::Arg(1));
+        let c = expr::intern(Node::Arg(2));
+        let l = make_lifted(
+            vec![
+                node(
+                    0x10,
+                    vec![],
+                    Term::Branch {
+                        cond: a,
+                        t: Some(3),
+                        f: 1,
+                    },
+                ),
+                node(
+                    0x20,
+                    vec![],
+                    Term::Branch {
+                        cond: b,
+                        t: Some(2),
+                        f: 3,
+                    },
+                ),
+                node(0x30, vec![sstore(5, 1, 1)], Term::Jump(6)),
+                node(
+                    0x269,
+                    vec![],
+                    Term::Branch {
+                        cond: c,
+                        t: Some(4),
+                        f: 5,
+                    },
+                ),
+                node(0x40, vec![sstore(6, 2, 2)], Term::Jump(6)),
+                node(0x50, vec![sstore(6, 3, 3)], Term::Jump(6)),
+                node(0x60, vec![], Term::Stop),
+            ],
+            HashMap::new(),
+        );
+        let names = Names::default();
+        let out = structure(&l, &names, 0);
+        assert!(!out.contains("goto "), "unexpected goto:\n{out}");
+        assert!(!out.contains("L269:"), "unexpected label:\n{out}");
+        assert_eq!(out.matches("stor_6 = 2;").count(), 1, "{out}");
+        assert_eq!(out.matches("stor_6 = 3;").count(), 1, "{out}");
+        assert!(out.contains("stor_5 = 1;"), "{out}");
+    }
+
+    #[test]
+    fn trivial_merge_tail_to_stop_is_duplicated_without_label() {
+        let a = expr::intern(Node::Arg(0));
+        let b = expr::intern(Node::Arg(1));
+        let v8 = expr::intern(Node::Var(8));
+        let v9 = expr::intern(Node::Var(9));
+        let mut edges = HashMap::new();
+        edges.insert((1, 3), vec![(v8, expr::konst(U256::ZERO))]);
+        edges.insert((2, 3), vec![(v8, expr::konst(U256::ONE))]);
+        edges.insert((3, 4), vec![(v9, v8)]);
+        edges.insert((1, 4), vec![(v9, expr::konst(U256::from_u64(2)))]);
+        edges.insert((2, 4), vec![(v9, expr::konst(U256::from_u64(3)))]);
+        let l = make_lifted(
+            vec![
+                node(
+                    0x10,
+                    vec![],
+                    Term::Branch {
+                        cond: a,
+                        t: Some(1),
+                        f: 2,
+                    },
+                ),
+                node(
+                    0x20,
+                    vec![],
+                    Term::Branch {
+                        cond: b,
+                        t: Some(3),
+                        f: 4,
+                    },
+                ),
+                node(
+                    0x30,
+                    vec![],
+                    Term::Branch {
+                        cond: b,
+                        t: Some(3),
+                        f: 4,
+                    },
+                ),
+                node(0x8da, vec![], Term::Jump(4)),
+                node(
+                    0x900,
+                    vec![],
+                    Term::Branch {
+                        cond: v9,
+                        t: Some(5),
+                        f: 6,
+                    },
+                ),
+                node(0x910, vec![sstore(1, 1, 1)], Term::Stop),
+                node(0x920, vec![], Term::Stop),
+            ],
+            edges,
+        );
+        let names = Names::default();
+        let out = structure(&l, &names, 0);
+        assert!(!out.contains("goto "), "unexpected goto:\n{out}");
+        assert!(!out.contains("L8da:"), "unexpected label:\n{out}");
+    }
+
+    #[test]
+    fn while_loop_formats_non_bool_condition_with_not_equal_zero() {
+        let a = expr::intern(Node::Arg(0));
+        let l = make_lifted(
+            vec![
+                node(
+                    0x10,
+                    vec![],
+                    Term::Branch {
+                        cond: a,
+                        t: Some(1),
+                        f: 2,
+                    },
+                ),
+                node(0x20, vec![sstore(1, 1, 1)], Term::Jump(0)),
+                node(0x30, vec![], Term::Stop),
+            ],
+            HashMap::new(),
+        );
+        let names = Names::default();
+        let out = structure(&l, &names, 0);
+        assert!(out.contains("while (arg0 != 0) {"), "{out}");
     }
 }

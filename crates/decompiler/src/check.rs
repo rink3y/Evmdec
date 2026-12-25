@@ -339,6 +339,7 @@ struct Ran {
     // A call was answered with less than the memory the code gave it to answer into.
     short: bool,
     wanted: Vec<Change>,
+    first_load: Option<U256>,
     steps: usize,
 }
 
@@ -1003,27 +1004,23 @@ fn run(
         None
     };
     // Comparisons recorded inside a timed-out loop reflect mid-loop counters rather than exit
-    // conditions. Replace them with small-length mutations for huge loaded storage slots.
+    // conditions. Replace them with small-length mutations for the earliest huge loaded slot
+    // so array or string length slots are shrunk before any loop element slots.
     if effect.is_none() {
         wanted.clear();
-        if !input.unset {
-            for &(slot, val) in &loads {
-                if val.bits() > 16 {
-                    for small in [U256::ZERO, U256::from_u64(4)] {
-                        let change = Change::Stored(slot, small);
-                        wanted.retain(|w| *w != change);
-                        wanted.push(change);
-                    }
-                }
+        if let Some((slot, _)) = loads.iter().find(|(_, val)| val.bits() > 10) {
+            for small in [U256::ZERO, U256::from_u64(4)] {
+                let change = Change::Stored(*slot, small);
+                wanted.retain(|w| *w != change);
+                wanted.push(change);
             }
-            let extra = wanted.len().saturating_sub(NOTED);
-            wanted.drain(..extra);
         }
     }
     Ran {
         effect,
         short,
         wanted,
+        first_load: loads.first().map(|(slot, _)| *slot),
         steps: taken,
     }
 }
@@ -1527,7 +1524,10 @@ pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize
                 continue;
             }
             let branches_before = reached.len();
+            let queue_before = queue.len();
+            let queued_before = queued_for_root;
             let a = run(original, &input, STEPS, Some(&mut reached), None);
+            let first_load = a.first_load;
             let new_branch = reached.len() > branches_before;
             let did_not_return = a.effect.as_ref().is_none_or(|e| !e.ok);
             // The last comparisons of a run are the ones that decided how it ended.
@@ -1571,7 +1571,9 @@ pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize
                 checked.unsettled += 1;
                 continue;
             };
-            if a.ok && !a.storage.is_empty() && states.len() < MAX_SAVED_STATES {
+            // Only record states built from clean unset storage so random huge words never
+            // poison stateful prefixes with runaway array or string lengths.
+            if input.unset && a.ok && !a.storage.is_empty() && states.len() < MAX_SAVED_STATES {
                 let mut combined = input.stored.clone();
                 combined.extend(a.storage.iter().map(|(k, v)| (*k, *v)));
                 if !states.iter().any(|s| s.storage == combined) {
@@ -1601,6 +1603,23 @@ pub fn compare(original: &[u8], candidate: &[u8], entries: &[Entry], runs: usize
             // Storage no compiler would have written, such as a string whose length and
             // flag disagree, is refused by a newer build and read as it lies by an old one.
             if entry.loose && !b.ok && panic_code(&b.data) == Some(U256::from_u64(0x22)) {
+                // Do not fan out mutations from a corrupt storage bytes encoding. On a root
+                // draw, replace them with valid short and long storage bytes encodings.
+                queue.truncate(queue_before);
+                queued_for_root = queued_before;
+                if depth == 0 {
+                    if let Some(slot) = first_load {
+                        let short_abc = (U256::from_u64(0x616263) << 232) | U256::from_u64(6);
+                        let long_33 = U256::from_u64(67);
+                        for encoded in [short_abc, long_33] {
+                            let change = Change::Stored(slot, encoded);
+                            if !input.already_has(&change) && queued_for_root < MAX_QUEUED {
+                                queue.push((input.with(&change), depth + 1));
+                                queued_for_root += 1;
+                            }
+                        }
+                    }
+                }
                 checked.unsettled += 1;
                 continue;
             }
@@ -2173,6 +2192,49 @@ mod tests {
         };
         let report = compare(&bc, &bc, &[entry], 8);
         assert!(report.equal());
+        assert_eq!(report.functions[0].unproven, None);
+        assert!(report.functions[0].returned > 0);
+    }
+
+    #[test]
+    fn timeout_shrinking_prioritizes_length_slot_over_loop_element_slots() {
+        let bc = code("60005b806005541115601957806110000154506001016002565b00");
+        let entry = Entry {
+            selector: Some(0x7f71_3b76),
+            signature: "smallSum()".to_string(),
+            loose: false,
+            under: None,
+        };
+        let report = compare(&bc, &bc, &[entry], 8);
+        assert!(report.equal());
+        assert_eq!(report.functions[0].unproven, None);
+        assert!(report.functions[0].returned > 0);
+        assert!(
+            report.functions[0].unsettled * 3 < report.functions[0].runs,
+            "unsettled={} runs={}",
+            report.functions[0].unsettled,
+            report.functions[0].runs
+        );
+    }
+
+    #[test]
+    fn loose_panic_0x22_does_not_fan_out_and_seeds_valid_storage_bytes() {
+        let original = code("600254600116600a57005b00");
+        let candidate = code(
+            "60025480600116601457\
+             60ff16603e10601f5700\
+             5b60011c602011601f5700\
+             5b7f4e487b7100000000000000000000000000000000000000000000000000000000600052\
+             602260045260246000fd",
+        );
+        let entry = Entry {
+            selector: Some(0xfde0_e7a8),
+            signature: "blob()".to_string(),
+            loose: true,
+            under: None,
+        };
+        let report = compare(&original, &candidate, &[entry], 16);
+        assert!(report.equal(), "{:?}", report.functions[0].differs);
         assert_eq!(report.functions[0].unproven, None);
         assert!(report.functions[0].returned > 0);
     }

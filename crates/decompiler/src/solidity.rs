@@ -46,6 +46,10 @@ fn elementary(ty: &str) -> bool {
         || sized(ty, "bytes", |n| (1..=32).contains(&n))
 }
 
+fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
 /* An ABI type as a function header writes it. A tuple needs a struct declared for it,
 which this form does not make, so a function with one stays out of the headers. */
 fn written(ty: &str, place: &str) -> Option<String> {
@@ -652,17 +656,6 @@ fn taking_value(head: String, text: String, paid: bool) -> (String, String) {
     (head, format!("        require(msg.value == 0);\n{text}"))
 }
 
-fn reach_asked(message: &str) -> Option<Reach> {
-    let declared = message.contains("Function declared as");
-    let reads = message.contains("requires \"view\"");
-    let writes = message.contains("requires non-payable");
-    match (declared, reads, writes) {
-        (true, true, _) => Some(Reach::Reads),
-        (true, _, true) => Some(Reach::Writes),
-        _ => None,
-    }
-}
-
 /* A test a decoder makes on where a dynamic argument lies and how long it is. The
 compiler makes these itself for a header that declares the argument. Such a test weighs
 places in the call data against its length or the most a decoder allows, and nothing the
@@ -716,13 +709,14 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
         let unpaid = code == "require(msg.value == 0);" || tokens.contains(&code);
         (payable || !unpaid) && !made && !tested
     };
+    let buildable = !plain.drafted || c.refused == Refused::KeptAsCode;
     /* A function that takes no ether is not let read the value sent, and the compiler
-    has already refused a call that sent any. Where framed code tests the value together
-    with something else, the value in that test is the nothing it has to be. */
+    has already refused a call that sent any. Where code tests the value together with
+    something else, the value in that test is the nothing it has to be. */
     let unpaid = |l: String| {
         let code = l.trim_start();
         let joined = code.starts_with("require(msg.value | ") && code.ends_with(" == 0);");
-        match !payable && !plain.drafted && f.framed.is_some() && joined {
+        match external && !payable && buildable && joined {
             true => l.replace("msg.value", "0"),
             false => l,
         }
@@ -753,10 +747,15 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
     let lines = failure_selector_read(lines);
     let walked = RefCell::default();
     let quiet_own = |name: &str| quiet_helper(c, name, &[], &walked);
+    let quiet_first = |name: &str| quiet_after_writes(c, name, &walked);
     let lines = scratch_taken_for_its_call(without_scratch_before_taking(lines), &quiet_own);
-    let lines = unplaced_blocks_refused(untaken_blocks_named(ends_stated(lines), &quiet_own));
+    let lines = untaken_blocks_named_with(ends_stated(lines), &quiet_own, &quiet_first);
+    let lines = unplaced_blocks_refused(without_unread_blocks(lines));
     let lines = without_dead_stores(lines);
-    let mut lines = shared_tails(copies_kept(pushed(without_unread_blocks(lines))));
+    let mut lines = shared_tails(copies_kept_for(
+        pushed(without_unread_blocks(lines)),
+        buildable,
+    ));
     if lines.last().is_some_and(|l| l == "        return;") {
         lines.pop();
     }
@@ -770,13 +769,16 @@ fn body(c: &Contract, f: &Function, plain: &Plain<'_>) -> String {
     let text = saved_as_stored(c, &plain.layout.renamed, &text);
     let text = through_accessors(&text, &hashed_variables(c));
     let text = through_items(&text, &lists_without_length(c, &plain.layout.renamed));
-    let text = match plain.drafted {
-        true => text,
-        false => through_slots(
-            &copies_called(&text),
-            f.framed.is_some(),
-            &plain.layout.text,
-        ),
+    let text = match buildable {
+        false => text,
+        true => {
+            let text = through_slots(&copies_called(&text), framed.is_some(), &plain.layout.text);
+            let text = through_raw_strings(c, f, &plain.layout.renamed, &text);
+            match c.compiler.kind == Kind::Vyper {
+                true => through_vyper_maps(c, f, &plain.layout.renamed, &text),
+                false => text,
+            }
+        }
     };
     let head = crate::decompile::fmt_function_header(f);
     let named = c.functions.iter().map(|f| f.name.as_str());
@@ -1605,15 +1607,28 @@ fn unplaced(lines: &[String], block: &str) -> Vec<usize> {
 starts. A file reads that start as the lines that use the block begin, and it is the
 place the code wrote to as long as nothing from the first of those lines to the last
 makes the compiler put something there. Where that holds the block is named. */
-fn untaken_blocks_named(
+#[cfg(test)]
+fn untaken_blocks_named(lines: Vec<String>, leaves_memory: &dyn Fn(&str) -> bool) -> Vec<String> {
+    untaken_blocks_named_with(lines, leaves_memory, leaves_memory)
+}
+
+fn untaken_blocks_named_with(
     mut lines: Vec<String>,
     leaves_memory: &dyn Fn(&str) -> bool,
+    leaves_first: &dyn Fn(&str) -> bool,
 ) -> Vec<String> {
     /* These set the start of free memory or end the call, and put nothing there. A
     line that reads the start for another block is not among them: two blocks named at
     one start would be one block, where the code took the first before the second. */
     let own = ["_take", "_return", "_revert"];
     let still = |l: &String| quiet_but_for(l, &|name| own.contains(&name) || leaves_memory(name));
+    let first_ok = |l: &String| quiet_but_for(l, &|name| own.contains(&name) || leaves_first(name));
+    let loop_open = |l: &String| {
+        let code = l.trim_start();
+        ["while (", "do {", "for ("]
+            .iter()
+            .any(|head| code.starts_with(head))
+    };
     let named = lines.iter().flat_map(|l| blocks_named(l));
     let named: BTreeSet<String> = named.map(str::to_string).collect();
     for block in named {
@@ -1621,18 +1636,30 @@ fn untaken_blocks_named(
         let (Some(first), Some(last)) = (loose.first().copied(), loose.last().copied()) else {
             continue;
         };
-        if kept_as_values(&lines, &block) || !lies_at_free_memory(&lines, &block, first) {
+        let open = if stands_under(&lines, first, last) {
+            first
+        } else {
+            let Some(parent) = (0..first).rev().find(|&p| {
+                !lines[p].trim_start().starts_with('}')
+                    && !loop_open(&lines[p])
+                    && stands_under(&lines, p, last)
+            }) else {
+                continue;
+            };
+            parent
+        };
+        if kept_as_values(&lines, &block) || !lies_at_free_memory(&lines, &block, open) {
             continue;
         }
         let placed = placings(&lines, &block);
         // A placing between them would be a second place for the one name.
-        let again = placed.iter().any(|t| (first..=last).contains(t));
+        let again = placed.iter().any(|t| (open..=last).contains(t));
         /* The code may take the block once it has written it, further down the same
         way through the function. The block is then named where it is first written
         and taken where the code takes it, at the end that taking states. */
         let later = placed.iter().copied();
         let later: Vec<usize> = later
-            .filter(|t| *t > last && stands_under(&lines, first, *t))
+            .filter(|t| *t > last && stands_under(&lines, open, *t))
             .collect();
         let named_there = format!("{block} = _free(); ");
         let takes = |t: &usize| {
@@ -1640,17 +1667,20 @@ fn untaken_blocks_named(
             code.starts_with(&format!("{named_there}_take("))
         };
         let end = later.last().copied().unwrap_or(last);
-        let calm = (first..=end).all(|i| later.contains(&i) || still(&lines[i]));
-        let one_way = stands_under(&lines, first, last);
-        if again || !one_way || !later.iter().all(takes) || !calm {
+        let calm = (open..=end).all(|i| {
+            later.contains(&i)
+                || still(&lines[i])
+                || (i == first && open == first && first_ok(&lines[i]))
+        });
+        if again || !later.iter().all(takes) || !calm {
             continue;
         }
         for t in later {
             lines[t] = lines[t].replacen(&named_there, "", 1);
         }
-        written_as_calls(&mut lines[first..=last], &block);
-        let naming = format!("{}{block} = _free();", " ".repeat(depth_of(&lines[first])));
-        lines.insert(first, naming);
+        written_as_calls(&mut lines[open..=last], &block);
+        let naming = format!("{}{block} = _free();", " ".repeat(depth_of(&lines[open])));
+        lines.insert(open, naming);
     }
     lines
 }
@@ -1851,6 +1881,65 @@ fn quiet_helper(c: &Contract, name: &str, also: &[&str], walked: &RefCell<Walked
     quiet
 }
 
+/* A helper that may use temporary compiler memory (such as `keccak256(abi.encode(...))`)
+only before writing any memory itself is safe to call as the very first use of a fresh
+untaken block: nothing lies in that block yet, and once the helper writes to it nothing
+else in the helper allocates. */
+fn quiet_after_writes(c: &Contract, name: &str, walked: &RefCell<Walked>) -> bool {
+    if quiet_helper(c, name, &[], walked) {
+        return true;
+    }
+    let helper = |f: &&Function| f.kind == FnKind::Internal && !f.inlined && f.name == name;
+    let Some(f) = c.functions.iter().find(helper) else {
+        return false;
+    };
+    let flines: Vec<String> = f.code.lines().map(str::to_string).collect();
+    let follows = |called: &str| quiet_helper(c, called, &[], walked);
+    let temp_hash = |called: &str| matches!(called, "keccak256" | "encode") || follows(called);
+    let mut stack = vec![false];
+    for (idx, line) in flines.iter().enumerate() {
+        let code = line.trim();
+        if code == "} else {" {
+            if stack.len() >= 2 {
+                let parent = stack[stack.len() - 2];
+                if let Some(top) = stack.last_mut() {
+                    *top = parent;
+                }
+            }
+            continue;
+        }
+        if code == "}" {
+            let child = stack.pop().unwrap_or(false);
+            if let Some(parent) = stack.last_mut() {
+                *parent |= child;
+            } else {
+                stack.push(child);
+            }
+            continue;
+        }
+        let written = *stack.last().unwrap_or(&false);
+        if !quiet_but_for(line, &follows) {
+            let allowed = !written
+                && !in_loop(&flines, idx)
+                && code.contains("keccak256(abi.encode(")
+                && quiet_but_for(line, &temp_hash);
+            if !allowed {
+                return false;
+            }
+        }
+        if code.starts_with("mem[") || WRITERS.iter().any(|w| code.starts_with(w)) {
+            if let Some(top) = stack.last_mut() {
+                *top = true;
+            }
+        }
+        if code.ends_with('{') {
+            let cur = *stack.last().unwrap_or(&false);
+            stack.push(cur);
+        }
+    }
+    true
+}
+
 const TAKES: [&str; 4] = ["_take", "_free", "_return", "_revert"];
 
 /* A text that names places in memory by number says what the code says only in a file
@@ -1929,19 +2018,33 @@ fn raw_write(code: &str) -> Option<String> {
     copied.into_iter().flatten().next()
 }
 
+fn end_test_names(code: &str) -> Option<(&str, &str)> {
+    let test = code
+        .strip_prefix("if ((")?
+        .strip_suffix(")) _panic(0x41);")?;
+    let (one, other) = test.split_once(" || ")?;
+    let (end, _) = [one, other]
+        .iter()
+        .find_map(|side| side.split_once(" > "))?;
+    let (_, block) = [one, other]
+        .iter()
+        .find_map(|side| side.split_once(" < "))?;
+    let follows = numbered_name(end, "ptr") == Some(end) && end != block;
+    follows.then_some((end, block))
+}
+
 /* A compiler tests that a new block fits before it takes it, and code may write a block
 before it takes it. Either names the block ahead of its taking. Nothing is lost by taking
 it first, where the lines between do nothing but that test and those writes, and the end
 of the block is known as they start. The test names the end by the block that would
 follow, which this function never takes, so it is given the end the taking states. */
 fn taken_first(lines: &[String], block: &str, first: usize, taking: usize) -> Option<Vec<String>> {
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let taken = lines[taking].trim_start();
     let end = taken.strip_prefix(&format!("{block} = _free(); _take("))?;
     let end = end.strip_suffix(");")?;
     let plain = end
         .match_indices('(')
-        .all(|(at, _)| !end[..at].ends_with(word));
+        .all(|(at, _)| !end[..at].ends_with(is_word));
     let between = &lines[first..taking];
     let level = depth_of(&lines[taking]);
     let inside = depth_of(&lines[first]) == level && between.iter().all(|l| depth_of(l) >= level);
@@ -1953,22 +2056,16 @@ fn taken_first(lines: &[String], block: &str, first: usize, taking: usize) -> Op
             .map_or("", |(left, _)| left);
         left.rsplit(' ').next() == Some(name)
     };
-    let names = end.split(|c: char| !word(c)).filter(|w| !w.is_empty());
+    let names = end.split(|c: char| !is_word(c)).filter(|w| !w.is_empty());
     let mut names = names.filter(|w| *w != block && !w.starts_with(|c: char| c.is_ascii_digit()));
     let known = names.all(|name| !between.iter().any(|l| gives(l, name)));
     if !(plain && inside && calm && known) {
         return None;
     }
     let tested = |code: &str| -> Option<String> {
-        let test = code
-            .strip_prefix("if ((")?
-            .strip_suffix(")) _panic(0x41);")?;
-        let (one, other) = test.split_once(" || ")?;
-        let sides = [one.split_once(" > "), other.split_once(" > ")];
-        let (new_end, _) = sides.into_iter().flatten().next()?;
-        let follows = numbered_name(new_end, "ptr") == Some(new_end) && new_end != block;
-        let given = lines.iter().any(|l| gives(l, new_end));
-        (follows && !given).then(|| renamed(code, &[(new_end.into(), end.into())]))
+        let (new_end, _) = end_test_names(code)?;
+        let follows = new_end != block && !lines.iter().any(|l| gives(l, new_end));
+        follows.then(|| renamed(code, &[(new_end.into(), end.into())]))
     };
     let mut out: Vec<String> = lines[..first].to_vec();
     out.push(lines[taking].clone());
@@ -1996,20 +2093,8 @@ fn ends_stated(mut lines: Vec<String>) -> Vec<String> {
         lines.iter().any(gives)
     };
     for at in 0..lines.len() {
-        let code = lines[at].trim_start();
-        let test = code.strip_prefix("if ((");
-        let test = test.and_then(|t| t.strip_suffix(")) _panic(0x41);"));
-        let sides = test.and_then(|t| t.split_once(" || "));
-        let named = sides.and_then(|(one, other)| {
-            let (end, _) = [one, other]
-                .iter()
-                .find_map(|side| side.split_once(" > "))?;
-            let (_, block) = [one, other]
-                .iter()
-                .find_map(|side| side.split_once(" < "))?;
-            let follows = numbered_name(end, "ptr") == Some(end) && end != block;
-            follows.then(|| (end.to_string(), block.to_string()))
-        });
+        let named = end_test_names(lines[at].trim_start())
+            .map(|(end, block)| (end.to_string(), block.to_string()));
         let Some((end, block)) = named.filter(|(end, _)| !given(end, &lines)) else {
             continue;
         };
@@ -2038,6 +2123,12 @@ fn scratch_taken_for_its_call(
     let handed_on =
         "assembly { returndatacopy(0, 0, returndatasize()) revert(0, returndatasize()) }";
     let quiet = |l: &String| quiet_but_for(l, leaves_memory) || l.trim_start() == handed_on;
+    let loop_open = |l: &String| {
+        let code = l.trim_start();
+        ["while (", "do {", "for ("]
+            .iter()
+            .any(|head| code.starts_with(head))
+    };
     let named = lines.iter().flat_map(|l| blocks_named(l));
     let named: BTreeSet<String> = named.map(str::to_string).collect();
     for block in named {
@@ -2068,7 +2159,14 @@ fn scratch_taken_for_its_call(
             continue;
         };
         let later = loose.last().is_some_and(|last| *last > call);
-        let behind = !lies_at_free_memory(&lines, &block, first);
+        let unnamed = match in_loop(&lines, first) {
+            true => taken_unnamed(&lines),
+            false => taken_unnamed(&lines[..first]),
+        };
+        let loop_local = !unnamed
+            && earlier_blocks_taken(&lines, &block, first)
+            && !(first..=call).any(|i| loop_open(&lines[i]));
+        let behind = !lies_at_free_memory(&lines, &block, first) && !loop_local;
         let again = placings(&lines, &block)
             .iter()
             .any(|t| (first..=call).contains(t));
@@ -2146,10 +2244,43 @@ fn saved_as_stored(c: &Contract, renamed: &[(String, String)], text: &str) -> St
     fixed.collect::<Vec<_>>().join("\n")
 }
 
+fn list_target(text: &str) -> bool {
+    let end = text.find(|c: char| !is_word(c)).unwrap_or(text.len());
+    if !identifier(&text[..end]) {
+        return false;
+    }
+    let mut rest = &text[end..];
+    while !rest.is_empty() {
+        if let Some(inner) = rest.strip_prefix('[') {
+            let Some(close) = closing(inner, '[', ']') else {
+                return false;
+            };
+            if close == 0 {
+                return false;
+            }
+            rest = &inner[close + 1..];
+        } else if let Some(member) = rest.strip_prefix('.') {
+            let end = member.find(|c: char| !is_word(c)).unwrap_or(member.len());
+            if !identifier(&member[..end]) {
+                return false;
+            }
+            rest = &member[end..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 /* What a compiler writes for `push` and `pop`: the length moves by one and the last
 element is written or cleared, between the compiler's own tests for an index past the end
 and for an empty list. A file says it with the one word, which makes the same tests. */
 fn pushed(lines: Vec<String>) -> Vec<String> {
+    fn unwrapped(s: &str) -> &str {
+        s.strip_prefix("unchecked(")
+            .and_then(|inner| inner.strip_suffix(')'))
+            .unwrap_or(s)
+    }
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -2158,15 +2289,11 @@ fn pushed(lines: Vec<String>) -> Vec<String> {
         let at = |k: usize| lines.get(i + k).map(|l| l.trim_start());
         let grown = code.split_once(".length = ").and_then(|(list, rest)| {
             // Code built since 0.8 makes the step without a test, as its `push` does.
-            let stepped = rest.strip_suffix(';')?;
-            let wraps = stepped.strip_prefix("unchecked(");
-            let stepped = wraps
-                .and_then(|inner| inner.strip_suffix(')'))
-                .unwrap_or(stepped);
+            let stepped = unwrapped(rest.strip_suffix(';')?);
             let saved = stepped.strip_suffix(" + 1")?;
             let read = format!("uint256 {saved} = {list}.length;");
             let just_read = out.last().is_some_and(|l| l.trim_start() == read);
-            (just_read && identifier(list)).then_some((list, saved))
+            (just_read && list_target(list)).then_some((list, saved))
         });
         if let Some((list, saved)) = grown {
             let within = [
@@ -2190,16 +2317,36 @@ fn pushed(lines: Vec<String>) -> Vec<String> {
         let emptied = code
             .strip_prefix("if (")
             .and_then(|rest| rest.strip_suffix(".length == 0) _panic(0x31);"))
-            .filter(|list| identifier(list));
+            .or_else(|| {
+                code.strip_prefix("assert(")
+                    .and_then(|rest| rest.strip_suffix(".length != 0);"))
+            })
+            .filter(|list| list_target(list));
         if let Some(list) = emptied {
-            let shape = [
-                format!("if ({list}.length - 1 >= {list}.length) _panic(0x32);"),
-                format!("{list}[{list}.length - 1] = 0;"),
-                format!("{list}.length = {list}.length - 1;"),
+            let last = format!("{list}.length - 1");
+            let within = [
+                format!("if ({last} >= {list}.length) _panic(0x32);"),
+                format!("if (unchecked({last}) >= {list}.length) _panic(0x32);"),
+                format!("assert({last} < {list}.length);"),
             ];
-            if (0..3).all(|k| at(k + 1) == Some(shape[k].as_str())) {
+            let tested = usize::from(at(1).is_some_and(|l| within.iter().any(|t| t == l)));
+            let cleared = at(1 + tested).is_some_and(|l| {
+                l.strip_prefix(&format!("{list}["))
+                    .and_then(|rest| rest.split_once("] = "))
+                    .and_then(|(idx, val)| Some((idx, val.strip_suffix(';')?)))
+                    .is_some_and(|(idx, val)| {
+                        unwrapped(idx) == last
+                            && matches!(val, "0" | "address(0)" | "false" | "bytes32(0)")
+                    })
+            });
+            let shrunk = at(2 + tested).is_some_and(|l| {
+                l.strip_prefix(&format!("{list}.length = "))
+                    .and_then(|rest| rest.strip_suffix(';'))
+                    .is_some_and(|expr| unwrapped(expr) == last)
+            });
+            if cleared && shrunk {
                 out.push(format!("{pad}{list}.pop();"));
-                i += 4;
+                i += 3 + tested;
                 continue;
             }
         }
@@ -2390,32 +2537,46 @@ reads, as a compiler may keep values of its own there. Two such copies are safe 
 same. After a copy of the data a call gave back, code that only hands that data on and
 leaves reads nothing a compiler put in memory. And a copy of the whole call data that is
 only read back whole is the call data. */
-fn copies_kept(mut lines: Vec<String>) -> Vec<String> {
+#[cfg(test)]
+fn copies_kept(lines: Vec<String>) -> Vec<String> {
+    copies_kept_for(lines, true)
+}
+
+fn copies_kept_for(mut lines: Vec<String>, buildable: bool) -> Vec<String> {
     let flag_test = |code: &str| {
         let test = code.strip_prefix("if (").map(|t| t.trim_start_matches('!'));
         let flag = test.and_then(|t| Some((t, numbered_name(t, "success_")?)));
         flag.is_some_and(|(test, flag)| &test[flag.len()..] == ") {")
     };
+    let writes_quietly = |code: &str| {
+        (raw_write(code).is_some() || WRITERS.iter().any(|w| code.starts_with(w)))
+            && quiet(code, &[])
+    };
+    let leaves = |code: &str| {
+        (code.starts_with("_return(") || code.starts_with("_revert("))
+            && quiet(code, &["_return", "_revert"])
+    };
     for i in 0..lines.len() {
         let code = lines[i].trim();
-        let inner = code.strip_prefix("mem[").and_then(|c| c.strip_suffix("];"));
-        let sides = inner.and_then(|c| c.split_once("] = returndata["));
-        let parts =
-            sides.and_then(|(to, from)| Some((to.split_once(":+")?, from.split_once(":+")?)));
-        let Some(((to, size), (from, same))) = parts.filter(|(to, from)| to.1 == from.1) else {
+        let wanted = buildable || (code.contains(":+") && code.contains("] = returndata["));
+        let Some(stored) =
+            raw_write(code).filter(|s| wanted && !s.contains("mem[") && quiet(code, &[]))
+        else {
             continue;
         };
         let depth = depth_of(&lines[i]);
-        let leaves = |code: &str| code.starts_with("_return(") || code.starts_with("_revert(");
         let passed = |code: &str| {
-            flag_test(code) || leaves(code) || matches!(code, HANDED_ON | "}" | "} else {")
+            flag_test(code)
+                || leaves(code)
+                || (buildable && writes_quietly(code))
+                || matches!(code, HANDED_ON | "}" | "} else {")
         };
         let mut after = lines[i + 1..].iter().map(|l| (depth_of(l), l.trim()));
         let end =
             after.find(|(at, code)| *at < depth || !passed(code) || (*at == depth && leaves(code)));
         let left = end.is_some_and(|(at, code)| at == depth && leaves(code));
-        if left && size == same {
-            lines[i] = format!("{}_copy_returned({to}, {from}, {size});", " ".repeat(depth));
+        if left {
+            lines[i] = format!("{}{stored}", " ".repeat(depth));
         }
     }
     let copied = |l: &String| -> Option<String> {
@@ -2445,7 +2606,7 @@ fn copies_kept(mut lines: Vec<String>) -> Vec<String> {
     }
     let all = lines.iter().enumerate().filter(|(i, l)| !own(*i, l));
     let kept: Vec<String> = all.map(|(_, l)| l.replace(&read, "msg.data")).collect();
-    copies_kept(kept)
+    copies_kept_for(kept, buildable)
 }
 
 /* A variable kept at the hash of a name, as a proxy keeps its implementation, has no
@@ -3029,6 +3190,405 @@ fn through_slots(text: &str, framed: bool, layout: &str) -> String {
     lines.collect::<Vec<String>>().join("\n")
 }
 
+fn hashed_slot(slot: u64) -> String {
+    let mut word = [0u8; 32];
+    word[24..].copy_from_slice(&slot.to_be_bytes());
+    format!("0x{}", crate::hex::encode_plain(&keccak::keccak256(&word)))
+}
+
+fn word_context(line: &str, at: usize, end: usize, c: &Contract) -> bool {
+    if line[..at].matches('"').count() % 2 == 1 {
+        return false;
+    }
+    let before = line[..at].trim_end();
+    let after = line[end..].trim_start();
+    if after.starts_with(['.', '[', '(']) {
+        return false;
+    }
+    let ops = [
+        "&", "|", "^", ">>", "<<", "+", "-", "*", "/", "%", "==", "!=", "<", ">",
+    ];
+    if ops
+        .iter()
+        .any(|op| after.starts_with(op) || before.ends_with(op))
+        || before.ends_with('~')
+    {
+        return true;
+    }
+    let code = line.trim_start();
+    if before.ends_with(" =") && after.starts_with(';') {
+        if code.starts_with("uint256 ") {
+            return true;
+        }
+        if let Some((lhs, _)) = code.split_once(" = ") {
+            if numbered_name(lhs, "v") == Some(lhs) || numbered_name(lhs, "t") == Some(lhs) {
+                return true;
+            }
+        }
+    }
+    let mut depth = 0i32;
+    let mut arg_idx = 0usize;
+    let mut open_pos = None;
+    for (i, ch) in line[..at].char_indices().rev() {
+        match ch {
+            ')' | ']' => depth += 1,
+            '(' | '[' => {
+                if depth == 0 {
+                    if ch == '(' {
+                        open_pos = Some(i);
+                    }
+                    break;
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => arg_idx += 1,
+            _ => {}
+        }
+    }
+    if let Some(open) = open_pos {
+        let callee_start = line[..open].rfind(|ch| !is_word(ch)).map_or(0, |i| i + 1);
+        let callee = &line[callee_start..open];
+        let raw_arg = matches!(
+            callee,
+            "_store"
+                | "_sstore"
+                | "_tstore"
+                | "_byte"
+                | "_wrapping_add"
+                | "_wrapping_sub"
+                | "_wrapping_mul"
+                | "_wrapping_exp"
+                | "_div"
+                | "_mod"
+                | "_sdiv"
+                | "_smod"
+        );
+        if raw_arg {
+            return true;
+        }
+        if let Some(helper) = c
+            .functions
+            .iter()
+            .find(|h| h.kind == FnKind::Internal && h.name == callee)
+        {
+            if helper
+                .params
+                .get(arg_idx)
+                .is_some_and(|p| p.ty == "uint256")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn storage_name<'a>(renamed_vars: &'a [(String, String)], orig: &'a str) -> &'a str {
+    renamed_vars
+        .iter()
+        .find(|(from, _)| from == orig)
+        .map_or(orig, |(_, to)| to.as_str())
+}
+
+/* Raw word-level accesses to storage `string` or `bytes` variables (length bit-twiddling,
+word-indexed data slots, or passing the raw length word to an internal helper) are illegal
+on `string`/`bytes storage ref` in Solidity and are lowered to `_sload`/`_sstore` at the
+variable's exact storage slot, leaving valid Solidity `return name;` accesses intact. */
+fn through_raw_strings(
+    c: &Contract,
+    f: &Function,
+    renamed_vars: &[(String, String)],
+    text: &str,
+) -> String {
+    let shadowed = |name: &str| {
+        f.params.iter().any(|p| p.name == name) || f.locals.iter().any(|(l, _)| l == name)
+    };
+    let string_params: BTreeSet<&str> = f
+        .params
+        .iter()
+        .filter(|p| matches!(p.ty.as_str(), "string" | "bytes"))
+        .map(|p| p.name.as_str())
+        .collect();
+    let parse_slot = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+    let top_strings: Vec<(&str, u64, String)> = c
+        .storage
+        .iter()
+        .filter(|v| {
+            v.fields.is_empty()
+                && v.members.is_empty()
+                && matches!(v.ty.as_str(), "string" | "bytes")
+        })
+        .filter_map(|v| {
+            let name = storage_name(renamed_vars, &v.name);
+            let slot = parse_slot(&v.slot)?;
+            (!shadowed(name) && mentions(text, name)).then(|| (name, slot, hashed_slot(slot)))
+        })
+        .collect();
+    let string_vars: BTreeSet<&str> = top_strings.iter().map(|(n, ..)| *n).collect();
+    let member_strings: Vec<(&str, u64, &str, u64)> = c
+        .storage
+        .iter()
+        .filter(|v| {
+            !v.members.is_empty()
+                && v.ty.starts_with("mapping(")
+                && v.ty.matches(" => ").count() == 1
+        })
+        .flat_map(|v| {
+            let name = storage_name(renamed_vars, &v.name);
+            let slot = parse_slot(&v.slot);
+            v.members.iter().filter_map(move |m| {
+                let raw_member =
+                    matches!(m.ty.as_str(), "string" | "bytes") || m.ty.ends_with("[]");
+                let slot = slot?;
+                (raw_member && !shadowed(name) && mentions(text, name)).then_some((
+                    name,
+                    slot,
+                    m.name.as_str(),
+                    m.offset,
+                ))
+            })
+        })
+        .collect();
+    if top_strings.is_empty() && member_strings.is_empty() {
+        return text.to_string();
+    }
+    let replace_reads = |line: &str, name: &str, slot: u64, base: &str| -> String {
+        let mut line = line.to_string();
+        let indexed = format!("{name}[");
+        let mut from = 0;
+        while let Some(found) = line[from..].find(&indexed) {
+            let at = from + found;
+            let inside = at + indexed.len();
+            let apart = !line[..at].ends_with(is_word) && !line[..at].ends_with('.');
+            let Some(end) = closing(&line[inside..], '[', ']').filter(|_| apart) else {
+                from = inside;
+                continue;
+            };
+            let idx = line[inside..inside + end].trim();
+            let read = match idx {
+                "0" => format!("_sload({base})"),
+                _ => format!("_sload({base} + ({idx}))"),
+            };
+            line.replace_range(at..inside + end + 1, &read);
+            from = at + read.len();
+        }
+        let mut from = 0;
+        while let Some(found) = line[from..].find(name) {
+            let at = from + found;
+            let end = at + name.len();
+            let apart = !line[..at].ends_with(is_word)
+                && !line[..at].ends_with('.')
+                && !line[end..].starts_with(is_word);
+            if apart && word_context(&line, at, end, c) {
+                let read = format!("_sload({slot})");
+                line.replace_range(at..end, &read);
+                from = at + read.len();
+            } else {
+                from = end;
+            }
+        }
+        line
+    };
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    for (name, slot, base) in &top_strings {
+        let indexed_open = format!("{name}[");
+        let assign_open = format!("{name} = ");
+        for line in &mut lines {
+            let code = line.trim_start();
+            let pad = &line[..line.len() - code.len()];
+            if let Some(rest) = code.strip_prefix(&indexed_open) {
+                if let Some(end) = closing(rest, '[', ']') {
+                    if let Some(val) = rest[end + 1..]
+                        .strip_prefix(" = ")
+                        .and_then(|v| v.strip_suffix(';'))
+                    {
+                        let idx = rest[..end].trim();
+                        let target = match idx {
+                            "0" => base.clone(),
+                            _ => format!("{base} + ({idx})"),
+                        };
+                        let val = replace_reads(val, name, *slot, base);
+                        *line = format!("{pad}_sstore({target}, {val});");
+                        continue;
+                    }
+                }
+            }
+            if let Some(val) = code
+                .strip_prefix(&assign_open)
+                .and_then(|v| v.strip_suffix(';'))
+            {
+                let vtrim = val.trim();
+                let is_str_val = vtrim.starts_with('"')
+                    || vtrim.starts_with("hex\"")
+                    || vtrim.starts_with("string(")
+                    || vtrim.starts_with("bytes(")
+                    || vtrim.starts_with("_string(")
+                    || vtrim.starts_with("_bytes(")
+                    || string_params.contains(vtrim)
+                    || string_vars.contains(vtrim);
+                if !is_str_val {
+                    let val = replace_reads(val, name, *slot, base);
+                    *line = format!("{pad}_sstore({slot}, {val});");
+                    continue;
+                }
+            }
+            *line = replace_reads(line, name, *slot, base);
+        }
+    }
+    for (name, slot, member, offset) in &member_strings {
+        let open = format!("{name}[");
+        let suffix = format!(".{member}");
+        for line in &mut lines {
+            let mut from = 0;
+            while let Some(found) = line[from..].find(&open) {
+                let at = from + found;
+                let inside = at + open.len();
+                let apart = !line[..at].ends_with(is_word) && !line[..at].ends_with('.');
+                let Some(end) = closing(&line[inside..], '[', ']').filter(|_| apart) else {
+                    from = inside;
+                    continue;
+                };
+                let after_bracket = inside + end + 1;
+                if !line[after_bracket..].starts_with(&suffix) {
+                    from = inside;
+                    continue;
+                }
+                let expr_end = after_bracket + suffix.len();
+                if line[expr_end..].starts_with(is_word) || !word_context(line, at, expr_end, c) {
+                    from = expr_end;
+                    continue;
+                }
+                let key = &line[inside..inside + end];
+                let base = format!("uint256(keccak256(abi.encode({key}, uint256({slot}))))");
+                let addr = match *offset {
+                    0 => base,
+                    off => format!("{base} + {off}"),
+                };
+                let read = format!("_sload({addr})");
+                line.replace_range(at..expr_end, &read);
+                from = at + read.len();
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+/* Vyper hashes mapping keys as `keccak256(slot, key)`, opposite to Solidity's `(key, slot)`.
+Lowering Vyper mapping reads and writes to `_sload`/`_sstore` with the Vyper slot formula
+preserves exact storage layout in compiled Solidity. */
+fn through_vyper_maps(
+    c: &Contract,
+    f: &Function,
+    renamed_vars: &[(String, String)],
+    text: &str,
+) -> String {
+    let shadowed = |name: &str| {
+        f.params.iter().any(|p| p.name == name) || f.locals.iter().any(|(l, _)| l == name)
+    };
+    let parse_slot = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+    let maps: Vec<(&str, u64, usize, &str)> = c
+        .storage
+        .iter()
+        .filter(|v| v.fields.is_empty() && v.members.is_empty() && v.ty.starts_with("mapping("))
+        .filter_map(|v| {
+            let name = storage_name(renamed_vars, &v.name);
+            let slot = parse_slot(&v.slot)?;
+            let (keys, val_ty) = read_under(&v.ty);
+            let simple = matches!(val_ty, "uint256" | "address" | "bool" | "bytes32");
+            (simple && !keys.is_empty() && !shadowed(name) && mentions(text, name)).then_some((
+                name,
+                slot,
+                keys.len(),
+                val_ty,
+            ))
+        })
+        .collect();
+    if maps.is_empty() {
+        return text.to_string();
+    }
+    let parse_indices = |s: &str, depth: usize| -> Option<(Vec<String>, usize)> {
+        let mut keys = Vec::with_capacity(depth);
+        let mut pos = 0;
+        for _ in 0..depth {
+            if !s[pos..].starts_with('[') {
+                return None;
+            }
+            let close = closing(&s[pos + 1..], '[', ']')?;
+            keys.push(s[pos + 1..pos + 1 + close].to_string());
+            pos += close + 2;
+        }
+        (!s[pos..].starts_with('[')).then_some((keys, pos))
+    };
+    let vyper_slot = |slot: u64, keys: &[String]| -> String {
+        let mut expr = format!("uint256({slot})");
+        for key in keys {
+            expr = format!("uint256(keccak256(abi.encode({expr}, {key})))");
+        }
+        expr
+    };
+    let read_as = |slot_expr: &str, val_ty: &str| -> String {
+        match val_ty {
+            "address" => format!("address(uint160(_sload({slot_expr})))"),
+            "bool" => format!("(_sload({slot_expr}) != 0)"),
+            "bytes32" => format!("bytes32(_sload({slot_expr}))"),
+            _ => format!("_sload({slot_expr})"),
+        }
+    };
+    let write_as = |val: &str, val_ty: &str| -> String {
+        match val_ty {
+            "address" => format!("uint256(uint160({val}))"),
+            "bool" => format!("({val} ? 1 : 0)"),
+            "bytes32" => format!("uint256({val})"),
+            _ => val.to_string(),
+        }
+    };
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    for (name, slot, depth, val_ty) in &maps {
+        let open = format!("{name}[");
+        let replace_reads = |s: &str| -> String {
+            let mut line = s.to_string();
+            let mut from = 0;
+            while let Some(found) = line[from..].find(&open) {
+                let at = from + found;
+                let apart = !line[..at].ends_with(is_word) && !line[..at].ends_with('.');
+                let bracket = at + name.len();
+                let Some((keys, used)) = apart
+                    .then(|| parse_indices(&line[bracket..], *depth))
+                    .flatten()
+                else {
+                    from = bracket + 1;
+                    continue;
+                };
+                let slot_expr = vyper_slot(*slot, &keys);
+                let read = read_as(&slot_expr, val_ty);
+                line.replace_range(at..bracket + used, &read);
+                from = at + read.len();
+            }
+            line
+        };
+        for line in &mut lines {
+            let code = line.trim_start();
+            let pad = &line[..line.len() - code.len()];
+            if let Some(rest) = code.strip_prefix(name) {
+                if let Some((keys, used)) = parse_indices(rest, *depth) {
+                    if let Some(val) = rest[used..]
+                        .strip_prefix(" = ")
+                        .and_then(|v| v.strip_suffix(';'))
+                    {
+                        let keys: Vec<String> = keys.iter().map(|k| replace_reads(k)).collect();
+                        let val = replace_reads(val);
+                        let slot_expr = vyper_slot(*slot, &keys);
+                        *line = format!("{pad}_sstore({slot_expr}, {});", write_as(&val, val_ty));
+                        continue;
+                    }
+                }
+            }
+            *line = replace_reads(line);
+        }
+    }
+    lines.join("\n")
+}
+
 /* An array the code never asks the length of is not one a file can index. Old Vyper
 keeps a list where Solidity keeps the elements of an array, at the hash of its slot, and
 keeps no length beside it. Solidity tests every index against the length, finds nothing
@@ -3055,14 +3615,6 @@ fn lists_without_length<'a>(c: &'a Contract, renamed: &'a [(String, String)]) ->
 }
 
 fn through_items(text: &str, lists: &[&str]) -> String {
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let close = |rest: &str| {
-        let mut depth = 1i32;
-        rest.char_indices().find_map(|(i, c)| {
-            depth += i32::from(c == '[') - i32::from(c == ']');
-            (depth == 0).then_some(i)
-        })
-    };
     let mut text = text.to_string();
     for list in lists {
         let open = format!("{list}[");
@@ -3072,7 +3624,7 @@ fn through_items(text: &str, lists: &[&str]) -> String {
             let pad = &line[..line.len() - code.len()];
             // A line that sets an element, then every place one is read.
             let set = code.strip_prefix(&open).and_then(|rest| {
-                let end = close(rest)?;
+                let end = closing(rest, '[', ']')?;
                 let value = rest[end + 1..].strip_prefix(" = ")?.strip_suffix(';')?;
                 Some(format!("{pad}_put({list}, {}, {value});", &rest[..end]))
             });
@@ -3081,8 +3633,8 @@ fn through_items(text: &str, lists: &[&str]) -> String {
             while let Some(found) = line[from..].find(&open) {
                 let at = from + found;
                 let inside = at + open.len();
-                let apart = !line[..at].ends_with(word) && !line[..at].ends_with("_put(");
-                let Some(end) = close(&line[inside..]).filter(|_| apart) else {
+                let apart = !line[..at].ends_with(is_word) && !line[..at].ends_with("_put(");
+                let Some(end) = closing(&line[inside..], '[', ']').filter(|_| apart) else {
                     from = inside;
                     continue;
                 };
@@ -3782,6 +4334,37 @@ fn declarations(c: &Contract, f: &Function, text: &str) -> String {
     for name in words.iter().filter(|w| numbered(w, "ret_")) {
         let ty = result_type(c, text, name).unwrap_or_else(|| "uint256".to_string());
         out.push_str(&format!("        {ty} {name};\n"));
+    }
+    // Vyper framed locals (`loc_<hex>`) are declared as Solidity locals only when the
+    // body does not also read raw memory addresses that could alias them.
+    let raw_mem = [
+        "_return(", "_revert(", "_memory(", "_range(", "_keccak(", "mem[", "_copy",
+    ]
+    .iter()
+    .any(|m| text.contains(m));
+    if !raw_mem {
+        let hex_loc = |w: &str| {
+            w.strip_prefix("loc_")
+                .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_hexdigit()))
+        };
+        for name in words
+            .iter()
+            .filter(|w| hex_loc(w) && !f.locals.iter().any(|(l, _)| l == *w))
+        {
+            let assign = format!("{name} = ");
+            let given = text
+                .lines()
+                .find_map(|l| l.trim_start().strip_prefix(&assign)?.strip_suffix(';'));
+            let Some(rhs) = given else {
+                continue;
+            };
+            let ty = f
+                .params
+                .iter()
+                .find(|p| p.name == rhs && elementary(&p.ty))
+                .map_or("uint256", |p| p.ty.as_str());
+            out.push_str(&format!("        {ty} {name};\n"));
+        }
     }
     out
 }
@@ -4998,6 +5581,7 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
             if written.insert(head.clone()) {
                 let start = out.len();
                 let (kept, text) = packed_body(c, f, i, plain);
+                let (head, text) = taking_value(head, text, plain.paid.contains(&i));
                 let head = held_in_memory(&head, &text);
                 out.push_str(&format!("{kept}    {head} {{\n{text}    }}\n\n"));
                 spans.push((start, out.len(), i));
@@ -5009,10 +5593,11 @@ fn compose(c: &Contract, name: &str, shape: &Shape, plain: Option<&Plain<'_>>) -
         if let Some(plain) = plain.filter(drafted) {
             let head = drafted_header(f, &structs);
             let head = widened(head, plain.relaxed.get(&i));
-            let (head, text) = taking_value(head, body(c, f, plain), plain.paid.contains(&i));
+            let (kept, text) = packed_body(c, f, i, plain);
+            let (head, text) = taking_value(head, text, plain.paid.contains(&i));
             let head = held_in_memory(&head, &text);
             let start = out.len();
-            out.push_str(&format!("{head}{text}    }}\n\n"));
+            out.push_str(&format!("{kept}{head}{text}    }}\n\n"));
             spans.push((start, out.len(), i));
             let code = selector(f).filter(|_| f.signature.is_none());
             renamed.extend(code.map(|code| (written_selector(f), code)));
@@ -5562,7 +6147,7 @@ fn kept_another_way(c: &Contract, layout: &str, text: &str) -> Option<&'static s
                 return Some(VYPER_MAP);
             }
             let index = &text[at + reached.len()..];
-            let index = &index[..close_of(index).unwrap_or(index.len())];
+            let index = &index[..closing(index, '[', ']').unwrap_or(index.len())];
             if list && (index.contains(" << ") || index.contains(" * ")) {
                 return Some(BY_SLOT);
             }
@@ -5784,6 +6369,7 @@ fn headed(draft: &Draft, i: usize) -> bool {
         || text.starts_with("//")
         || text.starts_with("fallback()")
         || text.starts_with("receive()")
+        || text.starts_with("struct Locals_")
 }
 
 fn refusal(message: &str, about: &str) -> String {
@@ -5826,6 +6412,7 @@ struct Settled {
     plain: BTreeSet<usize>,
     relaxed: BTreeMap<usize, Reach>,
     paid: BTreeSet<usize>,
+    packed: BTreeSet<usize>,
     notes: BTreeMap<usize, String>,
     /* A function refused in its plain text is written once more with every place in
     memory as the number the code has for it. What it was first refused for, and that
@@ -5917,8 +6504,9 @@ fn unsound(
 }
 
 /* A fault a compiler would find is mended where a header can say more: that its
-function takes ether, reads the state or writes it. Any other is a fault of the function
-it lies in, and goes to `failed`. Says whether a header was given more to say. */
+function takes ether, reads the state or writes it, or moves locals into memory. Any
+other is a fault of the function it lies in, and goes to `failed`. Says whether a header
+or body was given more room. */
 fn eased(
     draft: &Draft,
     faults: &[sema::Fault],
@@ -5926,6 +6514,7 @@ fn eased(
     failed: &mut Vec<(usize, String)>,
 ) -> bool {
     let mut eased = false;
+    let mut newly_packed = BTreeSet::new();
     for fault in faults {
         let within = |(from, to, _): &(usize, usize, usize)| {
             *from <= fault.span.from && fault.span.from < *to
@@ -5950,6 +6539,20 @@ fn eased(
                 new
             }
             Some(_) => settled.relaxed.insert(owner, Reach::Writes) != Some(Reach::Writes),
+            None if fault.message == "Stack too deep." && !settled.tried.contains_key(&i) => {
+                let helper = draft
+                    .spans
+                    .get(at + 1)
+                    .map(|(_, _, h)| *h)
+                    .filter(|h| !headed(draft, *h));
+                let target = helper.unwrap_or(i);
+                if settled.packed.insert(target) {
+                    newly_packed.insert(target);
+                    true
+                } else {
+                    newly_packed.contains(&target)
+                }
+            }
             None => false,
         };
         eased |= more;
@@ -5990,6 +6593,7 @@ fn left(
         }
         let other_text = c.functions[i].numbered.is_some() && !followed.contains(&i);
         if other_text && !settled.tried.contains_key(&i) {
+            settled.packed.remove(&i);
             settled.tried.insert(i, (why, text_of(c, draft, i)));
             settled.numbered.insert(c.functions[i].pc);
             retried.insert(i);
@@ -6072,7 +6676,7 @@ pub fn draft(c: &Contract, name: &str) -> String {
             clean: printable(c).iter().all(stands),
             relaxed: &settled.relaxed,
             drafted: true,
-            packed: &BTreeSet::new(),
+            packed: &settled.packed,
             called: &Called::default(),
             bridged: &BTreeMap::new(),
             paid: &settled.paid,
@@ -6081,6 +6685,20 @@ pub fn draft(c: &Contract, name: &str) -> String {
         };
         let draft = compose(c, name, &shape, Some(&text));
         if c.refused == Refused::LeftAsText {
+            let faults = sema::faults(&draft.text);
+            let only_deep = !faults.is_empty()
+                && faults.iter().all(|f| {
+                    f.message == "Stack too deep."
+                        && draft
+                            .spans
+                            .iter()
+                            .find(|(from, to, _)| *from <= f.span.from && f.span.from < *to)
+                            .is_some_and(|(_, _, i)| c.functions[*i].kind == FnKind::Internal)
+                });
+            let mut ignored = Vec::new();
+            if only_deep && eased(&draft, &faults, &mut settled, &mut ignored) {
+                continue;
+            }
             return draft.text;
         }
         let faults = sema::faults(&draft.text);
@@ -6151,16 +6769,7 @@ returns every member in order, each in its own type. A member that is a mapping 
 list is left out by the compiler, so a struct with one is not taken for this. */
 fn struct_getter<'a>(c: &'a Contract, f: &Function, line: &str) -> Option<&'a str> {
     let listed = line.strip_prefix("return (")?.strip_suffix(");")?;
-    let mut parts: Vec<&str> = Vec::new();
-    let (mut depth, mut from) = (0i32, 0);
-    for (at, c) in listed.char_indices() {
-        depth += i32::from(matches!(c, '(' | '[')) - i32::from(matches!(c, ')' | ']'));
-        if depth == 0 && c == ',' {
-            parts.push(listed[from..at].trim());
-            from = at + 1;
-        }
-    }
-    parts.push(listed[from..].trim());
+    let parts: Vec<&str> = abi::split_top(listed).into_iter().map(str::trim).collect();
     let first = unwrapped(parts.first()?);
     let name = &first[..first.find('[')?];
     let v = c.storage.iter().find(|v| v.name == name)?;
@@ -6320,7 +6929,7 @@ fn raised_as(
         calling.map(|(i, _)| i)
     };
     let mut depth = runs;
-    let mut relaxed: BTreeMap<usize, Reach> = BTreeMap::new();
+    let relaxed: BTreeMap<usize, Reach> = BTreeMap::new();
     let mut packed: BTreeSet<usize> = BTreeSet::new();
     let mut mends = Mends::new();
     let mut bridges: BTreeMap<usize, Bridge> = BTreeMap::new();
@@ -6394,11 +7003,6 @@ fn raised_as(
                 }
                 let deep = refusal.message.contains("Stack too deep");
                 if failed.first().is_some_and(|i| deep && packed.insert(*i)) {
-                    continue;
-                }
-                let asked = reach_asked(&refusal.message).zip(failed.first().copied());
-                if let Some((reach, i)) = asked.filter(|(r, i)| relaxed.get(i) < Some(r)) {
-                    relaxed.insert(i, reach);
                     continue;
                 }
                 /* The compiler gives no place for an error it meets in code it writes
@@ -7696,5 +8300,183 @@ v2 = _word(returned_1, 0) != 0;";
         assert_eq!(one_value("    return (a[b(c)]);"), "    return a[b(c)];");
         assert_eq!(one_value("    return (a, b);"), "    return (a, b);");
         assert_eq!(one_value("    return (a) + (b);"), "    return (a) + (b);");
+    }
+
+    #[test]
+    fn by_slot_checks_only_inside_square_brackets() {
+        let layout = "    uint256[] stor_5;\n";
+        let c = crate::decompile::decompile(&[0x00], &crate::decompile::Options::default());
+        let ok = "    function f(uint256 a) external {\n        stor_5[prev] = a;\n        uint256 x = a << 5;\n    }";
+        assert_eq!(kept_another_way(&c, layout, ok), None);
+        let scaled = "    function f(uint256 i) external view returns (uint256) {\n        return stor_5[i * 2 + 1];\n    }";
+        assert_eq!(kept_another_way(&c, layout, scaled), Some(BY_SLOT));
+    }
+
+    #[test]
+    fn pop_folds_three_line_solc_0815_assert_06_and_indexed_lists() {
+        let lines = |text: &str| text.lines().map(str::to_string).collect::<Vec<_>>();
+        let solc0815 = lines(
+            "    if (stor_0.length == 0) _panic(0x31);\n    \
+             stor_0[stor_0.length - 1] = 0;\n    \
+             stor_0.length = stor_0.length - 1;",
+        );
+        assert_eq!(pushed(solc0815), lines("    stor_0.pop();"));
+        let solc06 = lines(
+            "    assert(stor_0.length != 0);\n    \
+             stor_0[stor_0.length - 1] = 0;\n    \
+             stor_0.length = stor_0.length - 1;",
+        );
+        assert_eq!(pushed(solc06), lines("    stor_0.pop();"));
+        let mapped_push = lines(
+            "    uint256 prev = perUser[msg.sender].length;\n    \
+             perUser[msg.sender].length = unchecked(prev + 1);\n    \
+             perUser[msg.sender][prev] = val;",
+        );
+        assert_eq!(
+            pushed(mapped_push),
+            lines("    perUser[msg.sender].push(val);")
+        );
+        let mapped_pop = lines(
+            "    if (perUser[msg.sender].length == 0) _panic(0x31);\n    \
+             perUser[msg.sender][perUser[msg.sender].length - 1] = 0;\n    \
+             perUser[msg.sender].length = perUser[msg.sender].length - 1;",
+        );
+        assert_eq!(pushed(mapped_pop), lines("    perUser[msg.sender].pop();"));
+    }
+
+    #[test]
+    fn non_ptr_slice_writes_before_return_lower_through_raw_write() {
+        let lines = |text: &str| text.lines().map(str::to_string).collect::<Vec<_>>();
+        let ir_ret = "        mem[0x0] = 32;\n        mem[0x20] = ret_1_0;\n        \
+                      mem[0x40:+ret_1_0] = mem[0xa0:+ret_1_0];\n        \
+                      _store(unchecked(ret_1_0 + 64), 0);\n        \
+                      _return(0x0, unchecked(ret_1_0 + 64));";
+        let got = copies_kept(lines(ir_ret));
+        assert_eq!(got[0], "        _store(0x0, 32);");
+        assert_eq!(got[1], "        _store(0x20, ret_1_0);");
+        assert_eq!(got[2], "        _copy(0x40, 0xa0, ret_1_0);");
+    }
+
+    #[test]
+    fn untaken_block_lifts_over_sibling_branches_and_loop_scratch_is_taken() {
+        let lines = |text: &str| text.lines().map(str::to_string).collect::<Vec<_>>();
+        let branched = "        if (a == 0) {\n            mem[ptr1:+arg1] = msg.data[arg0:+arg1];\n            \
+                        return uint256(_keccak(ptr1, arg1)) == 0;\n        } else {\n            \
+                        mem[ptr1] = 1;\n            return uint256(_keccak(ptr1, 32)) == 1;\n        }";
+        let lifted = untaken_blocks_named(lines(branched), &|_| false);
+        assert_eq!(lifted[0], "        ptr1 = _free();");
+        assert!(lifted
+            .iter()
+            .any(|l| l.contains("_copy_calldata(ptr1, arg0, arg1);")));
+        assert!(lifted.iter().any(|l| l.contains("_store(ptr1, 1);")));
+
+        let loop_scratch = "        ptr1 = _free(); _take(ptr1 + 64);\n        \
+                            while (i < n) {\n            \
+                            ret_1_0 = f(ptr3);\n            \
+                            (ok, ) = t.delegatecall(_range(ptr3, ret_1_0 - ptr3));\n            \
+                            if (x == 0) {\n                v = 96;\n            } else {\n                \
+                            ptr3 = _free(); _take(ptr3 + 64);\n                _store(ptr3, 1);\n            \
+                            }\n        }";
+        let taken = scratch_taken_for_its_call(lines(loop_scratch), &|name| name == "f");
+        assert!(
+            taken.iter().any(|l| l.trim() == "ptr3 = _free();"),
+            "{taken:?}"
+        );
+        assert!(
+            taken
+                .iter()
+                .any(|l| l.trim() == "_take(ptr3 + (ret_1_0 - ptr3));"),
+            "{taken:?}"
+        );
+        assert!(unplaced(&taken, "ptr3").is_empty(), "{taken:?}");
+    }
+
+    #[test]
+    fn raw_string_bit_twiddling_and_vyper_maps_lower_to_sload_and_sstore() {
+        let mut c = crate::decompile::decompile(&[0x00], &crate::decompile::Options::default());
+        c.storage.push(crate::decompile::StorageVar {
+            slot: "0x6".to_string(),
+            name: "stor_6".to_string(),
+            ty: "string".to_string(),
+            reads: 1,
+            writes: 1,
+            fixed_array: false,
+            fields: Vec::new(),
+            members: Vec::new(),
+        });
+        c.storage.push(crate::decompile::StorageVar {
+            slot: "0x2".to_string(),
+            name: "stor_2".to_string(),
+            ty: "mapping(address => uint256)".to_string(),
+            reads: 1,
+            writes: 1,
+            fixed_array: false,
+            fields: Vec::new(),
+            members: Vec::new(),
+        });
+        let f = c.functions[0].clone();
+        let renamed_vars = vec![
+            ("stor_6".to_string(), "name".to_string()),
+            ("stor_2".to_string(), "balances".to_string()),
+        ];
+        let raw_str =
+            "        if (name & 63 == 62) {\n            name[0] = name & 0xff00;\n            \
+                       name = 65;\n        }\n        uint256 prev = name;\n        return name;";
+        let lowered = through_raw_strings(&c, &f, &renamed_vars, raw_str);
+        assert!(lowered.contains("if (_sload(6) & 63 == 62)"), "{lowered}");
+        assert!(lowered.contains("_sstore(0x"), "{lowered}");
+        assert!(lowered.contains("_sstore(6, 65);"), "{lowered}");
+        assert!(lowered.contains("uint256 prev = _sload(6);"), "{lowered}");
+        assert!(lowered.ends_with("return name;"), "{lowered}");
+
+        let vyper = "        balances[msg.sender] = balances[msg.sender] + msg.value;";
+        let vlower = through_vyper_maps(&c, &f, &renamed_vars, vyper);
+        let slot = "uint256(keccak256(abi.encode(uint256(2), msg.sender)))";
+        assert_eq!(
+            vlower,
+            format!("        _sstore({slot}, _sload({slot}) + msg.value);")
+        );
+    }
+
+    #[test]
+    fn stack_too_deep_in_draft_queues_packed_retry_without_immediate_failure() {
+        let text = "contract C {\n    function f(uint256 a) external {\n        uint256 x = a;\n    }\n}\n".to_string();
+        let from = text.find("    function").unwrap();
+        let to = text.rfind("    }\n").unwrap() + 6;
+        let draft = Draft {
+            text: text.clone(),
+            spans: vec![(from, to, 0)],
+        };
+        let a_at = text.find("a)").unwrap();
+        let x_at = text.find("x =").unwrap();
+        let faults = vec![
+            sema::Fault {
+                span: syntax::Span {
+                    from: a_at,
+                    to: a_at + 1,
+                },
+                message: "Stack too deep.".to_string(),
+                needs: None,
+            },
+            sema::Fault {
+                span: syntax::Span {
+                    from: x_at,
+                    to: x_at + 1,
+                },
+                message: "Stack too deep.".to_string(),
+                needs: None,
+            },
+        ];
+        let mut settled = Settled::default();
+        let mut failed = Vec::new();
+        assert!(eased(&draft, &faults, &mut settled, &mut failed));
+        assert!(settled.packed.contains(&0));
+        assert!(
+            failed.is_empty(),
+            "same-round duplicates must not fail: {failed:?}"
+        );
+        // A second round still reporting Stack too deep gives up cleanly.
+        assert!(!eased(&draft, &faults, &mut settled, &mut failed));
+        assert!(!failed.is_empty());
     }
 }

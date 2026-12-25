@@ -51,11 +51,9 @@ impl SlotPath {
 }
 
 fn key_and_slot(words: &[ExprId], layout: MappingLayout) -> (ExprId, ExprId) {
-    let small = |e: ExprId| expr::as_const(e).is_some_and(|c| c.bits() <= 16);
-    if layout == MappingLayout::Vyper || (small(words[0]) && !small(words[1])) {
-        (words[1], words[0])
-    } else {
-        (words[0], words[1])
+    match layout {
+        MappingLayout::Vyper => (words[1], words[0]),
+        MappingLayout::Solidity => (words[0], words[1]),
     }
 }
 
@@ -102,12 +100,17 @@ fn slot_path_at(key: ExprId, layout: MappingLayout, depth: u32) -> Option<SlotPa
             Some(p)
         }
         Node::Op(op::ADD, v) => {
+            let valid_const_index = |e: ExprId| !expr::as_const(e).is_some_and(|c| !c.fits_u64());
             for (a, b) in [(v[0], v[1]), (v[1], v[0])] {
+                if !valid_const_index(b) {
+                    continue;
+                }
                 if let Node::Keccak(w, 0) = expr::node(a) {
                     if w.len() == 1 {
-                        let mut p = slot_path_at(w[0], layout, depth + 1)?;
-                        p.steps.push(Step::Index(b));
-                        return Some(p);
+                        if let Some(mut p) = slot_path_at(w[0], layout, depth + 1) {
+                            p.steps.push(Step::Index(b));
+                            return Some(p);
+                        }
                     }
                 }
                 if let Some(Some((root, k))) = expr::as_const(a).and_then(precomputed_element) {
@@ -125,16 +128,41 @@ fn slot_path_at(key: ExprId, layout: MappingLayout, depth: u32) -> Option<SlotPa
             for (a, b) in [(v[0], v[1]), (v[1], v[0])] {
                 if let Some(c) = expr::as_const(b) {
                     if c.fits_u64() && c.low_u64() < 1 << 16 {
-                        let mut p = slot_path_at(a, layout, depth + 1)?;
-                        p.steps.push(Step::Offset(c.low_u64()));
-                        return Some(p);
+                        if let Some(mut p) = slot_path_at(a, layout, depth + 1) {
+                            if !p.steps.is_empty() {
+                                let off = c.low_u64();
+                                if off > 0 {
+                                    match p.steps.last_mut() {
+                                        Some(Step::Offset(prev)) => {
+                                            let sum = prev.checked_add(off)?;
+                                            if sum >= 1 << 16 {
+                                                return None;
+                                            }
+                                            *prev = sum;
+                                        }
+                                        _ => p.steps.push(Step::Offset(off)),
+                                    }
+                                }
+                                return Some(p);
+                            }
+                        }
                     }
                 }
             }
             for (a, b) in [(v[0], v[1]), (v[1], v[0])] {
+                if expr::is_const(b) {
+                    continue;
+                }
                 if let Some(mut p) = slot_path_at(a, layout, depth + 1) {
-                    p.steps.push(Step::Index(b));
-                    return Some(p);
+                    if !p.steps.is_empty() && slot_path_at(b, layout, depth + 1).is_none() {
+                        match p.steps.last_mut() {
+                            Some(Step::Index(prev)) => {
+                                *prev = expr::op2(op::ADD, *prev, b);
+                            }
+                            _ => p.steps.push(Step::Index(b)),
+                        }
+                        return Some(p);
+                    }
                 }
             }
             None
@@ -148,6 +176,7 @@ pub struct FieldRef {
     pub key: ExprId,
     pub bit_offset: u32,
     pub bits: u32,
+    pub signed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,32 +210,41 @@ fn shifted_slot(e: ExprId) -> Option<(ExprId, u32)> {
 }
 
 pub fn field_read(e: ExprId) -> Option<FieldRef> {
-    let field = |key, bit_offset, bits| FieldRef {
+    let field = |key, bit_offset, bits, signed| FieldRef {
         key,
         bit_offset,
         bits,
+        signed,
     };
     match expr::node(e) {
-        Node::Op(op::AND, v) => {
-            let m = expr::as_const(v[1])?;
+        Node::Op(op::AND, v) => [(v[0], v[1]), (v[1], v[0])].into_iter().find_map(|(x, m)| {
+            let m = expr::as_const(m)?;
             if !m.is_low_mask() {
                 return None;
             }
-            let (k, s) = shifted_slot(v[0])?;
-            (s + m.bits() <= 256 && (s > 0 || m.bits() < 256)).then(|| field(k, s, m.bits()))
-        }
+            let (k, s) = shifted_slot(x)?;
+            (s + m.bits() <= 256 && (s > 0 || m.bits() < 256)).then(|| field(k, s, m.bits(), false))
+        }),
         Node::Op(op::SIGNEXTEND, v) => {
             let nb = expr::as_const(v[0])?;
             if !nb.fits_u64() || nb.low_u64() >= 31 {
                 return None;
             }
-            let (k, s) = shifted_slot(v[1])?;
             let bits = 8 * (nb.low_u64() as u32 + 1);
-            (s + bits <= 256).then(|| field(k, s, bits))
+            let (k, s) = shifted_slot(v[1]).or_else(|| {
+                let Node::Op(op::AND, w) = expr::node(v[1]) else {
+                    return None;
+                };
+                [(w[0], w[1]), (w[1], w[0])].into_iter().find_map(|(x, m)| {
+                    let m = expr::as_const(m)?;
+                    (m.is_low_mask() && m.bits() >= bits).then(|| shifted_slot(x))?
+                })
+            })?;
+            (s + bits <= 256).then(|| field(k, s, bits, true))
         }
         Node::Op(op::SHR, _) | Node::Op(op::DIV, _) => {
             let (k, s) = shifted_slot(e)?;
-            (s > 0).then(|| field(k, s, 256 - s))
+            (s > 0).then(|| field(k, s, 256 - s, false))
         }
         _ => None,
     }
@@ -253,10 +291,17 @@ pub fn field_writes(key: ExprId, val: ExprId) -> Vec<FieldWrite> {
         }),
         _ => None,
     };
-    let Some(keep) = leaves.iter().find_map(|e| kept(*e)) else {
+    let mut keep_iter = leaves.iter().filter_map(|e| kept(*e));
+    let Some(keep) = keep_iter.next() else {
         return Vec::new();
     };
+    if keep_iter.next().is_some() {
+        return Vec::new();
+    }
     let cleared = !keep;
+    if cleared.is_zero() || keep.is_zero() {
+        return Vec::new();
+    }
     let run_at = |shift: u32| (!(cleared >> shift)).trailing_zeros();
     let low_masked = |e: ExprId| match expr::node(e) {
         Node::Op(op::AND, w) => [(w[0], w[1]), (w[1], w[0])].into_iter().find_map(|(m, x)| {
@@ -266,32 +311,88 @@ pub fn field_writes(key: ExprId, val: ExprId) -> Vec<FieldWrite> {
         }),
         _ => None,
     };
+    let non_low_mask_spills = |e: ExprId, shift: u32| match expr::node(e) {
+        Node::Op(op::AND, w) => [(w[0], w[1]), (w[1], w[0])]
+            .into_iter()
+            .any(|(m, _)| expr::as_const(m).is_some_and(|m| !((m << shift) & !cleared).is_zero())),
+        _ => false,
+    };
     let mut out = Vec::new();
+    let mut covered = U256::ZERO;
     for leaf in leaves.into_iter().filter(|e| kept(*e).is_none()) {
-        let found = shifted_then_masked(leaf).or_else(|| match expr::node(leaf) {
-            Node::Op(op::SHL, v) => {
-                let shift = expr::as_const(v[0]).filter(|s| s.fits_u64())?.low_u64();
-                let shift = u32::try_from(shift).ok().filter(|s| *s < 256)?;
-                let (bits, value) = low_masked(v[1]).unwrap_or((run_at(shift), v[1]));
-                Some(FieldWrite {
-                    bit_offset: shift,
-                    bits,
-                    value,
-                })
+        let found = shifted_then_masked(leaf).or_else(|| {
+            if let Some(c) = expr::as_const(leaf) {
+                if c.is_zero() || !(c & !cleared).is_zero() {
+                    return None;
+                }
+                let shift = (c.trailing_zeros() / 8) * 8;
+                let bits = run_at(shift);
+                let shifted = c >> shift;
+                return (bits > 0 && bits < 256 && (shifted & !expr::mask_bits(bits)).is_zero())
+                    .then(|| FieldWrite {
+                        bit_offset: shift,
+                        bits,
+                        value: expr::konst(shifted),
+                    });
             }
-            _ => {
-                let (bits, value) = low_masked(leaf).unwrap_or((run_at(0), leaf));
-                Some(FieldWrite {
-                    bit_offset: 0,
-                    bits,
-                    value,
-                })
+            match expr::node(leaf) {
+                Node::Op(op::SHL, v) => {
+                    let shift = expr::as_const(v[0]).filter(|s| s.fits_u64())?.low_u64();
+                    let shift = u32::try_from(shift).ok().filter(|s| *s < 256)?;
+                    let (bits, value) = match low_masked(v[1]) {
+                        Some((mbits, x)) => (mbits, x),
+                        None if non_low_mask_spills(v[1], shift) => return None,
+                        None => (run_at(shift), v[1]),
+                    };
+                    Some(FieldWrite {
+                        bit_offset: shift,
+                        bits,
+                        value,
+                    })
+                }
+                _ => {
+                    let (bits, value) = match low_masked(leaf) {
+                        Some((mbits, x)) => (mbits, x),
+                        None if non_low_mask_spills(leaf, 0) => return None,
+                        None => (run_at(0), leaf),
+                    };
+                    Some(FieldWrite {
+                        bit_offset: 0,
+                        bits,
+                        value,
+                    })
+                }
             }
         });
-        match found {
-            Some(w) if w.bits > 0 && w.bits < 256 && run_at(w.bit_offset) >= w.bits => out.push(w),
-            _ => return Vec::new(),
+        let Some(mut w) = found else {
+            return Vec::new();
+        };
+        if w.bits == 0
+            || w.bits >= 256
+            || w.bit_offset + w.bits > 256
+            || run_at(w.bit_offset) < w.bits
+        {
+            return Vec::new();
         }
+        let mut written = expr::mask_bits(w.bits) << w.bit_offset;
+        if !(written & !cleared).is_zero() || !(covered & written).is_zero() {
+            return Vec::new();
+        }
+        // A 1-bit boolean written at a byte-aligned offset whose containing byte is cleared
+        // writes the full byte with its upper 7 bits zeroed.
+        if w.bits == 1 && w.bit_offset.is_multiple_of(8) {
+            let byte = expr::mask_bits(8) << w.bit_offset;
+            if (byte & !cleared).is_zero() && (covered & byte).is_zero() {
+                w.bits = 8;
+                w.value = expr::op2(op::AND, w.value, expr::konst(U256::ONE));
+                written = byte;
+            }
+        }
+        covered = covered | written;
+        out.push(w);
+    }
+    if covered != cleared {
+        return Vec::new();
     }
     out
 }
@@ -304,7 +405,7 @@ pub fn field_write(key: ExprId, val: ExprId) -> Option<FieldWrite> {
             };
             let field = !keep;
             let shift = field.trailing_zeros();
-            if k == key && !field.is_zero() && (field >> shift).is_low_mask() {
+            if k == key && !field.is_zero() && !keep.is_zero() && (field >> shift).is_low_mask() {
                 return Some(FieldWrite {
                     bit_offset: shift,
                     bits: (field >> shift).bits(),
@@ -335,14 +436,33 @@ pub fn field_write(key: ExprId, val: ExprId) -> Option<FieldWrite> {
             continue;
         };
         let cleared = mask.count_ones();
+        if cleared == 0 || cleared >= 256 {
+            continue;
+        }
+        let at = mask.trailing_zeros();
+        if !(mask >> at).is_low_mask() {
+            continue;
+        }
         if let Some(w) = shifted_then_masked(new) {
-            return Some(w);
+            let written = expr::mask_bits(w.bits) << w.bit_offset;
+            if w.bit_offset == at && w.bits <= cleared && (written & !mask).is_zero() {
+                let value = if w.bits == cleared {
+                    w.value
+                } else {
+                    expr::op2(op::AND, w.value, expr::konst(expr::mask_bits(w.bits)))
+                };
+                return Some(FieldWrite {
+                    bit_offset: at,
+                    bits: cleared,
+                    value,
+                });
+            }
+            continue;
         }
         /* The bits the mask clears say which field is written. A constant put there is
         already in place, so it is the field's value once moved down. */
-        let at = mask.trailing_zeros();
-        if let (Some(c), true) = (expr::as_const(new), cleared > 0) {
-            let whole = (mask >> at).is_low_mask() && (c & !mask).is_zero();
+        if let Some(c) = expr::as_const(new) {
+            let whole = (c & !mask).is_zero();
             return whole.then(|| FieldWrite {
                 bit_offset: at,
                 bits: cleared,
@@ -350,32 +470,61 @@ pub fn field_write(key: ExprId, val: ExprId) -> Option<FieldWrite> {
             });
         }
         let (shift, inner) = match expr::node(new) {
-            Node::Op(op::SHL, w) if expr::as_const(w[0]).is_some_and(|s| s.fits_u64()) => {
-                (expr::as_const(w[0]).map_or(0, |s| s.low_u64() as u32), w[1])
-            }
+            Node::Op(op::SHL, w) => match expr::as_const(w[0]) {
+                Some(s) if s.fits_u64() && s.low_u64() < 256 => (s.low_u64() as u32, w[1]),
+                _ => continue,
+            },
             Node::Op(op::MUL, w) => match (expr::as_const(w[0]), expr::as_const(w[1])) {
-                (Some(c), _) if c.is_power_of_two() => (c.trailing_zeros(), w[1]),
-                (_, Some(c)) if c.is_power_of_two() => (c.trailing_zeros(), w[0]),
+                (Some(c), _) if c.is_power_of_two() && c.trailing_zeros() > 0 => {
+                    (c.trailing_zeros(), w[1])
+                }
+                (_, Some(c)) if c.is_power_of_two() && c.trailing_zeros() > 0 => {
+                    (c.trailing_zeros(), w[0])
+                }
                 _ => (0, new),
             },
             _ => (0, new),
         };
-        let (bits, value) = match expr::node(inner) {
-            Node::Op(op::AND, w) => match (expr::as_const(w[0]), expr::as_const(w[1])) {
-                (_, Some(m)) if m.is_low_mask() => (m.bits(), w[0]),
-                (Some(m), _) if m.is_low_mask() => (m.bits(), w[1]),
-                _ => (cleared, inner),
-            },
-            _ => (cleared, inner),
-        };
-        // A value left where it is cannot be the value of a field that starts higher.
-        if bits > 0 && shift + bits <= 256 && (shift > 0 || at == 0) {
-            return Some(FieldWrite {
-                bit_offset: shift,
-                bits,
-                value,
-            });
+        if shift != at || shift + cleared > 256 {
+            continue;
         }
+        let value = match expr::node(inner) {
+            Node::Op(op::AND, w) => match (expr::as_const(w[0]), expr::as_const(w[1])) {
+                (_, Some(m)) if m.is_low_mask() => {
+                    if m.bits() > cleared {
+                        continue;
+                    }
+                    if m.bits() == cleared {
+                        w[0]
+                    } else {
+                        inner
+                    }
+                }
+                (Some(m), _) if m.is_low_mask() => {
+                    if m.bits() > cleared {
+                        continue;
+                    }
+                    if m.bits() == cleared {
+                        w[1]
+                    } else {
+                        inner
+                    }
+                }
+                (_, Some(m)) | (Some(m), _) => {
+                    if !((m << shift) & !mask).is_zero() {
+                        continue;
+                    }
+                    inner
+                }
+                _ => inner,
+            },
+            _ => inner,
+        };
+        return Some(FieldWrite {
+            bit_offset: at,
+            bits: cleared,
+            value,
+        });
     }
     None
 }
@@ -667,8 +816,26 @@ mod tests {
         let p = slot_path(e, MappingLayout::Vyper).expect("path");
         assert_eq!(p.root, U256::from_u64(3));
         assert_eq!(p.steps, vec![Step::Key(key)]);
-        let p = slot_path(e, MappingLayout::Solidity).expect("path");
-        assert_eq!(p.root, U256::from_u64(3));
+        // Under Solidity layout, words[1] is the slot; a non-slot variable cannot be swapped with words[0].
+        assert_eq!(slot_path(e, MappingLayout::Solidity), None);
+    }
+
+    #[test]
+    fn solidity_small_key_does_not_swap_with_nested_or_large_slot() {
+        let outer_key = expr::var(12);
+        let inner = expr::intern(Node::Keccak(vec![outer_key, k(5)], 0));
+        // m[outer_key][0] in Solidity: keccak256(0, keccak256(outer_key, 5))
+        let nested = expr::intern(Node::Keccak(vec![k(0), inner], 0));
+        let p = slot_path(nested, MappingLayout::Solidity).expect("nested path");
+        assert_eq!(p.root, U256::from_u64(5));
+        assert_eq!(p.steps, vec![Step::Key(outer_key), Step::Key(k(0))]);
+
+        // ERC-7201 / large base slot with small constant key 1
+        let big_slot = U256::from_u64(0x1234_5678);
+        let namespaced = expr::intern(Node::Keccak(vec![k(1), expr::konst(big_slot)], 0));
+        let p = slot_path(namespaced, MappingLayout::Solidity).expect("namespaced path");
+        assert_eq!(p.root, big_slot);
+        assert_eq!(p.steps, vec![Step::Key(k(1))]);
     }
 
     #[test]
@@ -697,6 +864,68 @@ mod tests {
     }
 
     #[test]
+    fn slot_path_rejects_unsound_add_heuristics() {
+        let x = expr::var(20);
+        let y = expr::var(21);
+        // x - 1, x + 0x10000, x + 1 must not invent a storage root
+        assert_eq!(
+            slot_path(
+                expr::op2(op::ADD, x, expr::konst(U256::MAX)),
+                MappingLayout::Solidity
+            ),
+            None
+        );
+        assert_eq!(
+            slot_path(expr::op2(op::ADD, x, k(0x10000)), MappingLayout::Solidity),
+            None
+        );
+        assert_eq!(
+            slot_path(expr::op2(op::ADD, x, k(1)), MappingLayout::Solidity),
+            None
+        );
+        // Negative constant offset from keccak slot must be rejected
+        let map_slot = expr::intern(Node::Keccak(vec![x, k(5)], 0));
+        assert_eq!(
+            slot_path(
+                expr::op2(op::ADD, map_slot, expr::konst(U256::MAX)),
+                MappingLayout::Solidity
+            ),
+            None
+        );
+        let arr_base = expr::intern(Node::Keccak(vec![k(2)], 0));
+        assert_eq!(
+            slot_path(
+                expr::op2(op::ADD, arr_base, expr::konst(U256::MAX)),
+                MappingLayout::Solidity
+            ),
+            None
+        );
+        // Sum of two independent slot paths is ambiguous -> None
+        let other_map = expr::intern(Node::Keccak(vec![y, k(6)], 0));
+        assert_eq!(
+            slot_path(
+                expr::op2(op::ADD, map_slot, other_map),
+                MappingLayout::Solidity
+            ),
+            None
+        );
+        // Valid: mapping => fixed array index
+        let p = slot_path(expr::op2(op::ADD, map_slot, y), MappingLayout::Solidity).expect("path");
+        assert_eq!(p.root, U256::from_u64(5));
+        assert_eq!(p.steps, vec![Step::Key(x), Step::Index(y)]);
+        // Valid: nested constant struct offsets coalesce
+        let off1 = expr::op2(op::ADD, map_slot, k(1));
+        let off3 = expr::op2(op::ADD, off1, k(2));
+        let p = slot_path(off3, MappingLayout::Solidity).expect("coalesced offset");
+        assert_eq!(p.steps, vec![Step::Key(x), Step::Offset(3)]);
+        // Valid: (keccak(2) + x) + y merges into one Index step
+        let sum_idx = expr::op2(op::ADD, expr::op2(op::ADD, arr_base, x), y);
+        let p = slot_path(sum_idx, MappingLayout::Solidity).expect("merged index");
+        assert_eq!(p.root, U256::from_u64(2));
+        assert_eq!(p.steps, vec![Step::Index(expr::op2(op::ADD, x, y))]);
+    }
+
+    #[test]
     fn packed_field_read_and_write() {
         let slot = expr::intern(Node::SLoad(k(4), false, 0));
         let read = expr::op2(
@@ -709,7 +938,8 @@ mod tests {
             Some(FieldRef {
                 key: k(4),
                 bit_offset: 160,
-                bits: 32
+                bits: 32,
+                signed: false,
             })
         );
         let value = expr::var(11);
@@ -728,5 +958,150 @@ mod tests {
                 value
             })
         );
+    }
+
+    #[test]
+    fn field_read_preserves_signedness_on_signextend() {
+        let slot = expr::intern(Node::SLoad(k(4), false, 0));
+        let shifted = expr::op2(op::SHR, k(8), slot);
+        let signed_read = expr::op2(op::SIGNEXTEND, k(0), shifted);
+        assert_eq!(
+            field_read(signed_read),
+            Some(FieldRef {
+                key: k(4),
+                bit_offset: 8,
+                bits: 8,
+                signed: true,
+            })
+        );
+        // SIGNEXTEND wrapping an AND mask wide enough to keep the sign bit
+        let masked_16 = expr::op2(op::AND, slot, expr::konst(expr::mask_bits(16)));
+        assert_eq!(
+            field_read(expr::op2(op::SIGNEXTEND, k(1), masked_16)),
+            Some(FieldRef {
+                key: k(4),
+                bit_offset: 0,
+                bits: 16,
+                signed: true,
+            })
+        );
+        // Mask narrower than SIGNEXTEND width zeroes the sign bit -> not a signed 16-bit field read
+        let masked_8 = expr::op2(op::AND, slot, expr::konst(expr::mask_bits(8)));
+        assert_eq!(field_read(expr::op2(op::SIGNEXTEND, k(1), masked_8)), None);
+    }
+
+    #[test]
+    fn field_write_checks_mask_bounds_and_exact_alignment() {
+        let slot = expr::intern(Node::SLoad(k(4), false, 0));
+        let val = expr::var(30);
+
+        // shifted_then_masked writing outside the cleared mask must be rejected
+        let cleared_8 = expr::op2(op::AND, slot, expr::konst(!(expr::mask_bits(8) << 8)));
+        let stm_wrong_off = expr::op2(
+            op::AND,
+            expr::op2(op::SHL, k(16), val),
+            expr::konst(expr::mask_bits(8) << 16),
+        );
+        assert_eq!(
+            field_write(k(4), expr::op2(op::OR, cleared_8, stm_wrong_off)),
+            None
+        );
+
+        // shifted_then_masked wider than cleared mask must be rejected
+        let stm_too_wide = expr::op2(
+            op::AND,
+            expr::op2(op::SHL, k(8), val),
+            expr::konst(expr::mask_bits(16) << 8),
+        );
+        assert_eq!(
+            field_write(k(4), expr::op2(op::OR, cleared_8, stm_too_wide)),
+            None
+        );
+
+        // shifted_then_masked matching cleared mask succeeds
+        let stm_ok = expr::op2(
+            op::AND,
+            expr::op2(op::SHL, k(8), val),
+            expr::konst(expr::mask_bits(8) << 8),
+        );
+        assert_eq!(
+            field_write(k(4), expr::op2(op::OR, cleared_8, stm_ok)),
+            Some(FieldWrite {
+                bit_offset: 8,
+                bits: 8,
+                value: val,
+            })
+        );
+
+        // Misaligned SHL (cleared at bit 8, written at bit 16) must be rejected
+        let shl_misaligned = expr::op2(
+            op::SHL,
+            k(16),
+            expr::op2(op::AND, val, expr::konst(expr::mask_bits(8))),
+        );
+        assert_eq!(
+            field_write(k(4), expr::op2(op::OR, cleared_8, shl_misaligned)),
+            None
+        );
+
+        // Cleared at bit 0, written at bit 8 must be rejected (shift != at)
+        let cleared_0 = expr::op2(op::AND, slot, expr::konst(!expr::mask_bits(8)));
+        let shl_at_8 = expr::op2(
+            op::SHL,
+            k(8),
+            expr::op2(op::AND, val, expr::konst(expr::mask_bits(8))),
+        );
+        assert_eq!(
+            field_write(k(4), expr::op2(op::OR, cleared_0, shl_at_8)),
+            None
+        );
+
+        // Inner mask wider than cleared mask must be rejected
+        let too_wide = expr::op2(
+            op::SHL,
+            k(8),
+            expr::op2(op::AND, val, expr::konst(expr::mask_bits(16))),
+        );
+        assert_eq!(
+            field_write(k(4), expr::op2(op::OR, cleared_8, too_wide)),
+            None
+        );
+
+        // Non-contiguous cleared mask in field_write must be rejected
+        let non_contig_mask = (expr::mask_bits(8)) | (expr::mask_bits(8) << 16);
+        let cleared_non_contig = expr::op2(op::AND, slot, expr::konst(!non_contig_mask));
+        assert_eq!(
+            field_write(
+                k(4),
+                expr::op2(
+                    op::OR,
+                    cleared_non_contig,
+                    expr::op2(op::AND, val, expr::konst(expr::mask_bits(8)))
+                )
+            ),
+            None
+        );
+
+        // field_writes rejects partial coverage that silently zeroes an uncovered cleared byte
+        let val2 = expr::var(31);
+        let cleared_24 = expr::op2(op::AND, slot, expr::konst(!expr::mask_bits(24)));
+        let w0 = expr::op2(op::AND, val, expr::konst(expr::mask_bits(8)));
+        let w2 = expr::op2(
+            op::SHL,
+            k(16),
+            expr::op2(op::AND, val2, expr::konst(expr::mask_bits(8))),
+        );
+        assert!(field_writes(
+            k(4),
+            expr::op2(op::OR, expr::op2(op::OR, cleared_24, w0), w2)
+        )
+        .is_empty());
+
+        // field_writes succeeds when all cleared bits are covered
+        let both = field_writes(
+            k(4),
+            expr::op2(op::OR, expr::op2(op::OR, cleared_non_contig, w0), w2),
+        );
+        assert_eq!(both.len(), 2);
     }
 }

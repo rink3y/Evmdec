@@ -368,12 +368,30 @@ impl Checked {
                 told.extend(self.ops.get(&e).into_iter().flatten());
                 told.extend(self.product_limit(e).into_iter().flatten());
             }
-            if quotient {
+            if matches!(o, op::DIV | op::MOD | op::SMOD)
+                || (o == op::SDIV && (self.ops.contains_key(&e) || sdiv_no_min_overflow(&v)))
+            {
                 told.extend(self.divisors.get(&v[1]).into_iter().flatten());
             }
         }
         told
     }
+}
+
+fn is_power_of_two_shift(x: ExprId) -> bool {
+    match expr::node(x) {
+        Node::Const(c) => c.is_power_of_two(),
+        Node::Op(op::EXP, v) => expr::as_const(v[0]).is_some_and(|c| c.is_power_of_two()),
+        _ => false,
+    }
+}
+
+// Solidity 0.8 signed division also panics on INT_MIN / -1 where EVM wraps.
+fn sdiv_no_min_overflow(v: &[ExprId]) -> bool {
+    let min_i256 = U256::ONE << 255;
+    expr::as_const(v[1]).is_some_and(|c| !c.is_zero() && c != U256::MAX)
+        || is_power_of_two_shift(v[1])
+        || expr::as_const(v[0]).is_some_and(|c| c != min_i256)
 }
 
 fn tested(set: &mut HashMap<ExprId, Vec<Site>>, e: ExprId, site: Option<Site>) {
@@ -546,6 +564,9 @@ fn older_limit_tested(found: &mut Checked, sides: &Sides) {
         };
         let extended = || sign_extended_to(x, bits) && sign_extended_to(z, bits);
         for sum in [expr::op2(o, x, z), expr::op2(o, z, x)] {
+            if o == op::ADD && !matches!(expr::node(sum), Node::Op(op::ADD, _)) {
+                continue;
+            }
             if signed && (bits == 256 || extended()) {
                 tested(&mut found.ops, sum, site);
                 found.signed.entry(sum).or_insert(bits);
@@ -577,7 +598,7 @@ fn number_tested(found: &mut Checked, sides: &Sides, c: U256, code: u64) {
             found.narrow.entry(stepped).or_insert(c.bits());
         }
     }
-    if (!c).is_low_mask() {
+    if !fails_above && (!c).is_low_mask() {
         tested(
             &mut found.ops,
             expr::op2(op::SUB, x, expr::konst_u64(1)),
@@ -608,6 +629,9 @@ fn number_tested(found: &mut Checked, sides: &Sides, c: U256, code: u64) {
                 continue;
             }
             let sum = expr::op2(op::ADD, x, expr::konst(top.wrapping_sub(c)));
+            if !matches!(expr::node(sum), Node::Op(op::ADD, _)) {
+                continue;
+            }
             tested(&mut found.ops, sum, site);
             if bytes < 32 {
                 found.narrow.entry(sum).or_insert(8 * bytes);
@@ -673,7 +697,7 @@ pub fn checked_ops(l: &Lifted) -> Checked {
                         let difference = expr::op2(op::SUB, x, y);
                         let taken =
                             matches!(expr::node(difference), Node::Op(op::SUB, d) if d[0] == x);
-                        if taken && !signed {
+                        if taken && !signed && !fails_above {
                             tested(&mut found.ops, difference, site);
                         }
                         older_limit_tested(&mut found, &sides);
@@ -1048,24 +1072,28 @@ impl Names {
                 self.layout == MappingLayout::Vyper && divisor.is_some_and(|d| !expr::is_const(d));
             return bare.then_some(Arithmetic::Untested);
         };
-        // Multiplying or dividing by a power of two moves bits. It is how a field is packed.
-        let shift = |x: ExprId| match expr::node(x) {
-            Node::Const(c) => c.is_power_of_two(),
-            Node::Op(op::EXP, v) => expr::as_const(v[0]).is_some_and(|c| c.is_power_of_two()),
-            _ => false,
-        };
         let (tested, safe) = match expr::node(e) {
             Node::Op(op::ADD | op::SUB, _) => (checked.ops.contains_key(&e), false),
             // The bits moved have to stay in the word, or the product is cut where a
             // tested one would fail.
             Node::Op(op::MUL, v) => (
                 checked.ops.contains_key(&e) || checked.product_limit(e).is_some(),
-                v.iter().any(|x| shift(*x)) && expr::value_bits(e) < 256,
+                v.iter().any(|x| is_power_of_two_shift(*x)) && expr::value_bits(e) < 256,
             ),
-            Node::Op(op::DIV | op::SDIV | op::MOD | op::SMOD, v) => (
+            Node::Op(op::DIV | op::MOD | op::SMOD, v) => (
                 checked.ops.contains_key(&e) || checked.divisors.contains_key(&v[1]),
-                expr::as_const(v[1]).is_some_and(|c| !c.is_zero()) || shift(v[1]),
+                expr::as_const(v[1]).is_some_and(|c| !c.is_zero()) || is_power_of_two_shift(v[1]),
             ),
+            Node::Op(op::SDIV, v) => {
+                let no_min_overflow = sdiv_no_min_overflow(&v);
+                (
+                    checked.ops.contains_key(&e)
+                        || (no_min_overflow && checked.divisors.contains_key(&v[1])),
+                    no_min_overflow
+                        && (expr::as_const(v[1]).is_some_and(|c| !c.is_zero())
+                            || is_power_of_two_shift(v[1])),
+                )
+            }
             /* A compiler tests a power of a number it knows by holding the exponent to a
             limit, and any other power in a loop of products. The bare instruction with
             no limit on its exponent is a power nobody tested. */
@@ -1184,8 +1212,10 @@ impl Names {
         };
         let mut sites = checked.ops.get(&e).cloned().unwrap_or_default();
         sites.extend(checked.product_limit(e).into_iter().flatten());
-        if let Node::Op(op::DIV | op::SDIV | op::MOD | op::SMOD, v) = expr::node(e) {
-            sites.extend(checked.divisors.get(&v[1]).into_iter().flatten());
+        if let Node::Op(o @ (op::DIV | op::SDIV | op::MOD | op::SMOD), v) = expr::node(e) {
+            if o != op::SDIV || checked.ops.contains_key(&e) || sdiv_no_min_overflow(&v) {
+                sites.extend(checked.divisors.get(&v[1]).into_iter().flatten());
+            }
         }
         sites
     }
@@ -5400,7 +5430,12 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
                     let ty = n.storage_types.get(&k);
                     if let Some(ty) = ty.filter(|t| width_of(t) == Some(bits)) {
                         let name = fmt_slot(*key, n, SlotSpace::Persistent);
-                        return format!("{name} = {};", as_type(ty, value, n));
+                        if k.fits_u64()
+                            && !name.starts_with("stor_0x")
+                            && !name.starts_with("stor[")
+                        {
+                            return format!("{name} = {};", as_type(ty, value, n));
+                        }
                     }
                 }
             }
@@ -5426,16 +5461,19 @@ pub fn fmt_stmt(s: &Stmt, n: &Names) -> String {
             }
             if !*transient {
                 if let Some((root, value)) = element_write(*key, *val, n) {
-                    let shown = match (
-                        expr::as_const(value),
-                        n.elem_types.get(&root).map(String::as_str),
-                    ) {
-                        (Some(c), Some("bool")) if c.is_zero() => "false".to_string(),
-                        (Some(c), Some("bool")) if c == U256::ONE => "true".to_string(),
-                        (_, Some(ty)) if !dynamic_type(ty) => as_type(ty, value, n),
-                        _ => fmt_expr(value, n),
-                    };
-                    return format!("{} = {};", fmt_slot(*key, n, SlotSpace::Persistent), shown);
+                    let name = fmt_slot(*key, n, SlotSpace::Persistent);
+                    if !name.starts_with("stor_0x") && !name.starts_with("stor[") {
+                        let shown = match (
+                            expr::as_const(value),
+                            n.elem_types.get(&root).map(String::as_str),
+                        ) {
+                            (Some(c), Some("bool")) if c.is_zero() => "false".to_string(),
+                            (Some(c), Some("bool")) if c == U256::ONE => "true".to_string(),
+                            (_, Some(ty)) if !dynamic_type(ty) => as_type(ty, value, n),
+                            _ => fmt_expr(value, n),
+                        };
+                        return format!("{name} = {shown};");
+                    }
                 }
                 if n.memory != Memory::Framed {
                     if let Some(c) = expr::as_const(*key) {
@@ -6480,5 +6518,129 @@ mod tests {
         assert!(!n.in_memory(hash_base));
         assert!(!n.stays_in_a_word(dyn_slot));
         assert!(n.stays_in_a_word(small_step_slot));
+    }
+
+    #[test]
+    fn packed_write_keeps_upper_bit_mask_on_undeclared_hashed_slot() {
+        let mut n = Names::default();
+        let hashed = U256([
+            0xb64bfe7fe36bd19b,
+            0x28e8600b4aa8c65c,
+            0x39ae7d344fd709f2,
+            0x8a35acfbc15ff81a,
+        ]);
+        let small = U256::from_u64(5);
+        n.storage_types.insert(hashed, "uint64".into());
+        n.storage_types.insert(small, "uint64".into());
+        let mask64 = expr::mask_bits(64);
+        let arg0 = expr::intern(Node::Arg(0));
+
+        let hashed_key = expr::konst(hashed);
+        let hashed_load = expr::intern(Node::SLoad(hashed_key, false, 0));
+        let hashed_val = expr::op2(
+            op::OR,
+            expr::op2(op::AND, hashed_load, expr::konst(!mask64)),
+            expr::op2(op::AND, arg0, expr::konst(mask64)),
+        );
+        let hashed_store = Stmt::SStore {
+            key: hashed_key,
+            val: hashed_val,
+            transient: false,
+            gen: 1,
+        };
+        let hashed_s = fmt_stmt(&hashed_store, &n);
+        let temps = n
+            .take_temps()
+            .into_iter()
+            .map(|(k, v)| format!("{k} = {v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let combined = format!("{temps}\n{hashed_s}");
+        assert!(
+            combined.contains("0xffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000"),
+            "{combined}"
+        );
+
+        let small_key = expr::konst(small);
+        let small_load = expr::intern(Node::SLoad(small_key, false, 0));
+        let small_val = expr::op2(
+            op::OR,
+            expr::op2(op::AND, small_load, expr::konst(!mask64)),
+            expr::op2(op::AND, arg0, expr::konst(mask64)),
+        );
+        let small_store = Stmt::SStore {
+            key: small_key,
+            val: small_val,
+            transient: false,
+            gen: 2,
+        };
+        assert_eq!(fmt_stmt(&small_store, &n), "stor_5 = uint64(arg0);");
+    }
+
+    #[test]
+    fn sdiv_with_int_min_or_neg_one_requires_checked_op() {
+        let mut checked = Checked::default();
+        let s1 = expr::intern(Node::Var(1));
+        let div_site = (0, 1);
+        checked.divisors.insert(s1, vec![div_site]);
+        let min_div = expr::op2(op::SDIV, expr::konst(U256::ONE << 255), s1);
+        let neg_one_div = expr::op2(op::SDIV, s1, expr::konst(U256::MAX));
+        let safe_dividend = expr::op2(op::SDIV, expr::konst(U256::from_u64(10)), s1);
+        let safe_divisor = expr::op2(op::SDIV, s1, expr::konst(U256::from_u64(2)));
+
+        assert!(!checked.told_by(vec![min_div]).contains(&div_site));
+        assert!(checked.told_by(vec![safe_dividend]).contains(&div_site));
+
+        let n = Names {
+            checked: Some(checked),
+            ..Names::default()
+        };
+
+        assert_eq!(n.arithmetic(min_div), Some(Arithmetic::Untested));
+        assert!(n.test_sites(min_div).is_empty());
+        assert!(fmt_expr(min_div, &n).starts_with("_sdiv("));
+
+        assert_eq!(n.arithmetic(neg_one_div), Some(Arithmetic::Untested));
+
+        assert_eq!(n.arithmetic(safe_dividend), Some(Arithmetic::Tested));
+        assert_eq!(n.test_sites(safe_dividend), vec![div_site]);
+
+        assert_eq!(n.arithmetic(safe_divisor), Some(Arithmetic::Exempt));
+    }
+
+    #[test]
+    fn overflow_guard_does_not_mark_folded_sub_checked() {
+        let s4 = expr::intern(Node::Var(4));
+        let sub1 = expr::op2(op::SUB, s4, expr::konst_u64(1));
+        let sub2 = expr::op2(op::SUB, s4, expr::konst_u64(2));
+
+        let mut above_zero = Checked::default();
+        let sides = Sides {
+            x: s4,
+            y: expr::konst(U256::ZERO),
+            site: None,
+            signed: false,
+            ordered: true,
+            fails_above: true,
+        };
+        number_tested(&mut above_zero, &sides, U256::ZERO, PANIC_OVERFLOW);
+        assert!(!above_zero.ops.contains_key(&sub1));
+
+        let mut eq_zero = Checked::default();
+        let sides_eq = Sides {
+            fails_above: false,
+            ordered: false,
+            ..sides
+        };
+        number_tested(&mut eq_zero, &sides_eq, U256::ZERO, PANIC_OVERFLOW);
+        assert!(eq_zero.ops.contains_key(&sub1));
+
+        let mut above_one = Checked::default();
+        let sides_one = Sides {
+            y: expr::konst(U256::ONE),
+            ..sides
+        };
+        number_tested(&mut above_one, &sides_one, U256::ONE, PANIC_OVERFLOW);
+        assert!(!above_one.ops.contains_key(&sub2));
     }
 }

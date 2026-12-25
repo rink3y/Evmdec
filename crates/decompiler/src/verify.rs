@@ -24,10 +24,16 @@ pub struct VerifyStats {
     pub mismatches: Vec<String>,
 }
 
+struct AccessRange {
+    base: Option<ExprId>,
+    start: u64,
+    end: u64,
+    write: bool,
+}
+
 #[derive(Default)]
 struct Accesses {
-    // (symbolic base, start, end, is_write)
-    ranges: Vec<(Option<ExprId>, u64, u64, bool)>,
+    ranges: Vec<AccessRange>,
 }
 
 impl Accesses {
@@ -37,9 +43,13 @@ impl Accesses {
         }
         let (base, _) = expr::split_offset(off);
         if let Some(s) = start.as_usize() {
-            let s = s as u64;
-            self.ranges
-                .push((base, s, s.saturating_add(len as u64), write));
+            let start = s as u64;
+            self.ranges.push(AccessRange {
+                base,
+                start,
+                end: start.saturating_add(len as u64),
+                write,
+            });
         }
     }
     fn note_read(&mut self, off: ExprId, start: U256, len: usize) {
@@ -51,7 +61,7 @@ impl Accesses {
     fn aliased(&self) -> bool {
         for (i, a) in self.ranges.iter().enumerate() {
             for b in &self.ranges[i + 1..] {
-                if (a.3 || b.3) && a.0 != b.0 && a.1 < b.2 && b.1 < a.2 {
+                if (a.write || b.write) && a.base != b.base && a.start < b.end && b.start < a.end {
                     return true;
                 }
             }
@@ -1179,19 +1189,16 @@ mod tests {
         let a = expr::arg(0);
         let b = expr::arg(1);
 
-        // Two overlapping reads from different bases do not alias.
         let mut reads = Accesses::default();
         reads.note_read(a, U256::from_u64(0x80), 32);
         reads.note_read(b, U256::from_u64(0x90), 32);
         assert!(!reads.aliased());
 
-        // A write overlapping a read from a different base does alias.
         let mut rw = Accesses::default();
         rw.note_write(a, U256::from_u64(0x80), 32);
         rw.note_read(b, U256::from_u64(0x90), 32);
         assert!(rw.aliased());
 
-        // A write overlapping a read from the SAME base does not count as symbolic aliasing.
         let mut same_base = Accesses::default();
         same_base.note_write(a, U256::from_u64(0x80), 32);
         same_base.note_read(a, U256::from_u64(0x90), 32);
@@ -1309,7 +1316,6 @@ mod tests {
     fn return_dyn_encodes_abi_payload_instead_of_falling_through() {
         let host = Host::controlled(U256::ZERO, U256::ZERO, Vec::new(), U256::ZERO);
         let mut mem0 = vec![0u8; 0xc0];
-        // At 0x80: length = 3, followed at 0xa0 by "abc".
         mem0[0x80..0xa0].copy_from_slice(&U256::from_u64(3).to_be_bytes());
         mem0[0xa0..0xa3].copy_from_slice(b"abc");
         let ln = empty_node(
@@ -1334,7 +1340,6 @@ mod tests {
 
     #[test]
     fn verify_agrees_on_memory_storage_and_msize_blocks() {
-        // PUSH1 0x42; PUSH1 0x00; MSTORE; MSIZE; PUSH1 0x00; SSTORE; STOP
         let code = [0x60, 0x42, 0x60, 0x00, 0x52, 0x59, 0x60, 0x00, 0x55, 0x00];
         let st = verify(
             &code,

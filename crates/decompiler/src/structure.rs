@@ -4856,15 +4856,25 @@ mod tests {
     use super::*;
     use crate::lift::{LNode, MemoryReads, MemoryWrites};
 
+    struct NodeSpec {
+        pc: usize,
+        stmts: Vec<Stmt>,
+        term: Term,
+    }
+
+    fn node(pc: usize, stmts: Vec<Stmt>, term: Term) -> NodeSpec {
+        NodeSpec { pc, stmts, term }
+    }
+
     fn make_lifted(
-        specs: Vec<(usize, Vec<Stmt>, Term)>,
+        specs: Vec<NodeSpec>,
         edge_assigns: HashMap<(usize, usize), Vec<(ExprId, ExprId)>>,
     ) -> Lifted {
         let mut nodes: Vec<LNode> = specs
             .into_iter()
             .enumerate()
-            .map(|(id, (pc, stmts, term))| {
-                let succs = match &term {
+            .map(|(id, spec)| {
+                let succs = match &spec.term {
                     Term::Jump(t) => vec![*t],
                     Term::Branch { t: Some(t), f, .. } => {
                         if t == f {
@@ -4880,9 +4890,9 @@ mod tests {
                 LNode {
                     id,
                     block: id,
-                    pc,
-                    stmts,
-                    term,
+                    pc: spec.pc,
+                    stmts: spec.stmts,
+                    term: spec.term,
                     preds: Vec::new(),
                     succs,
                     entry_stack: Vec::new(),
@@ -4938,11 +4948,9 @@ mod tests {
         let c = expr::intern(Node::Arg(2));
         let d = expr::intern(Node::Arg(3));
         let e = expr::intern(Node::Arg(4));
-        // Mirrors Errors08::tryIt: two nested catch checks that either return or fall back
-        // to shared branching catch-all tail node 5.
         let l = make_lifted(
             vec![
-                (
+                node(
                     0x10,
                     vec![],
                     Term::Branch {
@@ -4951,7 +4959,7 @@ mod tests {
                         f: 4,
                     },
                 ),
-                (
+                node(
                     0x20,
                     vec![],
                     Term::Branch {
@@ -4960,7 +4968,7 @@ mod tests {
                         f: 2,
                     },
                 ),
-                (
+                node(
                     0x30,
                     vec![],
                     Term::Branch {
@@ -4969,8 +4977,8 @@ mod tests {
                         f: 5,
                     },
                 ),
-                (0x40, vec![sstore(7, 1, 1)], Term::Stop),
-                (
+                node(0x40, vec![sstore(7, 1, 1)], Term::Stop),
+                node(
                     0x50,
                     vec![],
                     Term::Branch {
@@ -4979,7 +4987,7 @@ mod tests {
                         f: 5,
                     },
                 ),
-                (
+                node(
                     0x906,
                     vec![],
                     Term::Branch {
@@ -4988,9 +4996,9 @@ mod tests {
                         f: 8,
                     },
                 ),
-                (0x60, vec![sstore(5, 2, 2)], Term::Stop),
-                (0x70, vec![sstore(6, 3, 3)], Term::Stop),
-                (0x80, vec![sstore(6, 4, 4)], Term::Stop),
+                node(0x60, vec![sstore(5, 2, 2)], Term::Stop),
+                node(0x70, vec![sstore(6, 3, 3)], Term::Stop),
+                node(0x80, vec![sstore(6, 4, 4)], Term::Stop),
             ],
             HashMap::new(),
         );
@@ -5009,11 +5017,9 @@ mod tests {
         let a = expr::intern(Node::Arg(0));
         let b = expr::intern(Node::Arg(1));
         let c = expr::intern(Node::Arg(2));
-        // Mirrors Try.0.8.26.noopt / Errors08.0.8.26.noopt where all paths share a single
-        // `return;` node 6 (`ipdom[0] == Some(6)`).
         let l = make_lifted(
             vec![
-                (
+                node(
                     0x10,
                     vec![],
                     Term::Branch {
@@ -5022,7 +5028,7 @@ mod tests {
                         f: 1,
                     },
                 ),
-                (
+                node(
                     0x20,
                     vec![],
                     Term::Branch {
@@ -5031,8 +5037,8 @@ mod tests {
                         f: 3,
                     },
                 ),
-                (0x30, vec![sstore(5, 1, 1)], Term::Jump(6)),
-                (
+                node(0x30, vec![sstore(5, 1, 1)], Term::Jump(6)),
+                node(
                     0x269,
                     vec![],
                     Term::Branch {
@@ -5041,9 +5047,9 @@ mod tests {
                         f: 5,
                     },
                 ),
-                (0x40, vec![sstore(6, 2, 2)], Term::Jump(6)),
-                (0x50, vec![sstore(6, 3, 3)], Term::Jump(6)),
-                (0x60, vec![], Term::Stop),
+                node(0x40, vec![sstore(6, 2, 2)], Term::Jump(6)),
+                node(0x50, vec![sstore(6, 3, 3)], Term::Jump(6)),
+                node(0x60, vec![], Term::Stop),
             ],
             HashMap::new(),
         );
@@ -5062,7 +5068,6 @@ mod tests {
         let b = expr::intern(Node::Arg(1));
         let v8 = expr::intern(Node::Var(8));
         let v9 = expr::intern(Node::Var(9));
-        // Mirrors Errors08.0.8.26.ir: node 3 only assigns `v9 = v8;` on edge to stop node 4.
         let mut edges = HashMap::new();
         edges.insert((1, 3), vec![(v8, expr::konst(U256::ZERO))]);
         edges.insert((2, 3), vec![(v8, expr::konst(U256::ONE))]);
@@ -5071,7 +5076,7 @@ mod tests {
         edges.insert((2, 4), vec![(v9, expr::konst(U256::from_u64(3)))]);
         let l = make_lifted(
             vec![
-                (
+                node(
                     0x10,
                     vec![],
                     Term::Branch {
@@ -5080,7 +5085,7 @@ mod tests {
                         f: 2,
                     },
                 ),
-                (
+                node(
                     0x20,
                     vec![],
                     Term::Branch {
@@ -5089,7 +5094,7 @@ mod tests {
                         f: 4,
                     },
                 ),
-                (
+                node(
                     0x30,
                     vec![],
                     Term::Branch {
@@ -5098,8 +5103,8 @@ mod tests {
                         f: 4,
                     },
                 ),
-                (0x8da, vec![], Term::Jump(4)),
-                (
+                node(0x8da, vec![], Term::Jump(4)),
+                node(
                     0x900,
                     vec![],
                     Term::Branch {
@@ -5108,8 +5113,8 @@ mod tests {
                         f: 6,
                     },
                 ),
-                (0x910, vec![sstore(1, 1, 1)], Term::Stop),
-                (0x920, vec![], Term::Stop),
+                node(0x910, vec![sstore(1, 1, 1)], Term::Stop),
+                node(0x920, vec![], Term::Stop),
             ],
             edges,
         );
@@ -5124,7 +5129,7 @@ mod tests {
         let a = expr::intern(Node::Arg(0));
         let l = make_lifted(
             vec![
-                (
+                node(
                     0x10,
                     vec![],
                     Term::Branch {
@@ -5133,8 +5138,8 @@ mod tests {
                         f: 2,
                     },
                 ),
-                (0x20, vec![sstore(1, 1, 1)], Term::Jump(0)),
-                (0x30, vec![], Term::Stop),
+                node(0x20, vec![sstore(1, 1, 1)], Term::Jump(0)),
+                node(0x30, vec![], Term::Stop),
             ],
             HashMap::new(),
         );

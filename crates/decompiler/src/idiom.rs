@@ -76,11 +76,7 @@ fn unwrap_rounded_32(e: ExprId) -> Option<ExprId> {
     }
 }
 
-/// Returns `Some(true)` if `e` scales `mload(p)` by 32 bytes (word-counted array),
-/// `Some(false)` if `e` is `mload(p)` directly or rounded up to a 32-byte boundary
-/// (byte-counted `bytes`/`string`), or `None` if `e` is not a dynamic-return length
-/// derived from `mload(p)`. Does not recurse into `p`, so an unrelated `MUL`/`SHL`
-/// computing the pointer itself cannot trigger `words = true`.
+// Stay at the top-level length expression so a MUL or SHL inside the pointer cannot set words.
 fn dyn_len_mode(e: ExprId, p: ExprId) -> Option<bool> {
     let inner = unwrap_rounded_32(e).unwrap_or(e);
     if is_len_load(inner, p) {
@@ -244,17 +240,17 @@ fn match_dynamic_return(l: &Lifted, s: usize) -> Option<DynReturn> {
             return None;
         };
         let back = |x: usize| matches!(l.nodes[x].term, Term::Jump(y) if y == h);
-        let (b, e, loop_on_true) = if back(*f) && !back(*t) {
-            (*f, *t, false)
+        let (b, e) = if back(*f) && !back(*t) {
+            (*f, *t)
         } else if back(*t) && !back(*f) {
-            (*t, *f, true)
+            (*t, *f)
         } else {
             return None;
         };
         if b == s || e == s {
             return None;
         }
-        words = loop_cond_len_mode(*cond, v, p, loop_on_true)?;
+        words = loop_cond_len_mode(*cond, v, p, b == *t)?;
         let bn = &l.nodes[b];
         if bn.stmts.len() != 1 {
             return None;
@@ -981,7 +977,6 @@ mod tests {
     fn dynamic_return_words_not_triggered_by_mul_or_shl_inside_pointer() {
         let a = expr::intern(Node::MLoad(expr::konst_u64(0x40), 1));
         let idx = expr::var(100);
-        // Pointer itself contains SHL(5, idx), but the length is byte-counted `mload(p)`!
         let p = expr::op2(
             op::ADD,
             expr::konst_u64(0x100),
@@ -1030,7 +1025,6 @@ mod tests {
             }
         );
 
-        // Word-counted SHL(5, mload(p)) MUST set words = true
         let word_len = expr::op2(op::SHL, expr::konst_u64(5), lenv);
         let w0 = node(
             0,
@@ -1071,7 +1065,6 @@ mod tests {
             }
         );
 
-        // Solc 0.6.6 rounds word-scaled length up to 32 bytes: ((mload(p) * 32) + 31) & ~31
         let mul32 = expr::op2(op::MUL, lenv, expr::konst_u64(32));
         let rounded_mul32 = expr::op2(
             op::AND,
@@ -1085,7 +1078,6 @@ mod tests {
             expr::konst(!u(31)),
         );
         assert_eq!(dyn_len_mode(rounded_shl5, p), Some(true));
-        // Rounded byte-counted length with SHL inside pointer stays false
         let rounded_bytes = expr::op2(
             op::AND,
             expr::op2(op::ADD, lenv, expr::konst_u64(31)),
@@ -1117,7 +1109,6 @@ mod tests {
             vec![],
             vec![1],
         );
-        // Live non-zero write overwriting the buffer before RETURN must NOT be deleted!
         let s1 = node(
             1,
             vec![mstore(
@@ -1144,7 +1135,6 @@ mod tests {
         let elem0 = expr::konst_u64(11);
         let elem1 = expr::konst_u64(22);
 
-        // Word-counted array of 2 elements must return all 2 elements (len = 64 + 64 = 128)
         let stmts = vec![
             mstore(p1, expr::konst_u64(2)),
             mstore(expr::op2(op::ADD, p1, expr::konst_u64(32)), elem0),
@@ -1155,14 +1145,12 @@ mod tests {
             Some(Term::Return {
                 off: p1,
                 len: expr::konst_u64(128),
-                data: Some(vec![expr::konst_u64(32), expr::konst_u64(2), elem0, elem1,]),
+                data: Some(vec![expr::konst_u64(32), expr::konst_u64(2), elem0, elem1]),
             })
         );
 
-        // Different memory version p2 must NOT read writes made through p1
         assert_eq!(literal_return(&stmts, p2, true), None);
 
-        // Intervening MSTORE8 clobber invalidates earlier words
         let mut clobbered = stmts.clone();
         clobbered.push(Stmt::MStore {
             off: expr::op2(op::ADD, p1, expr::konst_u64(32)),
@@ -1172,12 +1160,10 @@ mod tests {
         });
         assert_eq!(literal_return(&clobbered, p1, true), None);
 
-        // Intervening aliasing MStore through unknown pointer invalidates earlier words
         let mut aliased = stmts.clone();
         aliased.push(mstore(expr::var(55), expr::konst_u64(0)));
         assert_eq!(literal_return(&aliased, p1, true), None);
 
-        // Byte-counted literal with dirty low padding bytes is rejected
         let dirty_word = expr::konst(U256::from_u64(0xdead));
         let dirty_stmts = vec![
             mstore(p1, expr::konst_u64(5)),
@@ -1196,7 +1182,6 @@ mod tests {
         let data_word = expr::intern(Node::SLoad(data_slot, false, 0));
         let ret_ptr = expr::intern(Node::MLoad(expr::konst_u64(0x40), 0));
 
-        // Valid minimal storage string loader for slot 5
         let valid = lifted(
             vec![
                 node(
@@ -1226,7 +1211,6 @@ mod tests {
         );
         assert_eq!(storage_string_loader(&valid), Some(slot));
 
-        // Reading an unrelated storage slot (slot 6) must NOT match
         let other = expr::intern(Node::SLoad(expr::konst_u64(6), false, 0));
         let mut with_other_slot = valid.clone();
         with_other_slot.nodes[0].stmts.push(mstore(
@@ -1235,7 +1219,6 @@ mod tests {
         ));
         assert_eq!(storage_string_loader(&with_other_slot), None);
 
-        // Reading msg.sender (Node::Env) must NOT match
         let mut with_env = valid.clone();
         with_env.nodes[0].stmts.push(mstore(
             expr::op2(op::ADD, ret_ptr, expr::konst_u64(64)),
@@ -1243,7 +1226,6 @@ mod tests {
         ));
         assert_eq!(storage_string_loader(&with_env), None);
 
-        // Reading a non-return-address argument must NOT match
         let mut with_arg = valid.clone();
         with_arg.nodes[0].stmts.push(mstore(
             expr::op2(op::ADD, ret_ptr, expr::konst_u64(64)),
@@ -1251,7 +1233,6 @@ mod tests {
         ));
         assert_eq!(storage_string_loader(&with_arg), None);
 
-        // Missing keccak(slot) (ordinary packed bit-flag + shift) must NOT match
         let no_hash = lifted(
             vec![node(
                 0,
@@ -1265,7 +1246,6 @@ mod tests {
         );
         assert_eq!(storage_string_loader(&no_hash), None);
 
-        // Non-panic revert (e.g. empty revert / custom error) must NOT match
         let mut with_revert = valid.clone();
         with_revert.nodes.push(node(
             2,

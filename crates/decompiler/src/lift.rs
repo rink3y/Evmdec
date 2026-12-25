@@ -636,8 +636,6 @@ fn wild_base(b: ExprId) -> bool {
 const FIRST_BLOCK: u64 = 0x80;
 const OLD_SOLC_FIRST_BLOCK: u64 = 0x60;
 
-// Detects standard Solc free-memory pointer initialization at entry (0x80+ for Solc >= 0.4.22,
-// including via-IR PUSH2/DUP/SWAP prologues, or 0x60 for older Solc). Returns 0 otherwise.
 fn prologue_first_block(prog: &Program) -> u64 {
     let head = &prog.insns[..prog.insns.len().min(6)];
     let Some(ms) = head.iter().position(|x| x.opcode == op::MSTORE) else {
@@ -5508,8 +5506,6 @@ mod tests {
     #[test]
     fn may_alias_respects_free_pointer_discipline_and_boundaries() {
         let ptr = expr::arg(0);
-        // Modern Solc (0x80): scratch 0x00..0x80 doesn't alias unknown pointer,
-        // but an unaligned range 0x70..0x90 crossing 0x80 DOES alias.
         assert!(!may_alias(
             Some(ptr),
             0,
@@ -5541,7 +5537,6 @@ mod tests {
             0x80
         ));
 
-        // Older Solc (0x60): 0x60..0x80 is allocatable, so unknown pointer MAY alias 0x60.
         assert!(!may_alias(
             Some(ptr),
             0,
@@ -5563,15 +5558,12 @@ mod tests {
             0x60
         ));
 
-        // Non-standard / no free-pointer discipline (first_block = 0): may alias anywhere.
         assert!(may_alias(Some(ptr), 0, Some(32), None, 0x00, 32, true, 0));
         assert!(may_alias(Some(ptr), 0, Some(32), None, 0x40, 32, true, 0));
 
-        // Runtime relaxation: writing non-zero to 0x60 lowers first_block to 0x60,
-        // and writing a non-pointer (e.g. MSIZE) to 0x40 drops first_block to 0.
         let mut mem = Mem::new(true, true, FIRST_BLOCK);
         assert_eq!(mem.first_block, 0x80);
-        // Solc ABI decoders fold mload(0x40) to 0x80 and write add(0x80, calldataload(...)).
+        // Solc ABI decoders fold mload(0x40) to 0x80, so add(0x80, ...) keeps discipline.
         let bumped = op2(op::ADD, konst_u64(0x80), expr::calldataload(konst_u64(4)));
         mem.store(konst_u64(FREE_POINTER), Some(32), MVal::Word(bumped));
         assert_eq!(mem.first_block, 0x80);
@@ -5587,7 +5579,6 @@ mod tests {
 
     #[test]
     fn overlapping_mcopy_does_not_produce_stale_copied_word() {
-        // Known memory with 40-byte overlapping copy: src = 0x80, dest = 0x90, len = 40.
         let mut st = State {
             stack: Vec::new(),
             args_used: 0,
@@ -5614,14 +5605,10 @@ mod tests {
             konst_u64(40),
             None,
         );
-        // Word at 0x90 is exact pre-copy w0.
         assert_eq!(st.mem.load_word(konst_u64(0x90), st.version), konst(w0));
-        // Tail 8 bytes at 0xb0..0xb8 must be pre-copy high 8 bytes of w1, NOT a CopiedWord
-        // reading overwritten 0xa0.
         let tail = st.mem.load_bytes(konst_u64(0xb0), 8, st.version);
         assert_eq!(tail, Some(konst(U256::from_u64(0x99aa_bbcc_ddee_ff00))));
 
-        // Unknown memory with overlapping copy: src = 0x80, dest = 0x90, len = 0x40.
         let mut st2 = State {
             stack: Vec::new(),
             args_used: 0,
@@ -5646,7 +5633,6 @@ mod tests {
             expr::node(read)
         );
 
-        // Disjoint unknown copy: src = 0x80, dest = 0xc0, len = 0x40 still tracks CopiedWord.
         apply_mcopy(
             &mut st2,
             konst_u64(0xc0),
@@ -5663,10 +5649,8 @@ mod tests {
     #[test]
     fn eviction_invalidates_freshness_and_stale_mload_values() {
         let mut mem = Mem::new(true, true, FIRST_BLOCK);
-        // Write 0x80 with a non-zero value first.
         mem.store(konst_u64(0x80), Some(32), MVal::Word(konst_u64(0xdead)));
         mem.tick();
-        // Store an MLoad from an earlier version into 0x100 (after index 64 so it survives drain).
         for i in 1..70u64 {
             mem.store(
                 konst_u64(0x200 + i * 32),
@@ -5675,10 +5659,10 @@ mod tests {
             );
             mem.tick();
         }
+        // Kept past the 64-entry drain window so current() must reject it via wiped.
         let stale_read = expr::intern(Node::MLoad(konst_u64(0x80), 1));
         mem.store(konst_u64(0x100), Some(32), MVal::Word(stale_read));
         mem.tick();
-        // Trigger eviction past MAX_TRACKED_WRITES.
         for i in 70..(MAX_TRACKED_WRITES as u64 + 10) {
             mem.store(
                 konst_u64(0x200 + i * 32),
@@ -5688,17 +5672,14 @@ mod tests {
             mem.tick();
         }
         assert!(!mem.fresh);
-        // Evicted 0x80 must NOT fold back to zero.
         let r80 = mem.load_word(konst_u64(0x80), mem.gen);
         assert!(matches!(expr::node(r80), Node::MLoad(at, _) if at == konst_u64(0x80)));
-        // Kept 0x100 holding pre-eviction MLoad(0x80, 1) must be rejected by current().
         let r100 = mem.load_word(konst_u64(0x100), mem.gen);
         assert!(matches!(expr::node(r100), Node::MLoad(at, _) if at == konst_u64(0x100)));
     }
 
     #[test]
     fn msize_preserves_preceding_mstores_from_being_hidden() {
-        // PUSH1 0x01; PUSH2 0x0200; MSTORE; PUSH1 0x20; PUSH2 0x0200; LOG0; MSIZE; PUSH1 0x00; SSTORE; STOP
         let stmts = statements("6001610200526020610200a05960005500");
         let has_mstore = stmts.iter().any(|s| {
             matches!(

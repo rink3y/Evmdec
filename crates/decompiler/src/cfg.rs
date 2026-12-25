@@ -2120,27 +2120,19 @@ mod tests {
 
     #[test]
     fn tload_tstore_tracking_and_clobbering() {
-        // Unwritten TLOAD must not assume zero (transaction-scoped).
-        // PUSH1 0; TLOAD; STOP
         let prog = Program::new(crate::hex::decode("60005c00").expect("hex"));
         let ex = exec_block(&prog, &prog.blocks[0], &AState::root(), false);
         assert_eq!(ex.state.stack, vec![AVal::Unk]);
 
-        // Constant-key TSTORE then TLOAD resolves a jump target:
-        // pc 0: PUSH1 0x09; PUSH1 0x00; TSTORE; PUSH1 0x00; TLOAD; JUMP (len 9)
-        // pc 9: JUMPDEST; STOP
         let prog = Program::new(crate::hex::decode("600960005d60005c565b00").expect("hex"));
         let ex = exec_block(&prog, &prog.blocks[0], &AState::root(), false);
         assert!(matches!(ex.flow, Flow::Jump(ref t) if t == &vec![1]));
 
-        // Dynamic-key TSTORE clears previously cached constant-key transient slots:
-        // PUSH1 0x42; PUSH1 0x00; TSTORE; PUSH1 0x01; PUSH1 0x00; CALLDATALOAD; TSTORE; PUSH1 0x00; TLOAD; STOP
         let prog = Program::new(crate::hex::decode("604260005d60016000355d60005c00").expect("hex"));
         let ex = exec_block(&prog, &prog.blocks[0], &AState::root(), false);
         assert_eq!(ex.state.stack, vec![AVal::Unk]);
 
-        // Non-static CALL clears transient storage (reentrancy), while STATICCALL preserves it.
-        // STATICCALL (6 args: gas, addr, inOff, inLen, outOff, outLen)
+        // STATICCALL cannot modify transient storage, while CALL may re-enter.
         let static_prog = Program::new(
             crate::hex::decode("604260005d600060006000600060015afa5060005c00").expect("hex"),
         );
@@ -2150,7 +2142,6 @@ mod tests {
             vec![AVal::Const(U256::from_u64(0x42))]
         );
 
-        // CALL (7 args: gas, addr, val, inOff, inLen, outOff, outLen)
         let call_prog = Program::new(
             crate::hex::decode("604260005d6000600060006000600060015af15060005c00").expect("hex"),
         );
@@ -2160,10 +2151,6 @@ mod tests {
 
     #[test]
     fn overwritten_drops_const_jumpdest_above_reserved_and_raw_bytes() {
-        // pc 0: PUSH1 0x0f; PUSH1 0x80; MSTORE (stores JUMPDEST 0x0f at 0x80)
-        // pc 5: PUSH1 0x00; PUSH1 0x00; CALLDATALOAD; MSTORE (unknown-offset write -> overwritten)
-        // pc 11: PUSH1 0x80; MLOAD; JUMP (must NOT resolve to 0x0f!)
-        // pc 15 (0x0f): JUMPDEST; STOP
         let prog =
             Program::new(crate::hex::decode("600f608052600060003552608051565b00").expect("hex"));
         assert!(prog.jumpdests.contains(&0x0f));
@@ -2173,17 +2160,14 @@ mod tests {
 
     #[test]
     fn unknown_byte_or_unaligned_word_does_not_read_as_zero() {
-        // MSTORE8(0x80, calldataload(0)); MLOAD(0x80) -> must be Unk, not Const(0).
         let prog = Program::new(crate::hex::decode("60003560805360805100").expect("hex"));
         let ex = exec_block(&prog, &prog.blocks[0], &AState::root(), false);
         assert_eq!(ex.state.stack, vec![AVal::Unk]);
 
-        // MSTORE(0x80, calldataload(0)); MLOAD(0x81) -> must be Unk, not Const(0).
         let prog2 = Program::new(crate::hex::decode("60003560805260815100").expect("hex"));
         let ex2 = exec_block(&prog2, &prog2.blocks[0], &AState::root(), false);
         assert_eq!(ex2.state.stack, vec![AVal::Unk]);
 
-        // MSTORE(0x80, 0x1122); MLOAD(0x81) on fresh root memory -> exact shifted bytes, not 0.
         let prog3 = Program::new(crate::hex::decode("61112260805260815100").expect("hex"));
         let ex3 = exec_block(&prog3, &prog3.blocks[0], &AState::root(), false);
         assert_eq!(
@@ -2194,12 +2178,10 @@ mod tests {
 
     #[test]
     fn disjoint_mload_after_codecopy_is_not_table_and_table_targets_no_overflow() {
-        // CODECOPY(0x200, 0, 4); MLOAD(0x00) -> 0x00 is disjoint from 0x200..0x204 -> Const(0)
         let prog = Program::new(crate::hex::decode("600460006102003960005100").expect("hex"));
         let ex = exec_block(&prog, &prog.blocks[0], &AState::root(), false);
         assert_eq!(ex.state.stack, vec![AVal::Const(U256::ZERO)]);
 
-        // table_targets with wrapping src+len must not panic.
         let mut mem = AMem::new();
         mem.add_region(0, usize::MAX - 1, 16);
         assert!(table_targets(&prog, &mem).is_empty());

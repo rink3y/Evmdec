@@ -722,7 +722,6 @@ mod tests {
 
     #[test]
     fn machine_tracks_virtual_msize_instead_of_returning_none() {
-        // 0: JUMPDEST; MSIZE; PUSH1 1; PUSH1 0; MSTORE8; MSIZE; PUSH1 0x20; MLOAD; POP; MSIZE; STOP
         let sized = [
             0x5b, 0x59, 0x60, 0x01, 0x60, 0x00, 0x53, 0x59, 0x60, 0x20, 0x51, 0x50, 0x59, 0x00,
         ];
@@ -733,7 +732,6 @@ mod tests {
         assert!(run.contains("msz := mx(msz, 0x20, 0x20)"));
         assert!(run.contains("mstore(sp, msz)"));
         assert!(!run.contains("msize()"));
-        // Verify the generated assembly passes the static Solidity/Yul semantic checker.
         let src = format!(
             "contract C {{\n    function _machine(uint256 from, uint256 top) private returns (uint256 left) {{\n        assembly {{\n{run}        }}\n    }}\n}}\n"
         );
@@ -743,7 +741,6 @@ mod tests {
 
     #[test]
     fn translate_tracks_virtual_msize_and_guards_length_against_far() {
-        // PUSH1 0x00; PUSH1 0x00; PUSH1 0x00; CALLDATACOPY; MSIZE; STOP
         let code = [0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x37, 0x59, 0x00];
         let run = translate(&code, code.len(), true);
         assert!(run.contains("function mx(s, x, n) -> r"));
@@ -762,7 +759,6 @@ mod tests {
 
     #[test]
     fn computed_jumps_include_all_valid_jumpdests() {
-        // 0: JUMPDEST; PUSH1 0x04; PUSH1 0x04; ADD; JUMP; 7: STOP; 8: JUMPDEST; STOP; 10: JUMPDEST; STOP
         let dyn_jump = [
             0x5b, 0x60, 0x04, 0x60, 0x04, 0x01, 0x56, 0x00, 0x5b, 0x00, 0x5b, 0x00,
         ];
@@ -774,8 +770,6 @@ mod tests {
 
     #[test]
     fn cross_block_computed_jump_includes_all_valid_jumpdests() {
-        // 0: JUMPDEST; PUSH1 0x05; PUSH1 0x05; ADD; PUSH1 0x09; JUMP;
-        // 8: STOP; 9: JUMPDEST; JUMP; 11: JUMPDEST; STOP
         let cross = [
             0x5b, 0x60, 0x05, 0x60, 0x05, 0x01, 0x60, 0x09, 0x56, 0x5b, 0x56, 0x5b, 0x00,
         ];
@@ -784,14 +778,12 @@ mod tests {
 
     #[test]
     fn helper_arithmetic_return_jump_is_not_treated_as_computed() {
-        // 0: JUMPDEST; ADD; SWAP1; JUMP; 4: JUMPDEST; STOP
         let helper = [0x5b, 0x01, 0x90, 0x56, 0x5b, 0x00];
         assert_eq!(reached(&helper, helper.len(), 0), vec![0]);
     }
 
     #[test]
     fn pc_zero_without_jumpdest_is_traversed_from_byte_zero() {
-        // 0: PUSH1 0x05; JUMP; 3: STOP; 4: STOP; 5: JUMPDEST; STOP
         let code = [0x60, 0x05, 0x56, 0x00, 0x00, 0x5b, 0x00];
         assert_eq!(reached(&code, code.len(), 0), vec![0, 5]);
     }

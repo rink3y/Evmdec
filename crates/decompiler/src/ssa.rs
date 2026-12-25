@@ -816,7 +816,6 @@ mod tests {
         let p = slot_path(e, MappingLayout::Vyper).expect("path");
         assert_eq!(p.root, U256::from_u64(3));
         assert_eq!(p.steps, vec![Step::Key(key)]);
-        // Under Solidity layout, words[1] is the slot; a non-slot variable cannot be swapped with words[0].
         assert_eq!(slot_path(e, MappingLayout::Solidity), None);
     }
 
@@ -824,13 +823,11 @@ mod tests {
     fn solidity_small_key_does_not_swap_with_nested_or_large_slot() {
         let outer_key = expr::var(12);
         let inner = expr::intern(Node::Keccak(vec![outer_key, k(5)], 0));
-        // m[outer_key][0] in Solidity: keccak256(0, keccak256(outer_key, 5))
         let nested = expr::intern(Node::Keccak(vec![k(0), inner], 0));
         let p = slot_path(nested, MappingLayout::Solidity).expect("nested path");
         assert_eq!(p.root, U256::from_u64(5));
         assert_eq!(p.steps, vec![Step::Key(outer_key), Step::Key(k(0))]);
 
-        // ERC-7201 / large base slot with small constant key 1
         let big_slot = U256::from_u64(0x1234_5678);
         let namespaced = expr::intern(Node::Keccak(vec![k(1), expr::konst(big_slot)], 0));
         let p = slot_path(namespaced, MappingLayout::Solidity).expect("namespaced path");
@@ -867,7 +864,6 @@ mod tests {
     fn slot_path_rejects_unsound_add_heuristics() {
         let x = expr::var(20);
         let y = expr::var(21);
-        // x - 1, x + 0x10000, x + 1 must not invent a storage root
         assert_eq!(
             slot_path(
                 expr::op2(op::ADD, x, expr::konst(U256::MAX)),
@@ -883,7 +879,6 @@ mod tests {
             slot_path(expr::op2(op::ADD, x, k(1)), MappingLayout::Solidity),
             None
         );
-        // Negative constant offset from keccak slot must be rejected
         let map_slot = expr::intern(Node::Keccak(vec![x, k(5)], 0));
         assert_eq!(
             slot_path(
@@ -900,7 +895,6 @@ mod tests {
             ),
             None
         );
-        // Sum of two independent slot paths is ambiguous -> None
         let other_map = expr::intern(Node::Keccak(vec![y, k(6)], 0));
         assert_eq!(
             slot_path(
@@ -909,16 +903,13 @@ mod tests {
             ),
             None
         );
-        // Valid: mapping => fixed array index
         let p = slot_path(expr::op2(op::ADD, map_slot, y), MappingLayout::Solidity).expect("path");
         assert_eq!(p.root, U256::from_u64(5));
         assert_eq!(p.steps, vec![Step::Key(x), Step::Index(y)]);
-        // Valid: nested constant struct offsets coalesce
         let off1 = expr::op2(op::ADD, map_slot, k(1));
         let off3 = expr::op2(op::ADD, off1, k(2));
         let p = slot_path(off3, MappingLayout::Solidity).expect("coalesced offset");
         assert_eq!(p.steps, vec![Step::Key(x), Step::Offset(3)]);
-        // Valid: (keccak(2) + x) + y merges into one Index step
         let sum_idx = expr::op2(op::ADD, expr::op2(op::ADD, arr_base, x), y);
         let p = slot_path(sum_idx, MappingLayout::Solidity).expect("merged index");
         assert_eq!(p.root, U256::from_u64(2));
@@ -974,7 +965,6 @@ mod tests {
                 signed: true,
             })
         );
-        // SIGNEXTEND wrapping an AND mask wide enough to keep the sign bit
         let masked_16 = expr::op2(op::AND, slot, expr::konst(expr::mask_bits(16)));
         assert_eq!(
             field_read(expr::op2(op::SIGNEXTEND, k(1), masked_16)),
@@ -985,7 +975,6 @@ mod tests {
                 signed: true,
             })
         );
-        // Mask narrower than SIGNEXTEND width zeroes the sign bit -> not a signed 16-bit field read
         let masked_8 = expr::op2(op::AND, slot, expr::konst(expr::mask_bits(8)));
         assert_eq!(field_read(expr::op2(op::SIGNEXTEND, k(1), masked_8)), None);
     }
@@ -995,7 +984,6 @@ mod tests {
         let slot = expr::intern(Node::SLoad(k(4), false, 0));
         let val = expr::var(30);
 
-        // shifted_then_masked writing outside the cleared mask must be rejected
         let cleared_8 = expr::op2(op::AND, slot, expr::konst(!(expr::mask_bits(8) << 8)));
         let stm_wrong_off = expr::op2(
             op::AND,
@@ -1007,7 +995,6 @@ mod tests {
             None
         );
 
-        // shifted_then_masked wider than cleared mask must be rejected
         let stm_too_wide = expr::op2(
             op::AND,
             expr::op2(op::SHL, k(8), val),
@@ -1018,7 +1005,6 @@ mod tests {
             None
         );
 
-        // shifted_then_masked matching cleared mask succeeds
         let stm_ok = expr::op2(
             op::AND,
             expr::op2(op::SHL, k(8), val),
@@ -1033,7 +1019,6 @@ mod tests {
             })
         );
 
-        // Misaligned SHL (cleared at bit 8, written at bit 16) must be rejected
         let shl_misaligned = expr::op2(
             op::SHL,
             k(16),
@@ -1044,7 +1029,6 @@ mod tests {
             None
         );
 
-        // Cleared at bit 0, written at bit 8 must be rejected (shift != at)
         let cleared_0 = expr::op2(op::AND, slot, expr::konst(!expr::mask_bits(8)));
         let shl_at_8 = expr::op2(
             op::SHL,
@@ -1056,7 +1040,6 @@ mod tests {
             None
         );
 
-        // Inner mask wider than cleared mask must be rejected
         let too_wide = expr::op2(
             op::SHL,
             k(8),
@@ -1067,7 +1050,6 @@ mod tests {
             None
         );
 
-        // Non-contiguous cleared mask in field_write must be rejected
         let non_contig_mask = (expr::mask_bits(8)) | (expr::mask_bits(8) << 16);
         let cleared_non_contig = expr::op2(op::AND, slot, expr::konst(!non_contig_mask));
         assert_eq!(
@@ -1082,7 +1064,6 @@ mod tests {
             None
         );
 
-        // field_writes rejects partial coverage that silently zeroes an uncovered cleared byte
         let val2 = expr::var(31);
         let cleared_24 = expr::op2(op::AND, slot, expr::konst(!expr::mask_bits(24)));
         let w0 = expr::op2(op::AND, val, expr::konst(expr::mask_bits(8)));
@@ -1097,7 +1078,6 @@ mod tests {
         )
         .is_empty());
 
-        // field_writes succeeds when all cleared bits are covered
         let both = field_writes(
             k(4),
             expr::op2(op::OR, expr::op2(op::OR, cleared_non_contig, w0), w2),

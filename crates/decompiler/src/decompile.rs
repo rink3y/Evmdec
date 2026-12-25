@@ -1672,8 +1672,8 @@ fn table_jumps(
     targets
 }
 
-// Cap computed jump expansion so pathological contracts stay bounded; returning None
-// leaves the block in `rec.unresolved_jumps` instead of silently truncating targets.
+// Bounded so hostile jump tables cannot blow up CFG recovery. Returning None keeps the
+// jump in `rec.unresolved_jumps` instead of silently truncating targets.
 const MAX_JUMP_CANDIDATES: usize = 512;
 
 fn select_jump_candidates(
@@ -2809,9 +2809,8 @@ fn refine_storage_types(
         let Some(root) = U256::from_hex_str(&var.slot) else {
             continue;
         };
-        // Packed narrow arrays indexed by word (e.g. `arr[i >> 5]`) read/write full
-        // 32-byte words at the shifted slot index; declaring them narrow (e.g. `uint8[]`)
-        // would double-divide the index in Solidity.
+        // Shifted-index arrays read whole words at the divided slot. Declaring them narrow
+        // would divide the index a second time in Solidity.
         if shifted_arrays.contains(&root) && var.ty.ends_with("[]") && !var.fixed_array {
             var.ty = "uint256[]".to_string();
             continue;
@@ -2824,8 +2823,8 @@ fn hashed_slots(functions: &[Function], layout: MappingLayout) -> BTreeSet<Shape
     let mut seen: HashSet<ExprId> = HashSet::new();
     let mut found = BTreeSet::new();
     let mut pending: Vec<ExprId> = Vec::new();
-    // Track internal helper parameters that are directly hashed (`keccak(arg)`),
-    // so callers passing a struct member slot into a string/bytes helper still mark it hashed.
+    // Helpers often hash a struct member slot passed as an argument, which callers would
+    // otherwise miss.
     let mut helper_hashed_params: HashMap<usize, Vec<usize>> = HashMap::new();
     for f in functions {
         let Some(l) = &f.lifted else { continue };
@@ -2961,10 +2960,15 @@ fn classify_array_key(key: ExprId) -> Option<(U256, ArrayIndex)> {
                     _ => out.push(e),
                 }
             }
+            struct ArrayBase {
+                index: usize,
+                root: U256,
+                offset: u64,
+            }
             let mut terms = Vec::new();
             flatten_add(key, &mut terms);
-            let mut base: Option<(usize, U256, u64)> = None;
-            for (idx, &t) in terms.iter().enumerate() {
+            let mut base: Option<ArrayBase> = None;
+            for (index, &t) in terms.iter().enumerate() {
                 let found = match expr::node(t) {
                     Node::Const(c) => emit::hashed_slot(c)
                         .filter(|(_, k)| *k >= 0)
@@ -2974,14 +2978,22 @@ fn classify_array_key(key: ExprId) -> Option<(U256, ArrayIndex)> {
                     }
                     _ => None,
                 };
-                if let Some((root, off)) = found {
+                if let Some((root, offset)) = found {
                     if base.is_some() {
                         return None;
                     }
-                    base = Some((idx, root, off));
+                    base = Some(ArrayBase {
+                        index,
+                        root,
+                        offset,
+                    });
                 }
             }
-            let (base_idx, root, mut offset) = base?;
+            let ArrayBase {
+                index: base_idx,
+                root,
+                mut offset,
+            } = base?;
             let mut non_const = Vec::new();
             for (idx, &t) in terms.iter().enumerate() {
                 if idx == base_idx {
@@ -3240,8 +3252,6 @@ fn struct_members(
         let Some(root) = U256::from_hex_str(&var.slot) else {
             continue;
         };
-        // Multi-slot dynamic struct arrays (`T[]` where every element access uses
-        // stride `k >= 2`, e.g. `keccak(slot) + i * 2 + off`).
         if var.fields.is_empty()
             && var.ty.ends_with("[]")
             && !var.fixed_array
@@ -3319,7 +3329,11 @@ fn struct_members(
                     space: SlotSpace::Persistent,
                 };
                 let field_type = |bit_offset: u32, bits: u32| {
-                    let is_signed = signed_parts.contains(&(head.clone(), bit_offset, bits));
+                    let is_signed = signed_parts.contains(&SignedPart {
+                        shape: head.clone(),
+                        bit_offset,
+                        bits,
+                    });
                     env.info(&types::Loc::Field {
                         shape: head.clone(),
                         bit_offset,
@@ -3547,8 +3561,8 @@ fn packed_parts(
         if spans((off, bits)) || shift_only((off, bits)) || cut_down {
             continue;
         }
-        // Solidity storage packing is byte-granular; sub-byte bit tests (e.g. `sload & 1`
-        // on a dynamic `bytes`/`string` header slot) cannot be declared as packed fields.
+        // Solidity packs storage on whole bytes. Sub-byte masks like the LSB flag on a
+        // string or bytes slot cannot be declared as packed fields.
         if !bits.is_multiple_of(8) {
             return Vec::new();
         }
@@ -4043,7 +4057,15 @@ fn selector_cut(root: &lift::Root, x: ExprId) -> Vec<ExprId> {
 that is only handed on is a field as well, and without it the slot would be declared by
 its other part alone. */
 type PartsRead = BTreeMap<Shape, BTreeSet<(u32, u32)>>;
-type SignedParts = BTreeSet<(Shape, u32, u32)>;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SignedPart {
+    shape: Shape,
+    bit_offset: u32,
+    bits: u32,
+}
+
+type SignedParts = BTreeSet<SignedPart>;
 
 // The whole word of a slot, as one of the parts a function reads of it.
 const WHOLE: (u32, u32) = (0, 256);
@@ -4095,7 +4117,11 @@ fn parts_read(functions: &[Function], layout: MappingLayout) -> (PartsRead, Sign
             if let Some(path) = path {
                 let shape = path.shape(SlotSpace::Persistent);
                 if field.signed {
-                    signed.insert((shape.clone(), field.bit_offset, field.bits));
+                    signed.insert(SignedPart {
+                        shape: shape.clone(),
+                        bit_offset: field.bit_offset,
+                        bits: field.bits,
+                    });
                 }
                 let parts = found.entry(shape).or_default();
                 parts.insert((field.bit_offset, field.bits));
@@ -4554,7 +4580,6 @@ mod tests {
                 Some("mapping(address => uint256[])".to_string())
             )
         );
-        // Both ADD operand orders preserve the nested mapping-of-array type.
         let add_lr = expr::op2(op::ADD, arr_base, idx);
         let add_rl = expr::op2(op::ADD, idx, arr_base);
         assert_eq!(
@@ -4572,7 +4597,6 @@ mod tests {
             )
         );
 
-        // Nested 2D array `uint256[][]`.
         let outer_arr = expr::intern(Node::Keccak(vec![expr::konst_u64(5)], 0));
         let inner_arr = expr::intern(Node::Keccak(vec![outer_arr], 0));
         assert_eq!(
@@ -4584,7 +4608,6 @@ mod tests {
             (Some(U256::from_u64(5)), Some("uint256[][]".to_string()))
         );
 
-        // Bare constant + non-container var must NOT synthesize `uint256[]` (e.g. univ3_pool).
         assert_eq!(
             slot_root(
                 expr::op2(op::ADD, idx, expr::konst_u64(1)),
@@ -4602,8 +4625,6 @@ mod tests {
             (None, None)
         );
 
-        // `slot_type` picks deeper `mapping(address => uint256[])` over `mapping(address => uint256)`
-        // and does not strip `[]` when a depth-1 element hint is present.
         let suggested: BTreeSet<String> = [
             "mapping(address => uint256)".to_string(),
             "mapping(address => uint256[])".to_string(),
@@ -4626,12 +4647,10 @@ mod tests {
         .unwrap();
         let hash = expr::intern(Node::Keccak(vec![small_key, expr::konst(large_slot)], 0));
 
-        // Under Solidity, words[0] is ALWAYS key and words[1] is ALWAYS slot (never swapped).
         assert_eq!(
             slot_root(hash, MappingLayout::Solidity, &bases).0,
             Some(large_slot)
         );
-        // Under Vyper, words[0] is slot and words[1] is key.
         assert_eq!(
             slot_root(hash, MappingLayout::Vyper, &bases).0,
             Some(U256::from_u64(1))
@@ -4640,7 +4659,6 @@ mod tests {
 
     #[test]
     fn packed_parts_and_struct_members_never_emit_sub_byte_fields() {
-        // Reproduces `Store::blob` (`stor_7`): `& 1` (1 bit) + `>> 8` (248 bits).
         let mut acc: BTreeMap<(u32, u32), FieldUse> = BTreeMap::new();
         acc.insert((0, 1), FieldUse::default());
         acc.insert((1, 248), FieldUse::default());
@@ -4649,7 +4667,6 @@ mod tests {
             "sub-byte 1-bit field must not produce invalid packed StorageFields"
         );
 
-        // Valid packed fields pass `valid_packed_fields`, while `bits: 1` fails.
         assert!(!valid_packed_fields(&[StorageField {
             offset: 0,
             bits: 1,
@@ -4671,7 +4688,6 @@ mod tests {
             },
         ]));
 
-        // Reproduces `Wide.note` at struct offset 3: `(0, 1)` + `(8, 248)`.
         let root = U256::from_u64(1);
         let note_shape = Shape {
             root,
@@ -4688,7 +4704,6 @@ mod tests {
             Decoder::Validating,
         );
 
-        // Case A: hashed -> recognized as `bytes`, empty `fields`.
         let mut storage_hashed = vec![StorageVar {
             fixed_array: false,
             slot: root.to_hex(),
@@ -4716,7 +4731,6 @@ mod tests {
         assert_eq!(m_hashed.ty, "bytes");
         assert!(m_hashed.fields.is_empty());
 
-        // Case B: NOT hashed -> falls back to whole `uint256`, NEVER `bits: 1, ty: "uint8"`.
         let mut storage_unhashed = vec![StorageVar {
             fixed_array: false,
             slot: root.to_hex(),
@@ -4746,11 +4760,10 @@ mod tests {
 
     #[test]
     fn refine_types_preserves_known_signature_params() {
-        // Build a function whose calldata word 0 is masked to 160 bits (so TypeEnv sees uint160).
         let mut lifted = empty_lifted();
         let cd0 = expr::intern(Node::CallDataLoad(expr::konst_u64(4)));
         let masked = expr::op2(op::AND, cd0, expr::konst(expr::mask_bits(160)));
-        // Use masked value in an arithmetic addition so TypeEnv infers `uint160`, not `address`.
+        // Addition forces TypeEnv to infer uint160 instead of address.
         let sum = expr::op2(op::ADD, masked, expr::konst_u64(1));
         lifted.nodes[0].stmts.push(Stmt::SStore {
             key: expr::konst_u64(0),
@@ -4799,14 +4812,11 @@ mod tests {
     fn array_access_info_recovers_struct_strides_and_guards_shifted_arrays() {
         let mut lifted = empty_lifted();
         let idx = expr::intern(Node::Arg(0));
-        // Slot 2: 2-slot struct array (`keccak(2) + (i << 1)` and `keccak(2) + (i << 1) + 1`).
         let base2 = expr::intern(Node::Keccak(vec![expr::konst_u64(2)], 0));
         let k2_0 = expr::op2(op::ADD, base2, expr::op2(op::SHL, expr::konst_u64(1), idx));
         let k2_1 = expr::op2(op::ADD, k2_0, expr::konst_u64(1));
-        // Slot 5: packed narrow array (`keccak(5) + (i >> 5)`).
         let base5 = expr::intern(Node::Keccak(vec![expr::konst_u64(5)], 0));
         let k5 = expr::op2(op::ADD, base5, expr::op2(op::SHR, expr::konst_u64(5), idx));
-        // Slot 4: regular array with both plain `i` and `i * 2` accesses (must NOT become struct).
         let base4 = expr::intern(Node::Keccak(vec![expr::konst_u64(4)], 0));
         let k4_a = expr::op2(op::ADD, base4, idx);
         let k4_b = expr::op2(
@@ -4894,7 +4904,6 @@ mod tests {
             "exceeding MAX_JUMP_CANDIDATES must leave the jump unresolved"
         );
 
-        // An unmapped candidate PC must not be silently dropped.
         assert_eq!(select_jump_candidates(&[0, 9999], &map), None);
     }
 
@@ -4905,7 +4914,6 @@ mod tests {
         let field3 = expr::op2(op::ADD, map_slot, expr::konst_u64(3));
         let hashed_field3 = expr::intern(Node::Keccak(vec![field3], 0));
 
-        // 1. Edge assign hash (matches `Store.0.6.12`/`0.8.26` `Wide.note` loop init).
         let mut l_edge = empty_lifted();
         l_edge
             .edge_assigns
@@ -4918,7 +4926,6 @@ mod tests {
             space: SlotSpace::Persistent,
         }));
 
-        // 2. Helper hashing `Node::Arg(0)` called with `keccak(caller, 2) + 4`.
         let map_slot2 = expr::intern(Node::Keccak(vec![caller, expr::konst_u64(2)], 0));
         let field4 = expr::op2(op::ADD, map_slot2, expr::konst_u64(4));
         let mut l_helper = empty_lifted();

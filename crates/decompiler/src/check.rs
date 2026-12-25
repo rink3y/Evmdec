@@ -131,10 +131,15 @@ struct Input {
     unset: bool,
     well_formed: bool,
     seed: u64,
-    // The first word an outside call answers with, where a comparison asked for one.
     // Words an outside call answers with, keyed by (call_index, word_index), where a
     // comparison asked for one.
     answers: BTreeMap<(usize, usize), U256>,
+}
+
+struct AnsweredWord {
+    call: usize,
+    word: usize,
+    value: U256,
 }
 
 /* One thing about a call to set so that a comparison the code made comes out equal.
@@ -148,7 +153,11 @@ enum Change {
     Timestamp(U256),
     Argument(usize, U256),
     Stored(U256, U256),
-    Answer(usize, usize, U256),
+    Answer {
+        call: usize,
+        word: usize,
+        value: U256,
+    },
 }
 
 impl Input {
@@ -165,8 +174,8 @@ impl Input {
             Change::Stored(slot, v) => {
                 next.stored.insert(*slot, *v);
             }
-            Change::Answer(call, word_idx, v) => {
-                next.answers.insert((*call, *word_idx), *v);
+            Change::Answer { call, word, value } => {
+                next.answers.insert((*call, *word), *value);
             }
         }
         next
@@ -188,14 +197,16 @@ impl Input {
                 .get(4 + 32 * i..36 + 32 * i)
                 .is_some_and(|chunk| U256::from_be_bytes(chunk) == *v),
             Change::Stored(slot, v) => self.stored.get(slot) == Some(v),
-            Change::Answer(call, word_idx, v) => self.answers.get(&(*call, *word_idx)) == Some(v),
+            Change::Answer { call, word, value } => {
+                self.answers.get(&(*call, *word)) == Some(value)
+            }
         }
     }
 
     fn changes(
         &self,
         loads: &[(U256, U256)],
-        answered: &[(usize, usize, U256)],
+        answered: &[AnsweredWord],
         mine: U256,
         other: U256,
     ) -> Vec<Change> {
@@ -205,9 +216,8 @@ impl Input {
         let mut found = Vec::new();
         let mask160 = expr::mask_bits(160);
         let mask224 = expr::mask_bits(224);
-        // Zero-valued environment fields (especially `msg.value == 0` on non-payable
-        // functions) are usually unrelated to a zero comparison operand; only match
-        // environment fields when `mine` is non-zero.
+        // Zero-valued environment fields like `msg.value == 0` on non-payable functions are
+        // rarely the compared value, so only match them when `mine` is non-zero.
         if !mine.is_zero() {
             if mine == self.caller && other.bits() <= 160 {
                 found.push(Change::Caller(other));
@@ -237,19 +247,35 @@ impl Input {
                 found.push(Change::Stored(slot, updated));
             }
         }
-        for &(call, word_idx, value) in answered {
-            if value == mine {
-                found.push(Change::Answer(call, word_idx, other));
+        for ans in answered {
+            if ans.value == mine {
+                found.push(Change::Answer {
+                    call: ans.call,
+                    word: ans.word,
+                    value: other,
+                });
             } else if !mine.is_zero() {
-                if (value >> 224) == mine && other.bits() <= 32 {
-                    let updated = (other << 224) | (value & mask224);
-                    found.push(Change::Answer(call, word_idx, updated));
-                } else if (value & !mask224) == mine && (other & mask224).is_zero() {
-                    let updated = other | (value & mask224);
-                    found.push(Change::Answer(call, word_idx, updated));
-                } else if (value & mask160) == mine && other.bits() <= 160 {
-                    let updated = (value & !mask160) | other;
-                    found.push(Change::Answer(call, word_idx, updated));
+                if (ans.value >> 224) == mine && other.bits() <= 32 {
+                    let updated = (other << 224) | (ans.value & mask224);
+                    found.push(Change::Answer {
+                        call: ans.call,
+                        word: ans.word,
+                        value: updated,
+                    });
+                } else if (ans.value & !mask224) == mine && (other & mask224).is_zero() {
+                    let updated = other | (ans.value & mask224);
+                    found.push(Change::Answer {
+                        call: ans.call,
+                        word: ans.word,
+                        value: updated,
+                    });
+                } else if (ans.value & mask160) == mine && other.bits() <= 160 {
+                    let updated = (ans.value & !mask160) | other;
+                    found.push(Change::Answer {
+                        call: ans.call,
+                        word: ans.word,
+                        value: updated,
+                    });
                 }
             }
         }
@@ -274,10 +300,14 @@ impl Input {
             .iter()
             .filter_map(|(slot, value)| Some((*slot, moved(*value)?)));
         found.extend(read.map(|(slot, to)| Change::Stored(slot, to)));
-        let said = answered
-            .iter()
-            .filter_map(|(call, word_idx, value)| Some((*call, *word_idx, moved(*value)?)));
-        found.extend(said.map(|(call, word_idx, to)| Change::Answer(call, word_idx, to)));
+        let said = answered.iter().filter_map(|ans| {
+            Some(Change::Answer {
+                call: ans.call,
+                word: ans.word,
+                value: moved(ans.value)?,
+            })
+        });
+        found.extend(said);
         found
     }
 }
@@ -752,7 +782,7 @@ fn run(
     m.storage = input.stored.iter().map(|(k, v)| (*k, *v)).collect();
     let mut calls: Vec<Called> = Vec::new();
     let mut loads: Vec<(U256, U256)> = Vec::new();
-    let mut answered: Vec<(usize, usize, U256)> = Vec::new();
+    let mut answered: Vec<AnsweredWord> = Vec::new();
     let mut wanted: Vec<Change> = Vec::new();
     let mut short = false;
     let mut gas_read = 0u64;
@@ -927,7 +957,11 @@ fn run(
                         };
                         for (w, chunk) in said.1.as_chunks::<32>().0.iter().take(4).enumerate() {
                             if answered.len() < NOTED {
-                                answered.push((call_idx, w, U256::from_be_bytes(chunk)));
+                                answered.push(AnsweredWord {
+                                    call: call_idx,
+                                    word: w,
+                                    value: U256::from_be_bytes(chunk),
+                                });
                             }
                         }
                         let room = call.out_len.as_usize();
@@ -968,9 +1002,8 @@ fn run(
         }
         None
     };
-    // When a run exhausts the step or memory budget, any comparisons recorded inside the
-    // runaway loop reflect mid-loop counters rather than exit conditions; replace them
-    // with small-length mutations for loaded huge storage slots so subsequent runs finish.
+    // Comparisons recorded inside a timed-out loop reflect mid-loop counters rather than exit
+    // conditions. Replace them with small-length mutations for huge loaded storage slots.
     if effect.is_none() {
         wanted.clear();
         if !input.unset {
@@ -1917,16 +1950,11 @@ mod tests {
         let div_zero = panic(0x12);
         let oob = panic(0x32);
 
-        // Same panic code matches in both loose and strict modes.
         assert!(same(&overflow, &overflow, true));
         assert!(same(&overflow, &overflow, false));
-
-        // Distinct Solidity panic codes must NOT be conflated in loose mode.
         assert!(!same(&overflow, &div_zero, true));
         assert!(!same(&overflow, &oob, true));
         assert!(!same(&div_zero, &oob, true));
-
-        // Pre-0.8 empty revert still matches 0.8+ Panic(code) in loose mode, not in strict mode.
         assert!(same(&empty, &overflow, true));
         assert!(!same(&empty, &overflow, false));
     }
@@ -1950,7 +1978,6 @@ mod tests {
             "0x0000000000000000000000008eb208f7e05d987a9b044a8e98c6b087f15a0bfc"
         );
 
-        // MODEXP: 3^5 mod 13 = 9
         let mut inp = Vec::new();
         inp.extend(word(U256::from_u64(1)));
         inp.extend(word(U256::from_u64(1)));
@@ -1958,7 +1985,6 @@ mod tests {
         inp.extend([3u8, 5u8, 13u8]);
         assert_eq!(modexp(&inp), (true, vec![9u8]));
 
-        // MODEXP: 2^256 mod (2^256 - 2^32 - 977) = 0x1000003d1
         let p =
             crate::hex::decode("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f")
                 .unwrap();
@@ -1967,13 +1993,12 @@ mod tests {
         big.extend(word(U256::from_u64(2)));
         big.extend(word(U256::from_u64(32)));
         big.push(2u8);
-        big.extend([0x01u8, 0x00u8]); // 256
+        big.extend([0x01u8, 0x00u8]);
         big.extend(&p);
         let (ok, out) = modexp(&big);
         assert!(ok);
         assert_eq!(U256::from_be_bytes(&out), U256::from_u64(0x1_0000_03d1));
 
-        // MODEXP edge cases: mod == 0 returns zero bytes; base^0 mod 1 == 0.
         let mut zero_mod = Vec::new();
         zero_mod.extend(word(U256::from_u64(1)));
         zero_mod.extend(word(U256::from_u64(1)));
@@ -1991,10 +2016,7 @@ mod tests {
 
     #[test]
     fn sha256_precompile_call_returns_real_digest_regardless_of_call_opcode() {
-        // Store "abc" in memory[0..3] and call precompile 0x02 with STATICCALL vs CALL,
-        // returning the 32-byte digest.
         let make = |opcode: &str, value_push: &str| {
-            // MSTORE(0, 0x616263 << 232); outOff=0x20, outLen=0x20, inOff=0, inLen=3, [val], addr=2, gas=GAS
             let hex = format!(
                 "6261626360e81b6000526020602060036000{value_push}60025a{opcode}5060206020f3"
             );
@@ -2027,10 +2049,7 @@ mod tests {
 
     #[test]
     fn adaptive_deepening_reaches_four_chained_guards() {
-        // Requires 4 distinct arguments to match 4 magic constants before returning:
-        // arg0 == 0x1111, arg1 == 0x2222, arg2 == 0x3333, arg3 == 0x4444.
         let mut bc = Vec::new();
-        // Each guard: PUSH1 off; CALLDATALOAD; PUSH2 magic; EQ; PUSH1 next; JUMPI; PUSH1 0; PUSH1 0; REVERT; JUMPDEST
         let magics: [(u8, u16); 4] = [
             (0x04, 0x1111),
             (0x24, 0x2222),
@@ -2057,12 +2076,10 @@ mod tests {
                 0xfd,
                 0x5b,
             ]);
-            // Fix jump target: JUMPDEST is at index bc.len() - 1
             let jd = (bc.len() - 1) as u8;
             let len = bc.len();
             bc[len - 8] = jd;
         }
-        // STOP on success.
         bc.push(0x00);
 
         let entry = Entry {
@@ -2082,8 +2099,6 @@ mod tests {
 
     #[test]
     fn origin_and_masked_storage_owner_guards_are_reached() {
-        // Requires tx.origin == (sload(0) & ((1<<160)-1)) before returning:
-        // 0: PUSH1 0; SLOAD; PUSH20 0xff..ff; AND; ORIGIN; EQ; PUSH1 0x23; JUMPI; PUSH1 0; PUSH1 0; REVERT; 0x23: JUMPDEST; STOP
         let bc = code("60005473ffffffffffffffffffffffffffffffffffffffff16321460235760006000fd5b00");
         let entry = Entry {
             selector: Some(0x8456_cb59),
@@ -2099,8 +2114,6 @@ mod tests {
 
     #[test]
     fn shifted_bytes4_and_multiword_call_answers_are_mutated_without_truncation() {
-        // Calls external contract 0xbeef asking for 64 bytes; requires returndatasize >= 64,
-        // word0 >> 224 == 0x150b7a02 (bytes4 selector), and word1 == 0x4242.
         let bc = code(
             "6040600060006000600061beef5af150\
              3d604011603357\
@@ -2151,11 +2164,6 @@ mod tests {
 
     #[test]
     fn runaway_storage_length_loop_is_shrunk_and_proven() {
-        // Loops `n = sload(0)` times: `let i = 0; while (sload(0) > i) { i += 1; } stop();`
-        // 0: PUSH1 0 (i)
-        // 2: JUMPDEST
-        // 3: DUP1; PUSH1 0; SLOAD; GT; ISZERO; PUSH1 0x12; JUMPI; PUSH1 1; ADD; PUSH1 0x02; JUMP
-        // 0x12: JUMPDEST; STOP
         let bc = code("60005b8060005411156012576001016002565b00");
         let entry = Entry {
             selector: Some(0x2222_3333),

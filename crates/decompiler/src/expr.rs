@@ -185,9 +185,8 @@ impl Arena {
         };
         match n {
             Node::Const(c) => *c,
-            // Yellow Paper defines these as full 256-bit stack words; keep bitwise may-bits
-            // 256-bit safe so explicit masks/shifts (e.g. uint64(block.timestamp)) are never
-            // stripped or zero-folded.
+            // Yellow Paper defines these as full 256-bit stack words. Keep bitwise may-bits
+            // 256-bit safe so explicit masks and shifts are never stripped or zero-folded.
             Node::Env(op::TIMESTAMP | op::NUMBER | op::GASLIMIT | op::GAS, _) => U256::MAX,
             Node::Op(op::AND, v) => may(v[0]) & may(v[1]),
             Node::Op(op::OR | op::XOR, v) => may(v[0]) | may(v[1]),
@@ -1036,16 +1035,12 @@ mod tests {
         for o in [op::TIMESTAMP, op::NUMBER, op::GASLIMIT, op::GAS] {
             let e = if o == op::GAS { env_seq(o) } else { env(o) };
             assert_eq!(may_bits(e), U256::MAX);
-            // Masking to 64 bits must NOT be stripped away.
             assert_ne!(op2(op::AND, e, low64), e);
-            // High bits above bit 63 must NOT fold to zero.
             assert_ne!(op2(op::AND, e, high), konst(U256::ZERO));
             assert_ne!(op2(op::SHR, konst_u64(64), e), konst(U256::ZERO));
-            // DIV must derive may_bits from 256-bit may_bits, not 64-bit value_bits.
             let half = op2(op::DIV, e, konst_u64(2));
             assert_eq!(may_bits(half), mask_bits(255));
         }
-        // Addresses remain provably 160-bit.
         let caller = env(op::CALLER);
         assert_eq!(value_bits(caller), 160);
         assert_eq!(op2(op::AND, caller, konst(mask_bits(160))), caller);

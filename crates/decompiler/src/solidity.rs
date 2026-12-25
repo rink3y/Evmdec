@@ -3290,10 +3290,29 @@ fn storage_name<'a>(renamed_vars: &'a [(String, String)], orig: &'a str) -> &'a 
         .map_or(orig, |(_, to)| to.as_str())
 }
 
-/* Raw word-level accesses to storage `string` or `bytes` variables (length bit-twiddling,
-word-indexed data slots, or passing the raw length word to an internal helper) are illegal
-on `string`/`bytes storage ref` in Solidity and are lowered to `_sload`/`_sstore` at the
-variable's exact storage slot, leaving valid Solidity `return name;` accesses intact. */
+struct TopString<'a> {
+    name: &'a str,
+    slot: u64,
+    base: String,
+}
+
+struct MemberString<'a> {
+    name: &'a str,
+    slot: u64,
+    member: &'a str,
+    offset: u64,
+}
+
+struct VyperMap<'a> {
+    name: &'a str,
+    slot: u64,
+    depth: usize,
+    val_ty: &'a str,
+}
+
+/* Solidity rejects bitwise and raw word accesses on `string` and `bytes` storage refs.
+Lowering those raw accesses to `_sload` and `_sstore` leaves valid `return name` reads
+intact while matching EVM storage layout. */
 fn through_raw_strings(
     c: &Contract,
     f: &Function,
@@ -3310,7 +3329,7 @@ fn through_raw_strings(
         .map(|p| p.name.as_str())
         .collect();
     let parse_slot = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok();
-    let top_strings: Vec<(&str, u64, String)> = c
+    let top_strings: Vec<TopString<'_>> = c
         .storage
         .iter()
         .filter(|v| {
@@ -3321,11 +3340,15 @@ fn through_raw_strings(
         .filter_map(|v| {
             let name = storage_name(renamed_vars, &v.name);
             let slot = parse_slot(&v.slot)?;
-            (!shadowed(name) && mentions(text, name)).then(|| (name, slot, hashed_slot(slot)))
+            (!shadowed(name) && mentions(text, name)).then(|| TopString {
+                name,
+                slot,
+                base: hashed_slot(slot),
+            })
         })
         .collect();
-    let string_vars: BTreeSet<&str> = top_strings.iter().map(|(n, ..)| *n).collect();
-    let member_strings: Vec<(&str, u64, &str, u64)> = c
+    let string_vars: BTreeSet<&str> = top_strings.iter().map(|s| s.name).collect();
+    let member_strings: Vec<MemberString<'_>> = c
         .storage
         .iter()
         .filter(|v| {
@@ -3340,12 +3363,12 @@ fn through_raw_strings(
                 let raw_member =
                     matches!(m.ty.as_str(), "string" | "bytes") || m.ty.ends_with("[]");
                 let slot = slot?;
-                (raw_member && !shadowed(name) && mentions(text, name)).then_some((
+                (raw_member && !shadowed(name) && mentions(text, name)).then_some(MemberString {
                     name,
                     slot,
-                    m.name.as_str(),
-                    m.offset,
-                ))
+                    member: m.name.as_str(),
+                    offset: m.offset,
+                })
             })
         })
         .collect();
@@ -3390,9 +3413,9 @@ fn through_raw_strings(
         line
     };
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    for (name, slot, base) in &top_strings {
-        let indexed_open = format!("{name}[");
-        let assign_open = format!("{name} = ");
+    for var in &top_strings {
+        let indexed_open = format!("{}[", var.name);
+        let assign_open = format!("{} = ", var.name);
         for line in &mut lines {
             let code = line.trim_start();
             let pad = &line[..line.len() - code.len()];
@@ -3404,10 +3427,10 @@ fn through_raw_strings(
                     {
                         let idx = rest[..end].trim();
                         let target = match idx {
-                            "0" => base.clone(),
-                            _ => format!("{base} + ({idx})"),
+                            "0" => var.base.clone(),
+                            _ => format!("{} + ({idx})", var.base),
                         };
-                        let val = replace_reads(val, name, *slot, base);
+                        let val = replace_reads(val, var.name, var.slot, &var.base);
                         *line = format!("{pad}_sstore({target}, {val});");
                         continue;
                     }
@@ -3427,17 +3450,17 @@ fn through_raw_strings(
                     || string_params.contains(vtrim)
                     || string_vars.contains(vtrim);
                 if !is_str_val {
-                    let val = replace_reads(val, name, *slot, base);
-                    *line = format!("{pad}_sstore({slot}, {val});");
+                    let val = replace_reads(val, var.name, var.slot, &var.base);
+                    *line = format!("{pad}_sstore({}, {val});", var.slot);
                     continue;
                 }
             }
-            *line = replace_reads(line, name, *slot, base);
+            *line = replace_reads(line, var.name, var.slot, &var.base);
         }
     }
-    for (name, slot, member, offset) in &member_strings {
-        let open = format!("{name}[");
-        let suffix = format!(".{member}");
+    for var in &member_strings {
+        let open = format!("{}[", var.name);
+        let suffix = format!(".{}", var.member);
         for line in &mut lines {
             let mut from = 0;
             while let Some(found) = line[from..].find(&open) {
@@ -3459,8 +3482,11 @@ fn through_raw_strings(
                     continue;
                 }
                 let key = &line[inside..inside + end];
-                let base = format!("uint256(keccak256(abi.encode({key}, uint256({slot}))))");
-                let addr = match *offset {
+                let base = format!(
+                    "uint256(keccak256(abi.encode({key}, uint256({}))))",
+                    var.slot
+                );
+                let addr = match var.offset {
                     0 => base,
                     off => format!("{base} + {off}"),
                 };
@@ -3473,9 +3499,7 @@ fn through_raw_strings(
     lines.join("\n")
 }
 
-/* Vyper hashes mapping keys as `keccak256(slot, key)`, opposite to Solidity's `(key, slot)`.
-Lowering Vyper mapping reads and writes to `_sload`/`_sstore` with the Vyper slot formula
-preserves exact storage layout in compiled Solidity. */
+// Vyper hashes mapping keys as `keccak256(slot, key)`, opposite to Solidity's `(key, slot)`.
 fn through_vyper_maps(
     c: &Contract,
     f: &Function,
@@ -3486,7 +3510,7 @@ fn through_vyper_maps(
         f.params.iter().any(|p| p.name == name) || f.locals.iter().any(|(l, _)| l == name)
     };
     let parse_slot = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok();
-    let maps: Vec<(&str, u64, usize, &str)> = c
+    let maps: Vec<VyperMap<'_>> = c
         .storage
         .iter()
         .filter(|v| v.fields.is_empty() && v.members.is_empty() && v.ty.starts_with("mapping("))
@@ -3495,12 +3519,14 @@ fn through_vyper_maps(
             let slot = parse_slot(&v.slot)?;
             let (keys, val_ty) = read_under(&v.ty);
             let simple = matches!(val_ty, "uint256" | "address" | "bool" | "bytes32");
-            (simple && !keys.is_empty() && !shadowed(name) && mentions(text, name)).then_some((
-                name,
-                slot,
-                keys.len(),
-                val_ty,
-            ))
+            (simple && !keys.is_empty() && !shadowed(name) && mentions(text, name)).then_some(
+                VyperMap {
+                    name,
+                    slot,
+                    depth: keys.len(),
+                    val_ty,
+                },
+            )
         })
         .collect();
     if maps.is_empty() {
@@ -3543,24 +3569,24 @@ fn through_vyper_maps(
         }
     };
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    for (name, slot, depth, val_ty) in &maps {
-        let open = format!("{name}[");
+    for map in &maps {
+        let open = format!("{}[", map.name);
         let replace_reads = |s: &str| -> String {
             let mut line = s.to_string();
             let mut from = 0;
             while let Some(found) = line[from..].find(&open) {
                 let at = from + found;
                 let apart = !line[..at].ends_with(is_word) && !line[..at].ends_with('.');
-                let bracket = at + name.len();
+                let bracket = at + map.name.len();
                 let Some((keys, used)) = apart
-                    .then(|| parse_indices(&line[bracket..], *depth))
+                    .then(|| parse_indices(&line[bracket..], map.depth))
                     .flatten()
                 else {
                     from = bracket + 1;
                     continue;
                 };
-                let slot_expr = vyper_slot(*slot, &keys);
-                let read = read_as(&slot_expr, val_ty);
+                let slot_expr = vyper_slot(map.slot, &keys);
+                let read = read_as(&slot_expr, map.val_ty);
                 line.replace_range(at..bracket + used, &read);
                 from = at + read.len();
             }
@@ -3569,16 +3595,17 @@ fn through_vyper_maps(
         for line in &mut lines {
             let code = line.trim_start();
             let pad = &line[..line.len() - code.len()];
-            if let Some(rest) = code.strip_prefix(name) {
-                if let Some((keys, used)) = parse_indices(rest, *depth) {
+            if let Some(rest) = code.strip_prefix(map.name) {
+                if let Some((keys, used)) = parse_indices(rest, map.depth) {
                     if let Some(val) = rest[used..]
                         .strip_prefix(" = ")
                         .and_then(|v| v.strip_suffix(';'))
                     {
                         let keys: Vec<String> = keys.iter().map(|k| replace_reads(k)).collect();
                         let val = replace_reads(val);
-                        let slot_expr = vyper_slot(*slot, &keys);
-                        *line = format!("{pad}_sstore({slot_expr}, {});", write_as(&val, val_ty));
+                        let slot_expr = vyper_slot(map.slot, &keys);
+                        *line =
+                            format!("{pad}_sstore({slot_expr}, {});", write_as(&val, map.val_ty));
                         continue;
                     }
                 }
@@ -8475,7 +8502,6 @@ v2 = _word(returned_1, 0) != 0;";
             failed.is_empty(),
             "same-round duplicates must not fail: {failed:?}"
         );
-        // A second round still reporting Stack too deep gives up cleanly.
         assert!(!eased(&draft, &faults, &mut settled, &mut failed));
         assert!(!failed.is_empty());
     }

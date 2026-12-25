@@ -2266,29 +2266,41 @@ fn sharing(key: ExprId, n: &Names) -> Vec<(u32, u32, &String, &str)> {
     all
 }
 
-type MemberSubfields<'a> = (String, Vec<(u32, u32, &'a String)>);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MemberSubfield<'a> {
+    byte_offset: u32,
+    bits: u32,
+    name: &'a str,
+}
 
-// For a packed struct slot (whose struct definition splits the slot into sub-fields
-// rather than declaring the whole-slot member name), returns the struct access prefix
-// and sorted `(byte_offset, bits, sub_field_name)` entries.
-fn sharing_member(key: ExprId, n: &Names) -> Option<MemberSubfields<'_>> {
+struct PackedMember<'a> {
+    prefix: String,
+    fields: Vec<MemberSubfield<'a>>,
+}
+
+// A packed struct slot declares sub-fields instead of the whole-slot member name.
+fn sharing_member(key: ExprId, n: &Names) -> Option<PackedMember<'_>> {
     if n.member_fields.is_empty() || n.memory == Memory::Framed {
         return None;
     }
     let (root, offset, member) = struct_member(key, n)?;
-    let mut sub: Vec<(u32, u32, &String)> = n
+    let mut fields: Vec<MemberSubfield<'_>> = n
         .member_fields
         .iter()
         .filter(|((r, o, _, _), name)| *r == root && *o == offset && *name != member)
-        .map(|((_, _, byte_off, bits), name)| (*byte_off, *bits, name))
+        .map(|((_, _, byte_offset, bits), name)| MemberSubfield {
+            byte_offset: *byte_offset,
+            bits: *bits,
+            name: name.as_str(),
+        })
         .collect();
-    if sub.is_empty() {
+    if fields.is_empty() {
         return None;
     }
-    sub.sort_unstable();
+    fields.sort_unstable();
     let whole = fmt_slot(key, n, SlotSpace::Persistent);
     let prefix = whole.strip_suffix(member.as_str())?.to_string();
-    Some((prefix, sub))
+    Some(PackedMember { prefix, fields })
 }
 
 fn member_field_ty(bits: u32) -> String {
@@ -2347,20 +2359,20 @@ fn whole_packed(key: ExprId, n: &Names) -> Option<String> {
         let parts: Vec<String> = shared.iter().map(word).collect();
         return Some(format!("({})", parts.join(" | ")));
     }
-    let (prefix, sub) = sharing_member(key, n)?;
-    let word = |(offset, bits, name): &(u32, u32, &String)| {
-        let full = format!("{prefix}{name}");
-        let number = match *bits {
+    let packed = sharing_member(key, n)?;
+    let word = |field: &MemberSubfield<'_>| {
+        let full = format!("{}{}", packed.prefix, field.name);
+        let number = match field.bits {
             1 => format!("uint256({full} ? 1 : 0)"),
             160 => format!("uint256(uint160({full}))"),
             _ => format!("uint256({full})"),
         };
-        match offset {
+        match field.byte_offset {
             0 => number,
-            _ => format!("{number} << {}", 8 * offset),
+            offset => format!("{number} << {}", 8 * offset),
         }
     };
-    let parts: Vec<String> = sub.iter().map(word).collect();
+    let parts: Vec<String> = packed.fields.iter().map(word).collect();
     Some(format!("({})", parts.join(" | ")))
 }
 
@@ -2410,8 +2422,8 @@ fn packed_store(key: ExprId, val: ExprId, n: &Names) -> Option<String> {
 }
 
 fn packed_member_store(key: ExprId, val: ExprId, n: &Names) -> Option<String> {
-    let (prefix, sub) = sharing_member(key, n)?;
-    let first = sub.first()?.2;
+    let packed = sharing_member(key, n)?;
+    let first = packed.fields.first()?.name;
     let held = format!("word_{first}");
     let plain =
         expr::as_const(val).is_some_and(|c| c.is_zero()) || n.temp_of.borrow().contains_key(&val);
@@ -2419,21 +2431,21 @@ fn packed_member_store(key: ExprId, val: ExprId, n: &Names) -> Option<String> {
         true => fmt_prec(val, P_SHIFT + 1, n),
         false => held.clone(),
     };
-    let given = |(offset, bits, name): &(u32, u32, &String)| {
-        let part = match (offset, plain) {
+    let given = |field: &MemberSubfield<'_>| {
+        let part = match (field.byte_offset, plain) {
             (0, true) => fmt_expr(val, n),
             (0, false) => whole.clone(),
-            _ => format!("{whole} >> {}", 8 * offset),
+            (offset, _) => format!("{whole} >> {}", 8 * offset),
         };
-        let value = match *bits {
+        let value = match field.bits {
             1 => format!("uint8({part}) != 0"),
             160 => format!("address(uint160({part}))"),
             b if b.is_multiple_of(8) => format!("uint{b}({part})"),
             b => format!("uint{}({part})", b.div_ceil(8) * 8),
         };
-        format!("{prefix}{name} = {value};")
+        format!("{}{} = {value};", packed.prefix, field.name)
     };
-    let writes: Vec<String> = sub.iter().map(given).collect();
+    let writes: Vec<String> = packed.fields.iter().map(given).collect();
     let writes = writes.join(" ");
     Some(match plain {
         true => writes,
@@ -6282,7 +6294,6 @@ mod tests {
         );
         assert!(!read_s.contains(".field1 "), "{read_s}");
 
-        // Whole-slot write (RMW) splits into sub-field writes instead of emitting `.field1 =`.
         let arg0 = expr::intern(Node::Arg(0));
         let rmw = Stmt::SStore {
             key: slot1,
@@ -6301,7 +6312,6 @@ mod tests {
         );
         assert!(!rmw_s.contains(".field1 ="), "{rmw_s}");
 
-        // Single packed struct field write narrows uint256 value to uint128.
         let keep_low = expr::op2(op::AND, sload1, expr::konst(expr::mask_bits(128)));
         let shifted = expr::op2(op::SHL, expr::konst(U256::from_u64(128)), arg0);
         let single = Stmt::SStore {
@@ -6313,7 +6323,6 @@ mod tests {
         let single_s = fmt_stmt(&single, &n);
         assert_eq!(single_s, "wides[msg.sender].field1_16 = uint128(arg0);");
 
-        // Zeroing an address struct member emits address(0).
         let zero_addr = Stmt::SStore {
             key: slot2,
             val: expr::konst(U256::ZERO),
@@ -6337,7 +6346,6 @@ mod tests {
             vec![caller, expr::konst(U256::from_u64(2))],
             0,
         ));
-        // Small constant key `1` under Solidity must NOT be swapped with nested slot `outer`.
         let inner = expr::intern(Node::Keccak(vec![expr::konst(U256::ONE), outer], 0));
         assert_eq!(
             fmt_slot(inner, &n, SlotSpace::Persistent),
@@ -6392,7 +6400,6 @@ mod tests {
         assert_eq!(shown_as(div, &n), TextType::Signed(64));
         assert_eq!(fmt_number(div, 0, &n), "uint256(int256(arg0 / arg1))");
 
-        // Whole-slot SStore to int256 slot casts uint256 value to int256.
         let slot2 = U256::from_u64(2);
         n.storage_types.insert(slot2, "int256".into());
         let v = expr::intern(Node::Var(1));
@@ -6404,7 +6411,6 @@ mod tests {
         };
         assert_eq!(fmt_stmt(&store, &n), "stor_2 = int256(v1);");
 
-        // Anonymous log with dynamic topic and decoded data emits _free/_store/_log1.
         let log = Stmt::Log {
             off: expr::konst(U256::from_u64(0x80)),
             len: expr::konst(U256::from_u64(32)),
